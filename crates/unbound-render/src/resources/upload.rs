@@ -31,6 +31,32 @@ fn supports_non_multiple_etc2(device: &wgpu::Device) -> bool {
     false
 }
 
+/// Validates that a 2D/array/cubemap non-block-multiple ETC2/EAC descriptor satisfies
+/// `device.limits()` and mip-chain bounds before bypassing `wgpu_core` creation checks.
+fn fits_non_multiple_etc2_limits(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mip_count: u32,
+) -> bool {
+    let limits = device.limits();
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: layers,
+    };
+    let max_mips = size.max_mips(wgpu::TextureDimension::D2);
+    width >= 1
+        && height >= 1
+        && layers >= 1
+        && width <= limits.max_texture_dimension_2d
+        && height <= limits.max_texture_dimension_2d
+        && layers <= limits.max_texture_array_layers
+        && mip_count >= 1
+        && mip_count <= max_mips
+}
+
 /// Allocates a native non-block-multiple ETC2/EAC texture directly through `wgpu-hal` and wraps it
 /// in an ordinary `wgpu::Texture` owned by `device`. Preserves exact logical `(width, height)`,
 /// mip chain, `view_formats`, and native hardware `Repeat`/`ClampToEdge` wrap semantics.
@@ -39,6 +65,18 @@ fn create_native_non_multiple_compressed_texture(
     desc: &wgpu::TextureDescriptor<'_>,
 ) -> Option<wgpu::Texture> {
     use wgpu::hal::Device as _;
+    if desc.dimension != wgpu::TextureDimension::D2
+        || desc.sample_count != 1
+        || !fits_non_multiple_etc2_limits(
+            device,
+            desc.size.width,
+            desc.size.height,
+            desc.size.depth_or_array_layers,
+            desc.mip_level_count,
+        )
+    {
+        return None;
+    }
     let mut hal_usage = wgpu::TextureUses::empty();
     hal_usage.set(
         wgpu::TextureUses::COPY_SRC,
@@ -52,6 +90,12 @@ fn create_native_non_multiple_compressed_texture(
         wgpu::TextureUses::RESOURCE,
         desc.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING),
     );
+    let view_formats: Vec<wgpu::TextureFormat> = desc
+        .view_formats
+        .iter()
+        .copied()
+        .filter(|&f| f != desc.format)
+        .collect();
     let hal_desc = wgpu::hal::TextureDescriptor {
         label: desc.label,
         size: desc.size,
@@ -61,7 +105,7 @@ fn create_native_non_multiple_compressed_texture(
         format: desc.format,
         usage: hal_usage,
         memory_flags: wgpu::hal::MemoryFlags::empty(),
-        view_formats: desc.view_formats.to_vec(),
+        view_formats,
     };
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
@@ -128,9 +172,19 @@ pub fn upload_texture(
     t: &owned::Texture,
     generation: u64,
 ) -> GpuTexture {
-    upload_texture_with_packed(device, queue, existing, t, generation, false, &mut |desc| {
-        device.create_texture(desc)
-    })
+    let caps = norm_format_caps();
+    upload_texture_with_options_inner(
+        device,
+        queue,
+        existing,
+        t,
+        generation,
+        false,
+        caps.view_formats,
+        false,
+        true,
+        &mut |desc| device.create_texture(desc),
+    )
 }
 
 /// [`upload_texture`] whose texture and depth texture come from `allocate` (one whose memory
@@ -159,7 +213,7 @@ pub fn upload_texture_with_packed(
     allocate: &mut dyn FnMut(&wgpu::TextureDescriptor) -> wgpu::Texture,
 ) -> GpuTexture {
     let caps = norm_format_caps();
-    upload_texture_with_options(
+    upload_texture_with_options_inner(
         device,
         queue,
         existing,
@@ -167,6 +221,7 @@ pub fn upload_texture_with_packed(
         generation,
         native_metal_packed,
         caps.view_formats,
+        false,
         false,
         allocate,
     )
@@ -185,6 +240,33 @@ pub fn upload_texture_with_options(
     native_metal_packed: bool,
     view_formats_supported: bool,
     linear_color_space: bool,
+    allocate: &mut dyn FnMut(&wgpu::TextureDescriptor) -> wgpu::Texture,
+) -> GpuTexture {
+    upload_texture_with_options_inner(
+        device,
+        queue,
+        existing,
+        t,
+        generation,
+        native_metal_packed,
+        view_formats_supported,
+        linear_color_space,
+        true,
+        allocate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_texture_with_options_inner(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    existing: Option<GpuTexture>,
+    t: &owned::Texture,
+    generation: u64,
+    native_metal_packed: bool,
+    view_formats_supported: bool,
+    linear_color_space: bool,
+    use_hal_non_multiple_etc: bool,
     allocate: &mut dyn FnMut(&wgpu::TextureDescriptor) -> wgpu::Texture,
 ) -> GpuTexture {
     let _tex_scope =
@@ -206,11 +288,15 @@ pub fn upload_texture_with_options(
             &keep_compressed
         }
         _ if block_format(t.format).is_some() && !t.render_target => {
-            resolved = resolve_block_packet_for_device(
-                t,
-                device.features(),
-                t.dimension != 3 && supports_non_multiple_etc2(device),
-            );
+            let raw_w = t.width.max(1) as u32;
+            let raw_h = t.height.max(1) as u32;
+            let raw_layers = t.layers.max(1) as u32;
+            let raw_mips = gpu_mip_count(raw_w, raw_h, raw_layers, t.dimension == 3, t.mip_count);
+            let allow_non_multiple_etc = t.dimension != 3
+                && supports_non_multiple_etc2(device)
+                && fits_non_multiple_etc2_limits(device, raw_w, raw_h, raw_layers, raw_mips);
+            resolved =
+                resolve_block_packet_for_device(t, device.features(), allow_non_multiple_etc);
             resolved.as_ref().unwrap_or(t)
         }
         _ => t,
@@ -400,7 +486,8 @@ pub fn upload_texture_with_options(
                 usage,
                 view_formats,
             };
-            let needs_hal_non_multiple_etc = !depth_only
+            let needs_hal_non_multiple_etc = use_hal_non_multiple_etc
+                && !depth_only
                 && !render_target
                 && !volume
                 && compressed.is_some_and(|fmt| {

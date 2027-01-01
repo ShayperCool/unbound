@@ -496,9 +496,10 @@ impl UnityRenderer {
         let mut seen_kernels: HashSet<KernelKey> = HashSet::default();
         let mut seen_variants: HashMap<VariantKey, usize> = HashMap::default();
         let mut seen_pipelines: HashSet<(u32, PipelineKey)> = HashSet::default();
-        // Materials mutated inline via `Command::UpdateMaterial` in this batch: skip only draws
-        // referencing those handles instead of aborting precompilation for all other materials.
-        let mut dirty_materials: HashSet<u64> = HashSet::default();
+        // Materials mutated inline via `Command::UpdateMaterial` in this batch: stack-backed set
+        // keeps warm frames with <= 16 inline material updates heap-allocation-free while skipping
+        // only draws referencing mutated handles instead of aborting precompilation for all others.
+        let mut dirty_materials = DirtyMaterials::new();
 
         let mut scan = ScanState {
             color_space: self.targets.color_space,
@@ -761,7 +762,7 @@ impl UnityRenderer {
                         shape.index16 = true;
                     }
 
-                    if scan.graphics_stopped || dirty_materials.contains(&draw.material) {
+                    if scan.graphics_stopped || dirty_materials.contains(draw.material) {
                         continue;
                     }
                     let Some(target) = scan.target else {
@@ -1396,6 +1397,57 @@ impl UnityRenderer {
             extra: target.extra_formats,
             packed: target.packed_formats,
             color_unorm8,
+        }
+    }
+}
+
+/// Small stack-backed set of material handles modified inline during a batch scan.
+/// Avoids per-frame heap allocation on warm frames with `<= 16` mid-batch `UpdateMaterial`
+/// commands while preserving O(1) lookup for larger batches.
+struct DirtyMaterials {
+    inline: [u64; 16],
+    len: usize,
+    overflow: Option<HashSet<u64>>,
+}
+
+impl DirtyMaterials {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0; 16],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, handle: u64) {
+        if let Some(ref mut set) = self.overflow {
+            set.insert(handle);
+            return;
+        }
+        if self.inline[..self.len].contains(&handle) {
+            return;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = handle;
+            self.len += 1;
+        } else {
+            let mut set = HashSet::with_capacity_and_hasher(32, Default::default());
+            for &h in &self.inline {
+                set.insert(h);
+            }
+            set.insert(handle);
+            self.overflow = Some(set);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, handle: u64) -> bool {
+        if let Some(ref set) = self.overflow {
+            set.contains(&handle)
+        } else {
+            self.inline[..self.len].contains(&handle)
         }
     }
 }
@@ -2961,5 +3013,30 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_materials_stays_inline_up_to_sixteen_and_overflows_cleanly() {
+        let mut dirty = DirtyMaterials::new();
+        for h in 1..=16u64 {
+            dirty.insert(h);
+            // Duplicate insert must not trigger overflow.
+            dirty.insert(h);
+        }
+        assert!(dirty.overflow.is_none());
+        for h in 1..=16u64 {
+            assert!(dirty.contains(h));
+        }
+        assert!(!dirty.contains(17));
+
+        // 17th distinct handle transitions cleanly to HashSet overflow while preserving all 1..=16.
+        dirty.insert(17);
+        dirty.insert(100);
+        assert!(dirty.overflow.is_some());
+        for h in 1..=17u64 {
+            assert!(dirty.contains(h));
+        }
+        assert!(dirty.contains(100));
+        assert!(!dirty.contains(18));
     }
 }

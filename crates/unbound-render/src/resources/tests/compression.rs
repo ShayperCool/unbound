@@ -4,6 +4,9 @@ use crate::resources::compression::{
     resolve_block_packet_for_device,
 };
 
+/// Serializes tests that invoke `decode_blocks_mobile` so counter delta assertions never race.
+static DECODE_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn imported_etc_selects_device_storage_and_keeps_the_retained_fallback() {
     for colour in [true, false] {
@@ -261,6 +264,9 @@ fn astc_hdr_fallback_preserves_partial_extent_and_radiance() {
 
 #[test]
 fn mobile_decode_blocks_preserves_bc6h_and_astc_hdr_and_rejects_malformed() {
+    let _decode_guard = DECODE_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // 1) ASTC_HDR void-extent block (radiance > 1.0) decodes to RGBA_HALF (4×f32/texel).
     let astc_hdr = owned::Texture {
         width: 3,
@@ -581,17 +587,16 @@ fn compressed_volumes_decode_every_depth_slice() {
     assert!(!volume_blocks(texture_format::ETC_RGB_DATA, F::all()));
 }
 
-/// Non-block-aligned (NPOT) ETC2 packets must NEVER attempt native compressed
-/// `wgpu::Device::create_texture` upload (`can_upload_blocks == false`), and both
-/// `resolve_block_packet` and `decode_blocks_mobile` must decode them cleanly to exact logical
-/// `(width, height)` RGBA8 regardless of GPU features.
-///
-/// Non-block-multiple ASTC packets (including POT `1024x1024` with `6x6`/`5x5`/`10x10`/`12x12`
-/// footprints and mipless NPOT sprites like `750x1334`) upload natively when the device supports
-/// `TEXTURE_COMPRESSION_ASTC` (`can_upload_blocks == true`, `resolve_block_packet == None`) and
-/// decode cleanly to exact logical `(width, height)` RGBA8 when ASTC is unavailable.
+/// Non-block-aligned (NPOT) ETC2 and ASTC packets (including POT `256/512/1024/2048` with
+/// `5x5`/`6x6`/`10x10`/`12x12` ASTC footprints and NPOT sprites like `137x91`) upload natively
+/// when the device supports their compression feature (`can_upload_blocks == true`,
+/// `resolve_block_packet == None`) and decode cleanly to exact logical `(width, height)` RGBA8
+/// when the feature is absent or non-multiple ETC2 upload is disallowed.
 #[test]
-fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
+fn npot_mobile_etc2_and_astc_packets_upload_natively_and_decode_safely() {
+    let _decode_guard = DECODE_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use wgpu::Features as F;
     let all_mobile_features = F::TEXTURE_COMPRESSION_ETC2 | F::TEXTURE_COMPRESSION_ASTC;
 
@@ -766,6 +771,9 @@ fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
 
 #[test]
 fn astc_all_six_footprints_hardware_and_software_fallback_decode_cleanly() {
+    let _decode_guard = DECODE_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let astc_ldr = wgpu::Features::TEXTURE_COMPRESSION_ASTC;
     let astc_hdr = wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR;
     let footprints: &[(usize, u32)] = &[(0, 4), (1, 5), (2, 6), (3, 8), (4, 10), (5, 12)];
@@ -943,6 +951,9 @@ fn astc_all_six_footprints_hardware_and_software_fallback_decode_cleanly() {
 
 #[test]
 fn decode_blocks_mobile_tracks_non_hdr_expansion_counter() {
+    let _decode_guard = DECODE_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let before = mobile_non_hdr_block_decode_count();
     let astc_256 = owned::Texture {
         width: 256,
@@ -968,16 +979,156 @@ fn decode_blocks_mobile_tracks_non_hdr_expansion_counter() {
     assert_eq!(dec_astc.format, texture_format::SRGB_RGBA8);
     let dec_etc = decode_blocks_mobile(&etc_137).expect("ETC2 137x91 decode");
     assert_eq!(dec_etc.format, texture_format::SRGB_RGBA8);
-    let after = mobile_non_hdr_block_decode_count();
-    assert!(
-        after >= before + 2,
-        "decode_blocks_mobile must increment mobile_non_hdr_block_decode_count for non-HDR textures (before={before}, after={after})"
+    let after_non_hdr = mobile_non_hdr_block_decode_count();
+    assert_eq!(
+        after_non_hdr,
+        before + 2,
+        "decode_blocks_mobile must increment mobile_non_hdr_block_decode_count once per non-HDR texture"
     );
+
+    // Negative control: HDR compressed textures (ASTC_HDR, BC6H) and malformed inputs must NOT
+    // increment the non-HDR RGBA8 expansion counter.
+    let astc_hdr = owned::Texture {
+        width: 3,
+        height: 2,
+        format: texture_format::ASTC_HDR_FIRST + 2,
+        mip_count: 1,
+        layers: 1,
+        dimension: 2,
+        data: vec![
+            0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x3e, 0x80, 0x40, 0x00, 0x43,
+            0x00, 0x38,
+        ],
+        ..owned::Texture::default()
+    };
+    let dec_hdr = decode_blocks_mobile(&astc_hdr).expect("ASTC_HDR decode");
+    assert_eq!(dec_hdr.format, texture_format::RGBA_HALF);
+
+    let bc6h_bits: u128 = 0x03u128
+        | (561u128 << 5)
+        | (528u128 << 15)
+        | (462u128 << 25)
+        | (561u128 << 35)
+        | (528u128 << 45)
+        | (462u128 << 55);
+    let bc6h = owned::Texture {
+        width: 4,
+        height: 4,
+        format: texture_format::BC6H,
+        mip_count: 1,
+        layers: 1,
+        dimension: 2,
+        data: bc6h_bits.to_le_bytes().to_vec(),
+        ..owned::Texture::default()
+    };
+    let dec_bc6h = decode_blocks_mobile(&bc6h).expect("BC6H decode");
+    assert_eq!(dec_bc6h.format, texture_format::RGBA_HALF);
+
+    let malformed = owned::Texture {
+        width: 4,
+        height: 4,
+        format: texture_format::ETC_RGB_COLOR,
+        mip_count: 1,
+        layers: 1,
+        dimension: 2,
+        data: vec![0u8; 2], // truncated
+        ..owned::Texture::default()
+    };
+    assert!(decode_blocks_mobile(&malformed).is_err());
+
+    let after_hdr_and_err = mobile_non_hdr_block_decode_count();
+    assert_eq!(
+        after_hdr_and_err, after_non_hdr,
+        "HDR and malformed decodes must not increment mobile_non_hdr_block_decode_count"
+    );
+}
+
+#[test]
+fn upload_texture_with_respects_custom_allocator_for_npot_etc2() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let mut tested = 0usize;
+    for backends in [wgpu::Backends::PRIMARY, wgpu::Backends::GL] {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Ok(adapter) =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
+            continue;
+        };
+        let wanted = wgpu::Features::TEXTURE_COMPRESSION_ETC2;
+        let Ok((device, queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("custom-allocator-npot-etc2-test"),
+                required_features: adapter.features() & wanted,
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+        else {
+            continue;
+        };
+        tested += 1;
+
+        // First allocate a real NPOT ETC2 texture via upload_texture (native when ETC2 is
+        // supported, RGBA8 fallback otherwise), then alias it through upload_texture_with as
+        // `CreateExternalTexture` does (`data: empty`, `allocate: |_| existing.clone()`).
+        let (w, h) = (137i32, 91i32);
+        let initial = owned::Texture {
+            width: w,
+            height: h,
+            format: texture_format::ETC_RGB_DATA,
+            mip_count: 1,
+            layers: 1,
+            dimension: 2,
+            data: vec![0u8; (w as u32).div_ceil(4) as usize * (h as u32).div_ceil(4) as usize * 8],
+            ..owned::Texture::default()
+        };
+        let original = crate::resources::upload_texture(&device, &queue, None, &initial, 1);
+
+        let alias_pkt = owned::Texture {
+            width: w,
+            height: h,
+            format: texture_format::ETC_RGB_DATA,
+            mip_count: 1,
+            layers: 1,
+            dimension: 2,
+            data: Vec::new(),
+            ..owned::Texture::default()
+        };
+        let mut allocator_called = false;
+        let aliased = crate::resources::upload_texture_with(
+            &device,
+            &queue,
+            None,
+            &alias_pkt,
+            2,
+            &mut |_| {
+                allocator_called = true;
+                original.texture.clone()
+            },
+        );
+        assert!(
+            allocator_called,
+            "upload_texture_with must invoke caller-supplied allocate closure for NPOT ETC2"
+        );
+        assert_eq!(
+            aliased.texture, original.texture,
+            "upload_texture_with must return the aliased texture rather than allocating a new one"
+        );
+    }
+    assert!(tested >= 1);
 }
 
 #[test]
 fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
     let _gpu_lock = crate::gpu_test_lock();
+    let _decode_guard = DECODE_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     // Build a high-contrast quadrant + bright edge border pattern so any wrong row stride,
     // padded-block extent leak, or broken Repeat/ClampToEdge wrap causes an immediate tile diff.
@@ -1083,6 +1234,31 @@ fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
             wgpu::TextureFormat::Etc2Rgb8Unorm,
         ));
     }
+    // sRGB + mipmapped NPOT ETC2 (`ETC_RGB_COLOR`, 137x91 with 2 mip levels: 137x91 + 68x45):
+    // exercises `view_formats` / `srgb_view` creation and mip-level upload on non-multiple ETC2.
+    {
+        let (w, h) = (137u32, 91u32);
+        let mut blocks = build_etc2_rgb_pattern(w, h);
+        blocks.extend_from_slice(&build_etc2_rgb_pattern(w >> 1, h >> 1));
+        let pkt = owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            format: texture_format::ETC_RGB_COLOR, // ETC2 RGB8 sRGB color
+            mip_count: 2,
+            layers: 1,
+            dimension: 2,
+            data: blocks,
+            ..owned::Texture::default()
+        };
+        let truth = decode_blocks_mobile(&pkt).expect("decode mipmapped sRGB ETC2 ground truth");
+        let mip0_bytes = (w * h * 4) as usize;
+        packets.push((
+            "ETC2_sRGB_mip2_137x91",
+            pkt,
+            truth.data[..mip0_bytes].to_vec(),
+            wgpu::TextureFormat::Etc2Rgb8Unorm,
+        ));
+    }
 
     // Probe both PRIMARY (Vulkan/Metal/DX12) and GL (OpenGL/GLES) backends so native compressed
     // hardware paths AND software fallback paths are exercised wherever the host driver supports them.
@@ -1120,7 +1296,7 @@ fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
             label: Some("compressed-wrap-readback"),
             source: wgpu::ShaderSource::Wgsl(
                 r#"
-                struct Params { uv_min: vec2<f32>, uv_scale: vec2<f32> };
+                struct Params { uv_min: vec2<f32>, uv_scale: vec2<f32>, lod: f32, _pad: f32 };
                 @group(0) @binding(0) var tex: texture_2d<f32>;
                 @group(0) @binding(1) var samp: sampler;
                 @group(0) @binding(2) var<uniform> params: Params;
@@ -1148,7 +1324,7 @@ fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
                 @fragment
                 fn fs(in: VsOut) -> @location(0) vec4<f32> {
                     let uv = params.uv_min + in.uv * params.uv_scale;
-                    return textureSample(tex, samp, uv);
+                    return textureSampleLevel(tex, samp, uv, params.lod);
                 }
                 "#
                 .into(),
@@ -1256,22 +1432,22 @@ fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
         });
         let repeat_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("repeat-params"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Repeat: sample uv in [0.0, 2.0] across the exact wrap seam at 1.0!
-        let repeat_data: [f32; 4] = [0.0, 0.0, 2.0, 2.0];
+        // Repeat: sample uv in [0.0, 2.0] across the exact wrap seam at 1.0 (mip 0)!
+        let repeat_data: [f32; 8] = [0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0];
         queue.write_buffer(&repeat_params, 0, bytemuck::cast_slice(&repeat_data));
 
         let clamp_params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("clamp-params"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // ClampToEdge: sample uv in [-0.25, 1.25] past all 4 edges!
-        let clamp_data: [f32; 4] = [-0.25, -0.25, 1.5, 1.5];
+        // ClampToEdge: sample uv in [-0.25, 1.25] past all 4 edges (mip 0)!
+        let clamp_data: [f32; 8] = [-0.25, -0.25, 1.5, 1.5, 0.0, 0.0, 0.0, 0.0];
         queue.write_buffer(&clamp_params, 0, bytemuck::cast_slice(&clamp_data));
 
         for (name, pkt, truth, expected_native_fmt) in &packets {
@@ -1294,6 +1470,19 @@ fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
                 (pkt.width as u32, pkt.height as u32),
                 "{name} must preserve exact logical texture dimensions"
             );
+            assert_eq!(
+                gpu.texture.mip_level_count(),
+                pkt.mip_count as u32,
+                "{name} must preserve mip level count"
+            );
+            if texture_format::block_color(pkt.format)
+                && crate::resources::norm_format_caps().view_formats
+            {
+                assert!(
+                    gpu.srgb_view.is_some(),
+                    "{name} color compressed texture must expose srgb_view when view_formats are supported"
+                );
+            }
 
             for (mode_name, sampler, params_buf, uv_min, uv_scale, is_repeat) in [
                 (
