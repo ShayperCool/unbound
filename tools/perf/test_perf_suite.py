@@ -10,6 +10,7 @@ import socket
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
@@ -190,14 +191,81 @@ class PrivacySanitizerTests(unittest.TestCase):
 
 
 class AggregationAndComparisonTests(unittest.TestCase):
+    def test_release_p95_only(self):
+        path = perf.BASELINES_DIR / "v6.0.7" / "linux-x86_64-rtx4060.json"
+        base = json.loads(path.read_text(encoding="utf-8"))
+        curr = deepcopy(base)
+        for metric in curr["metrics"].values():
+            if isinstance(metric, dict) and "p95" in metric:
+                metric["p95"] *= 10
+        comp = perf.compare_baselines(base, curr, fail_on_timing_regression_pct=100)
+        self.assertFalse(comp["passed"])
+        self.assertEqual(len(comp["timing_failures"]), 7)  # v1 sampled 7 frame metrics 25 times.
+        self.assertTrue(all("p95" in msg for msg in comp["timing_failures"]))
+        self.assertEqual(len(comp["p95_skipped"]), 4)  # v1 heavy metrics had only 7 samples.
+        self.assertEqual(comp["deterministic_failures"], [])
+        self.assertIn("Draw batch parse (1k) p95", perf.render_comparison_markdown(comp))
+
+    def test_p95_threshold(self):
+        base = _sample_doc("v6.0.7", "ci-linux-x86_64")
+        key = "shader_parse_and_lower_ms"
+        base["metrics"][key]["sample_count"] = 20
+        for factor, status in ((1.05, "OK"), (1.2, "WARN"), (2, "WARN"), (10, "FAIL")):
+            with self.subTest(factor=factor):
+                curr = deepcopy(base)
+                curr["metrics"][key]["p95"] *= factor
+                comp = perf.compare_baselines(base, curr, fail_on_timing_regression_pct=100)
+                rows = {r["field"]: r["status"] for r in comp["rows"] if r["key"] == key}
+                self.assertEqual(rows, {"p50": "OK", "p95": status})
+                self.assertEqual(comp["passed"], status != "FAIL")
+
+    def test_short_p95(self):
+        key = "draw_batch_parse_1k_us"
+        for counts in ((19, 25), (25, 19)):
+            with self.subTest(counts=counts):
+                base = _sample_doc("v6.0.7", "linux-x86_64-rtx4060")
+                curr = deepcopy(base)
+                base["metrics"][key]["sample_count"], curr["metrics"][key]["sample_count"] = counts
+                curr["metrics"][key]["p95"] *= 10
+                comp = perf.compare_baselines(base, curr, fail_on_timing_regression_pct=100)
+                self.assertTrue(comp["passed"])
+                self.assertTrue(any(key in msg for msg in comp["p95_skipped"]))
+                self.assertIn("p95 skipped", perf.render_comparison_markdown(comp))
+                curr["metrics"][key]["p50"] *= 10
+                curr["metrics"][key]["alloc_count"] = 1
+                comp = perf.compare_baselines(base, curr, fail_on_timing_regression_pct=100)
+                self.assertEqual(len(comp["timing_failures"]), 1)
+                self.assertIn("p50", comp["timing_failures"][0])
+                self.assertEqual(len(comp["deterministic_failures"]), 1)
+
+    def test_invalid_tail(self):
+        base = _sample_doc("v6.0.7", "ci-linux-x86_64")
+        base["metrics"]["schema_version"] = 2
+        for metric in base["metrics"].values():
+            if isinstance(metric, dict):
+                metric["sample_count"] = 25
+        key = "transform_hierarchy_4k_us"
+        for field in ("p95", "sample_count"):
+            for value in (None, float("nan"), True, -1):
+                with self.subTest(field=field, value=value):
+                    curr = deepcopy(base)
+                    curr["metrics"][key][field] = value
+                    comp = perf.compare_baselines(base, curr, fail_on_timing_regression_pct=100)
+                    self.assertFalse(comp["passed"])
+                    self.assertEqual(comp["status"], "incomplete_metrics")
+                    self.assertEqual(comp["missing_current_metrics"], [f"{key}.{field}"])
+
     def test_aggregate_uses_median_for_timings_and_max_for_allocs(self):
         runs = [
             _sample_metrics(scale=1.0, alloc_count=0),
             _sample_metrics(scale=2.0, alloc_count=3),
             _sample_metrics(scale=1.1, alloc_count=0),
         ]
+        for run, count in zip(runs, (25, 19, 25)):
+            run["draw_batch_parse_1k_us"]["sample_count"] = count
         agg = perf.aggregate_bench_runs(runs)
         self.assertAlmostEqual(agg["draw_batch_parse_1k_us"]["p50"], 33.0, places=2)
+        self.assertEqual(agg["draw_batch_parse_1k_us"]["sample_count"], 19)
         self.assertEqual(agg["draw_batch_parse_1k_us"]["alloc_count"], 3)
         self.assertTrue(agg["utex_astc6x6_encode_256_ms"]["native_block_upload"])
 

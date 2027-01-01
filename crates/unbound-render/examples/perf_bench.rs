@@ -33,6 +33,7 @@ use unbound_world::render_world::NativeLodParams;
 struct TimingMetric {
     p50: f64,
     p95: f64,
+    sample_count: usize,
     alloc_count: usize,
     alloc_bytes: usize,
 }
@@ -41,6 +42,7 @@ struct TimingMetric {
 struct TextureMetric {
     p50: f64,
     p95: f64,
+    sample_count: usize,
     alloc_count: usize,
     alloc_bytes: usize,
     compressed_bytes: usize,
@@ -53,6 +55,7 @@ struct TextureMetric {
 struct UdocPackMetric {
     p50: f64,
     p95: f64,
+    sample_count: usize,
     alloc_count: usize,
     alloc_bytes: usize,
     compressed_bytes: u64,
@@ -64,6 +67,7 @@ struct UdocPackMetric {
 struct ShaderMetric {
     p50: f64,
     p95: f64,
+    sample_count: usize,
     alloc_count: usize,
     alloc_bytes: usize,
     wgsl_bytes: usize,
@@ -142,6 +146,7 @@ fn bench_draw_batch_parse(stream: &[u8], samples: usize) -> TimingMetric {
     TimingMetric {
         p50,
         p95,
+        sample_count: samples,
         alloc_count: alloc.alloc_count,
         alloc_bytes: alloc.alloc_bytes,
     }
@@ -161,6 +166,7 @@ fn bench_draw_prep_and_sort(count: usize, samples: usize) -> TimingMetric {
     TimingMetric {
         p50,
         p95,
+        sample_count: samples,
         alloc_count: alloc.alloc_count,
         alloc_bytes: alloc.alloc_bytes,
     }
@@ -188,6 +194,7 @@ fn bench_transform_hierarchy(
     TimingMetric {
         p50,
         p95,
+        sample_count: samples,
         alloc_count: alloc.alloc_count,
         alloc_bytes: alloc.alloc_bytes,
     }
@@ -242,6 +249,7 @@ fn bench_culling_frustum_4k(
     TimingMetric {
         p50,
         p95,
+        sample_count: samples,
         alloc_count: alloc.alloc_count,
         alloc_bytes: alloc.alloc_bytes,
     }
@@ -295,6 +303,7 @@ fn bench_utex_encode(
     TextureMetric {
         p50,
         p95,
+        sample_count: samples,
         alloc_count: alloc.alloc_count,
         alloc_bytes: alloc.alloc_bytes,
         compressed_bytes,
@@ -348,6 +357,7 @@ fn bench_udoc_pack_and_read_1k(samples: usize) -> UdocPackMetric {
     UdocPackMetric {
         p50,
         p95,
+        sample_count: samples,
         alloc_count: alloc.alloc_count,
         alloc_bytes: alloc.alloc_bytes,
         compressed_bytes: stats.total_archive_bytes,
@@ -482,6 +492,7 @@ fn bench_shader_parse_and_lower(samples: usize) -> ShaderMetric {
     ShaderMetric {
         p50,
         p95,
+        sample_count: samples,
         alloc_count: alloc.alloc_count,
         alloc_bytes: alloc.alloc_bytes,
         wgsl_bytes,
@@ -510,8 +521,9 @@ fn peak_rss_mb() -> f64 {
 
 fn main() {
     let quick = std::env::args().any(|a| a == "--quick");
+    // Full runs need at least 20 samples for nearest-rank p95 to exclude the maximum.
     let fast_samples = if quick { 11 } else { 25 };
-    let heavy_samples = if quick { 3 } else { 7 };
+    let heavy_samples = if quick { 3 } else { fast_samples };
 
     let stream_1k = build_draw_stream(1_000);
     let stream_5k = build_draw_stream(5_000);
@@ -546,7 +558,7 @@ fn main() {
     let shader_parse_and_lower_ms = bench_shader_parse_and_lower(heavy_samples);
 
     let output = BenchOutput {
-        schema_version: 1,
+        schema_version: 2,
         draw_batch_parse_1k_us,
         draw_batch_parse_5k_us,
         draw_prep_and_sort_1k_us,

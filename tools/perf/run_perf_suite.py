@@ -33,6 +33,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 BASELINES_DIR = ROOT / "benchmarks" / "baselines"
 SCHEMA_VERSION = 1
+# perf_bench uses nearest rank. Below 20 observations p95 is the maximum.
+MIN_P95_SAMPLES = 20
 
 # Ordered display metadata for Tier 2 metrics: (key, label, value_field, unit, kind)
 # kind: "timing" (lower is better), "memory" (lower is better), "size" (lower is better)
@@ -58,7 +60,7 @@ COMPARISON_STATUS_COMPARED = "compared"
 COMPARISON_STATUS_MISSING_BASELINE = "missing_baseline"
 COMPARISON_STATUS_INCOMPLETE_METRICS = "incomplete_metrics"
 
-ZERO_ALLOC_TIMING_KEYS = (
+FRAME_TIMING_KEYS = (
     "draw_batch_parse_1k_us",
     "draw_batch_parse_5k_us",
     "draw_prep_and_sort_1k_us",
@@ -474,8 +476,11 @@ def aggregate_bench_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
                 if isinstance(sub_val, bool):
                     sub[sub_key] = all(bool(x) for x in col)
                 elif isinstance(sub_val, int):
-                    # Preserve worst-case allocation count/bytes across runs so leaks cannot hide.
-                    if "alloc" in sub_key or "peak" in sub_key:
+                    if sub_key == "sample_count":
+                        # Each percentile comes from one run. Repeats do not increase its sample size.
+                        sub[sub_key] = min(col)
+                    elif "alloc" in sub_key or "peak" in sub_key:
+                        # Preserve worst-case allocation count/bytes across runs so leaks cannot hide.
                         sub[sub_key] = max(int(x) for x in col)
                     else:
                         sub[sub_key] = med_num(col, as_int=True)
@@ -522,9 +527,8 @@ def run_tier2_benchmarks(
             "Compiled perf_bench binary not found in expected release example directories"
         )
 
+    # Even on CI, use full samples so p95 is not the slowest call in each run.
     bench_args = [str(bench_bin)]
-    if mode == "ci":
-        bench_args.append("--quick")
 
     # One warmup run (discarded) before measured runs.
     print(f"[tier2] warmup run ({mode})", file=sys.stderr)
@@ -542,7 +546,28 @@ def run_tier2_benchmarks(
         )
         samples.append(json.loads(proc.stdout))
 
-    return aggregate_bench_runs(samples)
+    metrics = aggregate_bench_runs(samples)
+    if metrics["schema_version"] == 1:
+        # A base checkout can still have the v1 binary. This invocation always used full runs.
+        for key, _, _, _, kind in METRIC_SPECS:
+            if kind == "timing" and isinstance(metrics.get(key), dict):
+                metrics[key].setdefault("sample_count", _v1_sample_count(key, quick=False))
+    return metrics
+
+
+def _v1_sample_count(key: str, quick: bool) -> int:
+    """Fixed sample sizes in perf_bench schema 1, before per-metric counts were emitted."""
+    if key in FRAME_TIMING_KEYS:
+        return 11 if quick else 25
+    return 3 if quick else 7
+
+
+def _sample_count(metrics: dict[str, Any], key: str, profile: str | None = None) -> int | None:
+    entry = metrics[key]
+    if "sample_count" not in entry and metrics.get("schema_version") == 1 and profile and profile != "unknown":
+        return _v1_sample_count(key, quick=profile.startswith("ci-"))
+    count = entry.get("sample_count")
+    return count if type(count) is int and count > 0 else None
 
 
 def _as_finite_float(val: Any) -> float | None:
@@ -583,6 +608,14 @@ def find_missing_required_metrics(
         field = _METRIC_FIELD_BY_KEY.get(key)
         if extract_metric_value(metrics, key, field) is None:
             missing.append(key)
+        elif field == "p50":
+            entry = metrics[key]
+            needs_count = "sample_count" in entry or metrics.get("schema_version", 1) != 1
+            if needs_count and _sample_count(metrics, key) is None:
+                missing.append(f"{key}.sample_count")
+            p95 = extract_metric_value(metrics, key, "p95")
+            if p95 is None or p95 < 0:
+                missing.append(f"{key}.p95")
     return missing
 
 
@@ -635,6 +668,7 @@ def compare_baselines(
             "missing_current_metrics": missing_current,
             "deterministic_failures": [],
             "timing_failures": [],
+            "p95_skipped": [],
             "reason": reason,
         }
 
@@ -647,12 +681,23 @@ def compare_baselines(
     rows: list[dict[str, Any]] = []
     deterministic_failures: list[str] = []
     timing_failures: list[str] = []
+    p95_skipped: list[str] = []
 
-    for key, label, field, unit, kind in METRIC_SPECS:
+    def compare_field(key: str, label: str, field: str | None, unit: str, kind: str) -> None:
         base_val = extract_metric_value(base_metrics, key, field)
         curr_val = extract_metric_value(curr_metrics, key, field)
         if base_val is None or curr_val is None:
-            continue
+            return
+        if field == "p95":
+            base_n = _sample_count(base_metrics, key, base_profile)
+            curr_n = _sample_count(curr_metrics, key, curr_profile)
+            if min(base_n or 0, curr_n or 0) < MIN_P95_SAMPLES:
+                p95_skipped.append(
+                    f"{key} (baseline {base_n or 'unknown'}, current {curr_n or 'unknown'} samples)"
+                )
+                return
+        if field:
+            label = f"{label} {field}"
 
         if base_val == 0.0:
             delta_pct = 0.0 if curr_val == 0.0 else 100.0
@@ -673,6 +718,7 @@ def compare_baselines(
         rows.append(
             {
                 "key": key,
+                "field": field,
                 "label": label,
                 "unit": unit,
                 "baseline": round(base_val, 3),
@@ -682,9 +728,14 @@ def compare_baselines(
             }
         )
 
+    for key, label, field, unit, kind in METRIC_SPECS:
+        compare_field(key, label, field, unit, kind)
+        if kind == "timing":
+            compare_field(key, label, "p95", unit, kind)
+
     # Deterministic allocation & VRAM checks (zero tolerance for regressions).
     if isinstance(curr_metrics, dict) and isinstance(base_metrics, dict):
-        for key in ZERO_ALLOC_TIMING_KEYS:
+        for key in FRAME_TIMING_KEYS:
             curr_entry = curr_metrics.get(key)
             base_entry = base_metrics.get(key)
             if isinstance(curr_entry, dict) and isinstance(base_entry, dict):
@@ -749,6 +800,7 @@ def compare_baselines(
         "missing_current_metrics": missing_current,
         "deterministic_failures": deterministic_failures,
         "timing_failures": timing_failures,
+        "p95_skipped": p95_skipped,
         "reason": reason,
     }
 
@@ -831,6 +883,10 @@ def render_comparison_markdown(comparison: dict[str, Any], tier1: dict[str, Any]
             )
     else:
         lines.append("No comparable metrics were evaluated.")
+
+    if comparison.get("p95_skipped"):
+        lines.extend(["", f"p95 skipped (requires at least {MIN_P95_SAMPLES} samples per run):"])
+        lines.extend(f"- {reason}" for reason in comparison["p95_skipped"])
 
     if comparison.get("missing_baseline_metrics"):
         lines.append("")
@@ -1038,7 +1094,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--fail-on-timing-regression", type=float, default=None, metavar="PCT",
-                        help="Fail if median timing regresses by more than PCT percent")
+                        help="Fail above +PCT%% for p50 and p95 (at least 20 samples each side for p95). "
+                             "Smaller regressions above +15%% warn.")
     parser.add_argument("--render-release-notes", metavar="VERSION", default=None,
                         help="Render Markdown Performance & Memory Baseline release notes for VERSION")
     parser.add_argument("--markdown-out", type=Path, default=None, help="Write Markdown report to file")
