@@ -362,6 +362,11 @@ namespace UnityEngine
         // are read.
         static (ObjectRef Ref, IReferenceResolver Resolver)? s_PendingSun;
 
+        static RenderSettings()
+        {
+            Application.lowMemory += ClearAutoSkyboxCaches;
+        }
+
         RenderSettings() { }
 
         static RenderSettings s_SettingsObject;
@@ -504,9 +509,14 @@ namespace UnityEngine
             s_PendingAutoSkyboxProbe = false;
             s_PendingAutoSkyboxReflection = false;
             s_AutoSkyboxSunSnapshot = null;
-            s_AutoSkyboxProbeKey = null;
-            s_AutoSkyboxReflectionKey = null;
-            s_AutoSkyboxReflectionCached = null;
+        }
+
+        internal static void ClearAutoSkyboxCaches()
+        {
+            s_AutoSkyboxProbeCache.Clear();
+            s_AutoSkyboxReflectionCache.Clear();
+            s_LastSkyMatKeyInstanceId = 0;
+            PruneUnreferencedAutoSkyboxReflections();
         }
 
         internal static void SceneUnloaded(SceneData scene)
@@ -518,11 +528,7 @@ namespace UnityEngine
                 ClearActiveSceneLightingSlots();
             else if (s_PendingSun is { } pending && scene.File != null && ReferenceEquals(pending.Resolver, scene.File))
                 s_PendingSun = null;
-            if (s_AutoSkyboxReflectionCached is not null && s_AutoSkyboxReflectionCached.m_Destroyed)
-            {
-                s_AutoSkyboxReflectionCached = null;
-                s_AutoSkyboxReflectionKey = null;
-            }
+            PruneDestroyedAutoSkyboxReflectionCacheEntries();
             PruneUnreferencedAutoSkyboxReflections();
             if (s_Sun is not null && s_Sun.m_Destroyed) s_Sun = null;
             if (s_Skybox is not null && s_Skybox.m_Destroyed) s_Skybox = null;
@@ -546,12 +552,7 @@ namespace UnityEngine
             }
             if (s_SettingsScene == null || !s_SettingsScene.IsLoaded || !SceneRegistry.Loaded.Contains(s_SettingsScene))
                 ClearActiveSceneLightingSlots();
-            if (s_AutoSkyboxReflectionCached is not null && s_AutoSkyboxReflectionCached.m_Destroyed)
-            {
-                s_AutoSkyboxReflectionCached = null;
-                s_AutoSkyboxReflectionKey = null;
-            }
-            PruneUnreferencedAutoSkyboxReflections();
+            ClearAutoSkyboxCaches();
             if (s_Sun is not null && s_Sun.m_Destroyed) s_Sun = null;
             if (s_Skybox is not null && s_Skybox.m_Destroyed) s_Skybox = null;
         }
@@ -1074,16 +1075,384 @@ namespace UnityEngine
         internal static bool s_PendingAutoSkyboxProbe;
         internal static bool s_PendingAutoSkyboxReflection;
         internal static AutoSkyboxSunSnapshot? s_AutoSkyboxSunSnapshot;
-        static (int SkyId, int SkyVersion, ColorSpace ColorSpace, bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB)? s_AutoSkyboxProbeKey;
-        static SphericalHarmonicsL2 s_AutoSkyboxProbeCached;
-        static (int SkyId, int SkyVersion, int Resolution, ColorSpace ColorSpace, bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB)? s_AutoSkyboxReflectionKey;
-        static Cubemap s_AutoSkyboxReflectionCached;
+
+        internal const int MaxAutoSkyboxCacheEntries = 2;
+
+        internal readonly struct AutoSkyboxMaterialKey : IEquatable<AutoSkyboxMaterialKey>
+        {
+            internal readonly bool Cacheable;
+            internal readonly ulong HashHi;
+            internal readonly ulong HashLo;
+            internal readonly string ShaderName;
+
+            internal AutoSkyboxMaterialKey(bool cacheable, ulong hashHi, ulong hashLo, string shaderName)
+            {
+                Cacheable = cacheable;
+                HashHi = hashHi;
+                HashLo = hashLo;
+                ShaderName = shaderName ?? "";
+            }
+
+            public bool Equals(AutoSkyboxMaterialKey other) =>
+                Cacheable && other.Cacheable
+                && HashHi == other.HashHi
+                && HashLo == other.HashLo
+                && string.Equals(ShaderName, other.ShaderName, StringComparison.Ordinal);
+
+            public override bool Equals(object obj) => obj is AutoSkyboxMaterialKey other && Equals(other);
+            public override int GetHashCode() => HashCode.Combine(Cacheable, HashHi, HashLo, ShaderName);
+            public static bool operator ==(AutoSkyboxMaterialKey a, AutoSkyboxMaterialKey b) => a.Equals(b);
+            public static bool operator !=(AutoSkyboxMaterialKey a, AutoSkyboxMaterialKey b) => !a.Equals(b);
+        }
+
+        readonly struct AutoSkyboxProbeCacheKey : IEquatable<AutoSkyboxProbeCacheKey>
+        {
+            internal readonly AutoSkyboxMaterialKey Material;
+            internal readonly ColorSpace ColorSpace;
+            internal readonly bool HasSun;
+            internal readonly int SunX, SunY, SunZ, SunR, SunG, SunB;
+
+            internal AutoSkyboxProbeCacheKey(
+                AutoSkyboxMaterialKey material,
+                ColorSpace colorSpace,
+                (bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB) sun)
+            {
+                Material = material;
+                ColorSpace = colorSpace;
+                HasSun = sun.HasSun;
+                SunX = sun.SunX;
+                SunY = sun.SunY;
+                SunZ = sun.SunZ;
+                SunR = sun.SunR;
+                SunG = sun.SunG;
+                SunB = sun.SunB;
+            }
+
+            public bool Equals(AutoSkyboxProbeCacheKey other) =>
+                Material.Equals(other.Material)
+                && ColorSpace == other.ColorSpace
+                && HasSun == other.HasSun
+                && SunX == other.SunX && SunY == other.SunY && SunZ == other.SunZ
+                && SunR == other.SunR && SunG == other.SunG && SunB == other.SunB;
+
+            public override bool Equals(object obj) => obj is AutoSkyboxProbeCacheKey other && Equals(other);
+            public override int GetHashCode() => HashCode.Combine(Material, ColorSpace, HasSun, SunX, SunY, SunZ, SunR, HashCode.Combine(SunG, SunB));
+        }
+
+        readonly struct AutoSkyboxReflectionCacheKey : IEquatable<AutoSkyboxReflectionCacheKey>
+        {
+            internal readonly AutoSkyboxProbeCacheKey Probe;
+            internal readonly int Resolution;
+
+            internal AutoSkyboxReflectionCacheKey(AutoSkyboxProbeCacheKey probe, int resolution)
+            {
+                Probe = probe;
+                Resolution = resolution;
+            }
+
+            public bool Equals(AutoSkyboxReflectionCacheKey other) =>
+                Resolution == other.Resolution && Probe.Equals(other.Probe);
+
+            public override bool Equals(object obj) => obj is AutoSkyboxReflectionCacheKey other && Equals(other);
+            public override int GetHashCode() => HashCode.Combine(Probe, Resolution);
+        }
+
+        static readonly List<(AutoSkyboxProbeCacheKey Key, SphericalHarmonicsL2 Value)> s_AutoSkyboxProbeCache =
+            new List<(AutoSkyboxProbeCacheKey, SphericalHarmonicsL2)>(MaxAutoSkyboxCacheEntries);
+        static readonly List<(AutoSkyboxReflectionCacheKey Key, Cubemap Value)> s_AutoSkyboxReflectionCache =
+            new List<(AutoSkyboxReflectionCacheKey, Cubemap)>(MaxAutoSkyboxCacheEntries);
+        static int s_LastSkyMatKeyInstanceId;
+        static int s_LastSkyMatKeyVersion;
+        static int s_LastSkyMatKeyTexSyncEpoch;
+        static int s_LastSkyMatKeyTexDestroyedEpoch;
+        static AutoSkyboxMaterialKey s_LastSkyMatKey;
         static readonly System.Collections.Generic.HashSet<Cubemap> s_OwnedAutoSkyboxReflections = new System.Collections.Generic.HashSet<Cubemap>();
         internal static Func<SphericalHarmonicsL2?> s_BakeAutoSkyboxProbeForTests;
         internal static Func<int, bool, Cubemap> s_BakeAutoSkyboxReflectionForTests;
+        internal static int s_AutoSkyboxSharedCaptureCount;
 
         internal static bool HasPendingAutoSkyboxProbe => s_PendingAutoSkyboxProbe;
         internal static bool HasPendingAutoSkyboxReflection => s_PendingAutoSkyboxReflection;
+
+        static void MixHash(ref ulong h1, ref ulong h2, ulong v)
+        {
+            h1 ^= v;
+            h1 *= 1099511628211UL;
+            h2 ^= v + 0x9E3779B97F4A7C15UL + (h1 >> 17);
+            h2 = (h2 ^ (h2 >> 30)) * 0xBF58476D1CE4E5B9UL;
+        }
+
+        static void MixString(ref ulong h1, ref ulong h2, string s)
+        {
+            if (string.IsNullOrEmpty(s))
+            {
+                MixHash(ref h1, ref h2, 0UL);
+                return;
+            }
+            MixHash(ref h1, ref h2, (ulong)s.Length);
+            for (int i = 0; i < s.Length; i++)
+                MixHash(ref h1, ref h2, s[i]);
+        }
+
+        static uint FloatBitsNormalized(float f)
+        {
+            if (f == 0f) return 0u;
+            if (float.IsNaN(f)) return 0x7FC00000u;
+            return unchecked((uint)BitConverter.SingleToInt32Bits(f));
+        }
+
+        internal static AutoSkyboxMaterialKey ComputeAutoSkyboxMaterialKey(Material sky)
+        {
+            if (sky == null || sky.m_Destroyed)
+                return default;
+            int id = sky.GetInstanceID();
+            int ver = sky.m_Version;
+            int texSync = Texture.s_SyncEpoch;
+            int texDest = Texture.s_DestroyedEpoch;
+            if (id == s_LastSkyMatKeyInstanceId
+                && ver == s_LastSkyMatKeyVersion
+                && texSync == s_LastSkyMatKeyTexSyncEpoch
+                && texDest == s_LastSkyMatKeyTexDestroyedEpoch
+                && !sky.HasParent)
+            {
+                return s_LastSkyMatKey;
+            }
+
+            // Reading sky.shader ensures Material Variant inheritance is synced before inspecting
+            // property dictionaries.
+            var shader = sky.shader;
+            string shaderName = shader != null && !shader.m_Destroyed ? (shader.name ?? "") : "";
+            ulong h1 = 14695981039346656037UL;
+            ulong h2 = 0x243F6A8885A308D3UL;
+            MixString(ref h1, ref h2, shaderName);
+            if (shader != null && !shader.m_Destroyed && AssetDatabaseRuntime.TryGetLocation(shader, out var shaderGuid, out var shaderFileId))
+            {
+                MixString(ref h1, ref h2, shaderGuid);
+                MixHash(ref h1, ref h2, unchecked((ulong)shaderFileId));
+            }
+
+            if (sky.m_Floats.Count > 0)
+            {
+                var keys = new int[sky.m_Floats.Count];
+                int idx = 0;
+                foreach (var k in sky.m_Floats.Keys) keys[idx++] = k;
+                Array.Sort(keys);
+                MixHash(ref h1, ref h2, 0xF10A7001UL ^ (ulong)keys.Length);
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    int k = keys[i];
+                    MixHash(ref h1, ref h2, unchecked((uint)k));
+                    MixHash(ref h1, ref h2, FloatBitsNormalized(sky.m_Floats[k]));
+                }
+            }
+            if (sky.m_Ints.Count > 0)
+            {
+                var keys = new int[sky.m_Ints.Count];
+                int idx = 0;
+                foreach (var k in sky.m_Ints.Keys) keys[idx++] = k;
+                Array.Sort(keys);
+                MixHash(ref h1, ref h2, 0x1A750002UL ^ (ulong)keys.Length);
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    int k = keys[i];
+                    MixHash(ref h1, ref h2, unchecked((uint)k));
+                    MixHash(ref h1, ref h2, unchecked((uint)sky.m_Ints[k]));
+                }
+            }
+            if (sky.m_Vectors.Count > 0)
+            {
+                var keys = new int[sky.m_Vectors.Count];
+                int idx = 0;
+                foreach (var k in sky.m_Vectors.Keys) keys[idx++] = k;
+                Array.Sort(keys);
+                MixHash(ref h1, ref h2, 0x0EC70003UL ^ (ulong)keys.Length);
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    int k = keys[i];
+                    var v = sky.m_Vectors[k];
+                    MixHash(ref h1, ref h2, unchecked((uint)k));
+                    MixHash(ref h1, ref h2, ((ulong)FloatBitsNormalized(v.x) << 32) | FloatBitsNormalized(v.y));
+                    MixHash(ref h1, ref h2, ((ulong)FloatBitsNormalized(v.z) << 32) | FloatBitsNormalized(v.w));
+                }
+            }
+            if (sky.m_Matrices.Count > 0)
+            {
+                var keys = new int[sky.m_Matrices.Count];
+                int idx = 0;
+                foreach (var k in sky.m_Matrices.Keys) keys[idx++] = k;
+                Array.Sort(keys);
+                MixHash(ref h1, ref h2, 0xAA780004UL ^ (ulong)keys.Length);
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    int k = keys[i];
+                    var m = sky.m_Matrices[k];
+                    MixHash(ref h1, ref h2, unchecked((uint)k));
+                    for (int elem = 0; elem < 16; elem++)
+                        MixHash(ref h1, ref h2, FloatBitsNormalized(m[elem]));
+                }
+            }
+
+            bool cacheable = true;
+            if (sky.m_Textures.Count > 0)
+            {
+                var keys = new int[sky.m_Textures.Count];
+                int idx = 0;
+                foreach (var k in sky.m_Textures.Keys) keys[idx++] = k;
+                Array.Sort(keys);
+                MixHash(ref h1, ref h2, 0x7E770005UL ^ (ulong)keys.Length);
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    int k = keys[i];
+                    var slot = sky.m_Textures[k];
+                    MixHash(ref h1, ref h2, unchecked((uint)k));
+                    var tex = slot.Texture;
+                    if (tex != null && !tex.m_Destroyed)
+                    {
+                        if (tex is RenderTexture)
+                        {
+                            // RenderTexture contents can change without bumping Material.m_Version.
+                            cacheable = false;
+                            break;
+                        }
+                        if (AssetDatabaseRuntime.TryGetLocation(tex, out var texGuid, out var texFileId))
+                        {
+                            MixHash(ref h1, ref h2, 1UL);
+                            MixString(ref h1, ref h2, texGuid);
+                            MixHash(ref h1, ref h2, unchecked((ulong)texFileId));
+                        }
+                        else
+                        {
+                            MixHash(ref h1, ref h2, 2UL);
+                            MixHash(ref h1, ref h2, unchecked((uint)tex.GetInstanceID()));
+                        }
+                        MixHash(ref h1, ref h2, ((ulong)(uint)tex.width << 32) | (uint)tex.height);
+                        MixHash(ref h1, ref h2, tex.updateCount);
+                        var contentHash = tex.imageContentsHash;
+                        if (contentHash.isValid)
+                            MixString(ref h1, ref h2, contentHash.ToString());
+                    }
+                    else
+                    {
+                        MixHash(ref h1, ref h2, 0UL);
+                    }
+                    MixHash(ref h1, ref h2, ((ulong)FloatBitsNormalized(slot.Scale.x) << 32) | FloatBitsNormalized(slot.Scale.y));
+                    MixHash(ref h1, ref h2, ((ulong)FloatBitsNormalized(slot.Offset.x) << 32) | FloatBitsNormalized(slot.Offset.y));
+                    MixHash(ref h1, ref h2, (ulong)(int)slot.Element);
+                }
+            }
+            if (cacheable && sky.m_Keywords.Count > 0)
+            {
+                var kws = new string[sky.m_Keywords.Count];
+                int idx = 0;
+                foreach (var kw in sky.m_Keywords) kws[idx++] = kw;
+                Array.Sort(kws, StringComparer.Ordinal);
+                MixHash(ref h1, ref h2, 0xCE7D0006UL ^ (ulong)kws.Length);
+                for (int i = 0; i < kws.Length; i++)
+                    MixString(ref h1, ref h2, kws[i]);
+            }
+
+            var result = new AutoSkyboxMaterialKey(cacheable, h1, h2, shaderName);
+            if (!sky.HasParent)
+            {
+                s_LastSkyMatKeyInstanceId = id;
+                s_LastSkyMatKeyVersion = ver;
+                s_LastSkyMatKeyTexSyncEpoch = texSync;
+                s_LastSkyMatKeyTexDestroyedEpoch = texDest;
+                s_LastSkyMatKey = result;
+            }
+            return result;
+        }
+
+        static bool TryGetCachedAutoSkyboxProbe(in AutoSkyboxProbeCacheKey key, out SphericalHarmonicsL2 value)
+        {
+            if (key.Material.Cacheable)
+            {
+                for (int i = s_AutoSkyboxProbeCache.Count - 1; i >= 0; i--)
+                {
+                    if (s_AutoSkyboxProbeCache[i].Key.Equals(key))
+                    {
+                        var entry = s_AutoSkyboxProbeCache[i];
+                        if (i != s_AutoSkyboxProbeCache.Count - 1)
+                        {
+                            s_AutoSkyboxProbeCache.RemoveAt(i);
+                            s_AutoSkyboxProbeCache.Add(entry);
+                        }
+                        value = entry.Value;
+                        return true;
+                    }
+                }
+            }
+            value = default;
+            return false;
+        }
+
+        static void StoreCachedAutoSkyboxProbe(in AutoSkyboxProbeCacheKey key, SphericalHarmonicsL2 value)
+        {
+            if (!key.Material.Cacheable) return;
+            for (int i = s_AutoSkyboxProbeCache.Count - 1; i >= 0; i--)
+                if (s_AutoSkyboxProbeCache[i].Key.Equals(key))
+                    s_AutoSkyboxProbeCache.RemoveAt(i);
+            while (s_AutoSkyboxProbeCache.Count >= MaxAutoSkyboxCacheEntries)
+                s_AutoSkyboxProbeCache.RemoveAt(0);
+            s_AutoSkyboxProbeCache.Add((key, value));
+        }
+
+        static bool TryGetCachedAutoSkyboxReflection(in AutoSkyboxReflectionCacheKey key, out Cubemap value)
+        {
+            if (key.Probe.Material.Cacheable)
+            {
+                for (int i = s_AutoSkyboxReflectionCache.Count - 1; i >= 0; i--)
+                {
+                    var entry = s_AutoSkyboxReflectionCache[i];
+                    if (entry.Value == null || entry.Value.m_Destroyed)
+                    {
+                        s_AutoSkyboxReflectionCache.RemoveAt(i);
+                        continue;
+                    }
+                    if (entry.Key.Equals(key))
+                    {
+                        if (i != s_AutoSkyboxReflectionCache.Count - 1)
+                        {
+                            s_AutoSkyboxReflectionCache.RemoveAt(i);
+                            s_AutoSkyboxReflectionCache.Add(entry);
+                        }
+                        value = entry.Value;
+                        return true;
+                    }
+                }
+            }
+            value = null;
+            return false;
+        }
+
+        static void StoreCachedAutoSkyboxReflection(in AutoSkyboxReflectionCacheKey key, Cubemap value)
+        {
+            if (!key.Probe.Material.Cacheable || value == null || value.m_Destroyed) return;
+            for (int i = s_AutoSkyboxReflectionCache.Count - 1; i >= 0; i--)
+                if (s_AutoSkyboxReflectionCache[i].Key.Equals(key))
+                    s_AutoSkyboxReflectionCache.RemoveAt(i);
+            while (s_AutoSkyboxReflectionCache.Count >= MaxAutoSkyboxCacheEntries)
+                s_AutoSkyboxReflectionCache.RemoveAt(0);
+            s_AutoSkyboxReflectionCache.Add((key, value));
+        }
+
+        static void PruneDestroyedAutoSkyboxReflectionCacheEntries()
+        {
+            for (int i = s_AutoSkyboxReflectionCache.Count - 1; i >= 0; i--)
+            {
+                var cube = s_AutoSkyboxReflectionCache[i].Value;
+                if (cube == null || cube.m_Destroyed)
+                    s_AutoSkyboxReflectionCache.RemoveAt(i);
+            }
+        }
+
+        static bool IsReflectionCached(Cubemap cube)
+        {
+            for (int i = 0; i < s_AutoSkyboxReflectionCache.Count; i++)
+                if (ReferenceEquals(s_AutoSkyboxReflectionCache[i].Value, cube))
+                    return true;
+            return false;
+        }
 
         static void ClearAutoSkyboxSunSnapshotIfDone()
         {
@@ -1191,9 +1560,81 @@ namespace UnityEngine
         /// a scene loaded without lighting data requested automatic environment lighting (e.g.
         /// legacy <c>m_GIWorkflowMode: 0</c> with a <c>LightingSettings</c> asset, or
         /// <c>m_BakeOnSceneLoad</c>). Mirrors Unity 6000.0.71f1 Editor scene open and BuildPlayer
-        /// automatic environment baking.</summary>
+        /// automatic environment baking. When both probe and reflection miss the cache on the live
+        /// GPU path, a single 6-face skybox render feeds both outputs.</summary>
         internal static void ResolvePendingAutoSkyboxProbe()
         {
+            if (DynamicGI.InSkyRender) return;
+            if (s_PendingAutoSkyboxProbe
+                && s_PendingAutoSkyboxReflection
+                && s_BakeAutoSkyboxProbeForTests == null
+                && s_BakeAutoSkyboxReflectionForTests == null
+                && Native.IsReady
+                && CanAutoBakeSkyboxProbe()
+                && CanAutoBakeSkyboxReflection())
+            {
+                var colorSpace = QualitySettings.activeColorSpace;
+                var sunKey = CurrentSunKey(colorSpace);
+                var matKey = ComputeAutoSkyboxMaterialKey(s_Skybox);
+                var probeKey = new AutoSkyboxProbeCacheKey(matKey, colorSpace, sunKey);
+                int size = AutoSkyboxReflectionResolution();
+                var reflKey = new AutoSkyboxReflectionCacheKey(probeKey, size);
+                bool probeHit = TryGetCachedAutoSkyboxProbe(in probeKey, out var cachedProbe);
+                bool reflHit = TryGetCachedAutoSkyboxReflection(in reflKey, out var cachedCube);
+                if (!probeHit && !reflHit)
+                {
+                    if (!DynamicGI.SkyReadable()) return;
+                    var sunSnapshot = s_AutoSkyboxSunSnapshot;
+                    s_PendingAutoSkyboxProbe = false;
+                    s_PendingAutoSkyboxReflection = false;
+                    if (s_SettingsOwner != null)
+                    {
+                        s_SettingsOwner.PendingAutoSkyboxProbe = false;
+                        s_SettingsOwner.PendingAutoSkyboxReflection = false;
+                    }
+                    bool gamma = colorSpace == ColorSpace.Gamma;
+                    var prevOverride = LightingGlobals.s_AutoSkyboxSunOverride;
+                    LightingGlobals.s_AutoSkyboxSunOverride = sunSnapshot;
+                    SphericalHarmonicsL2? bakedProbe = null;
+                    Cubemap bakedCube = null;
+                    try
+                    {
+                        if (DynamicGI.TryCaptureSkyboxProbeAndFaces(size, captureProbe: true, captureFaces: true, out var sh, out var faces))
+                        {
+                            s_AutoSkyboxSharedCaptureCount++;
+                            bakedProbe = sh;
+                            try
+                            {
+                                bakedCube = RealtimeGI.DefaultReflection(size, faces, gamma, persistent: true);
+                            }
+                            catch (Exception e)
+                            {
+                                Debug.LogWarning($"Unbound: automatic skybox default reflection bake failed: {e.Message}");
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        LightingGlobals.s_AutoSkyboxSunOverride = prevOverride;
+                    }
+                    ClearAutoSkyboxSunSnapshotIfDone();
+                    if (bakedProbe.HasValue)
+                    {
+                        StoreCachedAutoSkyboxProbe(in probeKey, bakedProbe.Value);
+                        s_BakedProbe = bakedProbe;
+                        if (s_SettingsOwner != null) s_SettingsOwner.BakedProbe = bakedProbe;
+                    }
+                    if (bakedCube != null && !bakedCube.m_Destroyed)
+                    {
+                        s_OwnedAutoSkyboxReflections.Add(bakedCube);
+                        StoreCachedAutoSkyboxReflection(in reflKey, bakedCube);
+                        s_BakedReflection = bakedCube;
+                        if (s_SettingsOwner != null) s_SettingsOwner.BakedReflection = bakedCube;
+                    }
+                    PruneUnreferencedAutoSkyboxReflections();
+                    return;
+                }
+            }
             ResolvePendingAutoSkyboxAmbient();
             ResolvePendingAutoSkyboxReflection();
         }
@@ -1212,25 +1653,14 @@ namespace UnityEngine
             }
             var colorSpace = QualitySettings.activeColorSpace;
             var sunKey = CurrentSunKey(colorSpace);
-            var key = (
-                s_Skybox.GetInstanceID(),
-                s_Skybox.m_Version,
-                colorSpace,
-                sunKey.HasSun,
-                sunKey.SunX,
-                sunKey.SunY,
-                sunKey.SunZ,
-                sunKey.SunR,
-                sunKey.SunG,
-                sunKey.SunB
-            );
+            var key = new AutoSkyboxProbeCacheKey(ComputeAutoSkyboxMaterialKey(s_Skybox), colorSpace, sunKey);
             SphericalHarmonicsL2? probe;
-            if (s_AutoSkyboxProbeKey.HasValue && s_AutoSkyboxProbeKey.Value == key)
+            if (TryGetCachedAutoSkyboxProbe(in key, out var cached))
             {
                 s_PendingAutoSkyboxProbe = false;
                 if (s_SettingsOwner != null) s_SettingsOwner.PendingAutoSkyboxProbe = false;
                 ClearAutoSkyboxSunSnapshotIfDone();
-                probe = s_AutoSkyboxProbeCached;
+                probe = cached;
             }
             else
             {
@@ -1250,10 +1680,7 @@ namespace UnityEngine
                 }
                 ClearAutoSkyboxSunSnapshotIfDone();
                 if (probe.HasValue)
-                {
-                    s_AutoSkyboxProbeKey = key;
-                    s_AutoSkyboxProbeCached = probe.Value;
-                }
+                    StoreCachedAutoSkyboxProbe(in key, probe.Value);
             }
             if (probe.HasValue)
             {
@@ -1277,29 +1704,15 @@ namespace UnityEngine
             int size = AutoSkyboxReflectionResolution();
             var colorSpace = QualitySettings.activeColorSpace;
             var sunKey = CurrentSunKey(colorSpace);
-            var key = (
-                s_Skybox.GetInstanceID(),
-                s_Skybox.m_Version,
-                size,
-                colorSpace,
-                sunKey.HasSun,
-                sunKey.SunX,
-                sunKey.SunY,
-                sunKey.SunZ,
-                sunKey.SunR,
-                sunKey.SunG,
-                sunKey.SunB
-            );
+            var probeKey = new AutoSkyboxProbeCacheKey(ComputeAutoSkyboxMaterialKey(s_Skybox), colorSpace, sunKey);
+            var key = new AutoSkyboxReflectionCacheKey(probeKey, size);
             Cubemap cube = null;
-            if (s_AutoSkyboxReflectionKey.HasValue
-                && s_AutoSkyboxReflectionKey.Value == key
-                && s_AutoSkyboxReflectionCached != null
-                && !s_AutoSkyboxReflectionCached.m_Destroyed)
+            if (TryGetCachedAutoSkyboxReflection(in key, out var cached))
             {
                 s_PendingAutoSkyboxReflection = false;
                 if (s_SettingsOwner != null) s_SettingsOwner.PendingAutoSkyboxReflection = false;
                 ClearAutoSkyboxSunSnapshotIfDone();
-                cube = s_AutoSkyboxReflectionCached;
+                cube = cached;
             }
             else
             {
@@ -1312,9 +1725,14 @@ namespace UnityEngine
                 LightingGlobals.s_AutoSkyboxSunOverride = sunSnapshot;
                 try
                 {
-                    cube = testHook != null
-                        ? testHook(size, gamma)
-                        : RealtimeGI.DefaultReflection(size, RealtimeGI.SkyboxFaces(size), gamma, persistent: true);
+                    if (testHook != null)
+                    {
+                        cube = testHook(size, gamma);
+                    }
+                    else if (DynamicGI.TryCaptureSkyboxProbeAndFaces(size, captureProbe: false, captureFaces: true, out _, out var faces))
+                    {
+                        cube = RealtimeGI.DefaultReflection(size, faces, gamma, persistent: true);
+                    }
                 }
                 catch (Exception e)
                 {
@@ -1328,8 +1746,7 @@ namespace UnityEngine
                 if (cube != null && !cube.m_Destroyed)
                 {
                     s_OwnedAutoSkyboxReflections.Add(cube);
-                    s_AutoSkyboxReflectionKey = key;
-                    s_AutoSkyboxReflectionCached = cube;
+                    StoreCachedAutoSkyboxReflection(in key, cube);
                 }
             }
             if (cube != null && !cube.m_Destroyed)
@@ -1351,7 +1768,7 @@ namespace UnityEngine
                     (dead ??= new System.Collections.Generic.List<Cubemap>()).Add(owned);
                     continue;
                 }
-                if (ReferenceEquals(owned, s_AutoSkyboxReflectionCached) || IsReflectionReferencedByAnyScene(owned))
+                if (IsReflectionCached(owned) || IsReflectionReferencedByAnyScene(owned))
                     continue;
                 Object.DestroyImmediate(owned);
                 (dead ??= new System.Collections.Generic.List<Cubemap>()).Add(owned);

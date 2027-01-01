@@ -125,53 +125,129 @@ namespace UnityEngine
         /// it for both.</summary>
         public static void SetEnvironmentData(float[] input) => RealtimeGI.SetEnvironmentData(input);
 
+        static readonly (Vector3 forward, Vector3 up)[] s_CubeFaces =
+        {
+            (Vector3.right, Vector3.up),
+            (Vector3.left, Vector3.up),
+            (Vector3.up, Vector3.back),
+            (Vector3.down, Vector3.forward),
+            (Vector3.forward, Vector3.up),
+            (Vector3.back, Vector3.up),
+        };
+
         /// <summary>The ambient probe of the skybox at ambient intensity 1 (null without a
         /// skybox): what DynamicGI.UpdateEnvironment derives and a bake stores.</summary>
-        internal static SphericalHarmonicsL2? SkyboxProbe()
+        internal static SphericalHarmonicsL2? SkyboxProbe() =>
+            TryCaptureSkyboxProbeAndFaces(EnvironmentSize, captureProbe: true, captureFaces: false, out var sh, out _)
+                ? sh
+                : null;
+
+        /// <summary>Renders the six skybox cubemap faces once and derives the SH ambient probe,
+        /// the linear top-down face buffer for <see cref="RealtimeGI.DefaultReflection"/>, or both
+        /// from that single 6-face readback (halving synchronous GPU readbacks on cache misses).</summary>
+        internal static bool TryCaptureSkyboxProbeAndFaces(
+            int reflectionSize,
+            bool captureProbe,
+            bool captureFaces,
+            out SphericalHarmonicsL2 probe,
+            out float[] faces)
         {
+            probe = default;
+            faces = null;
+            if (!captureProbe && !captureFaces) return false;
             var sky = RenderSettings.skybox;
-            if (sky == null || IsSkyCaptureDeferred) return null;
-            int n = EnvironmentSize;
+            if (sky == null || IsSkyCaptureDeferred) return false;
+            int n = captureFaces ? reflectionSize : EnvironmentSize;
             bool gamma = SkyIsGammaEncoded;
-            var readback = new Texture2D(n, n, TextureFormat.RGBAFloat, false, true);
-            var coefficients = new double[3, 9];
-            var faces = new (Vector3 forward, Vector3 up)[]
+            if (s_SkyReadback == null || s_SkyReadback.m_Destroyed || s_SkyReadback.width != n)
             {
-                (Vector3.right, Vector3.up), (Vector3.left, Vector3.up), (Vector3.up, Vector3.back),
-                (Vector3.down, Vector3.forward), (Vector3.forward, Vector3.up), (Vector3.back, Vector3.up),
-            };
-            try
+                if (s_SkyReadback != null && !s_SkyReadback.m_Destroyed)
+                    Object.DestroyImmediate(s_SkyReadback);
+                s_SkyReadback = new Texture2D(n, n, TextureFormat.RGBAFloat, false, true)
+                    { hideFlags = HideFlags.HideAndDontSave };
+            }
+            var coefficients = captureProbe ? new double[3, 9] : null;
+            if (captureFaces)
+                faces = new float[6 * n * n * 3];
+            for (int face = 0; face < 6; face++)
             {
-                foreach (var (forward, up) in faces)
+                var (forward, up) = s_CubeFaces[face];
+                RenderSky(n, forward, up, s_SkyReadback);
+                var pixels = s_SkyReadback.GetPixelData<Color>(0).AsReadOnlySpan();
+                if (captureProbe)
+                    AccumulateFaceToSH(coefficients, n, forward, up, pixels, gamma);
+                if (captureFaces)
+                    CopyFaceToLinearTopDown(n, face, pixels, faces, gamma);
+            }
+            if (captureProbe)
+                probe = FinalizeSH(coefficients);
+            return true;
+        }
+
+        internal static void AccumulateFaceToSH(
+            double[,] coefficients,
+            int n,
+            Vector3 forward,
+            Vector3 up,
+            ReadOnlySpan<Color> pixelsBottomUp,
+            bool gamma)
+        {
+            var rotation = QuaternionMath.LookRotation(forward, up);
+            var right = rotation * Vector3.right;
+            var cameraUp = rotation * Vector3.up;
+            double step = 2.0 / n;
+            double stepSq = step * step;
+            for (int y = 0; y < n; y++)
+            {
+                float v = (y + 0.5f) / n * 2f - 1f;
+                int rowBase = y * n;
+                for (int x = 0; x < n; x++)
                 {
-                    RenderSky(n, forward, up, readback);
-                    var pixels = readback.GetPixels();
-                    var rotation = QuaternionMath.LookRotation(forward, up);
-                    var right = rotation * Vector3.right;
-                    var cameraUp = rotation * Vector3.up;
-                    for (int y = 0; y < n; y++)
-                        for (int x = 0; x < n; x++)
-                        {
-                            float u = (x + 0.5f) / n * 2f - 1f, v = (y + 0.5f) / n * 2f - 1f;
-                            var direction = forward + u * right + v * cameraUp;
-                            double length2 = 1.0 + u * u + v * v;
-                            double weight = (2.0 / n) * (2.0 / n) / (length2 * Math.Sqrt(length2));
-                            direction.Normalize();
-                            var radiance = pixels[y * n + x];
-                            Accumulate(coefficients, gamma ? radiance.linear : radiance, direction, weight);
-                        }
+                    float u = (x + 0.5f) / n * 2f - 1f;
+                    var direction = forward + u * right + v * cameraUp;
+                    double length2 = 1.0 + u * u + v * v;
+                    double weight = stepSq / (length2 * Math.Sqrt(length2));
+                    direction.Normalize();
+                    var radiance = pixelsBottomUp[rowBase + x];
+                    Accumulate(coefficients, gamma ? radiance.linear : radiance, direction, weight);
                 }
             }
-            finally
-            {
-                Object.DestroyImmediate(readback);
-            }
+        }
+
+        internal static SphericalHarmonicsL2 FinalizeSH(double[,] coefficients)
+        {
             var sh = new SphericalHarmonicsL2();
             for (int c = 0; c < 3; c++)
                 for (int k = 0; k < 9; k++)
                     sh[c, k] = (float)coefficients[c, k];
             return sh;
         }
+
+        internal static void CopyFaceToLinearTopDown(
+            int size,
+            int faceIndex,
+            ReadOnlySpan<Color> pixelsBottomUp,
+            float[] dstFaces,
+            bool gamma)
+        {
+            int at = faceIndex * size * size * 3;
+            for (int y = 0; y < size; y++)
+            {
+                int srcRow = (size - 1 - y) * size;
+                int dstRow = at + y * size * 3;
+                for (int x = 0; x < size; x++)
+                {
+                    var c = pixelsBottomUp[srcRow + x];
+                    int i = dstRow + 3 * x;
+                    dstFaces[i] = ScaleSkyTexel(c.r, gamma);
+                    dstFaces[i + 1] = ScaleSkyTexel(c.g, gamma);
+                    dstFaces[i + 2] = ScaleSkyTexel(c.b, gamma);
+                }
+            }
+        }
+
+        static float ScaleSkyTexel(float texel, bool gamma) =>
+            texel > 0f ? Mathf.GammaToLinearSpace(gamma ? texel : Mathf.LinearToGammaSpace(texel)) : 0f;
 
         /// <summary>Whether <see cref="RenderSky"/> reads back gamma-encoded colors: in a
         /// gamma-space project the sky draws them (tests/projects/realtimegi
@@ -186,6 +262,7 @@ namespace UnityEngine
         internal static bool InSkyRender;
         /// <summary>The capture's targets by size: the ambient probe's and realtime GI's.</summary>
         static readonly Dictionary<int, RenderTexture> s_SkyTargets = new Dictionary<int, RenderTexture>();
+        static Texture2D s_SkyReadback;
 
         /// <summary>Renders the skybox as a 90-degree camera at the origin looking along
         /// <paramref name="forward"/> with <paramref name="up"/> sees it into
