@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using UnityEngine;
 using Unbound.Box2D.Dynamics;
 using Unbound.Box2D.Dynamics.Contacts;
@@ -115,68 +116,157 @@ namespace Unbound.Runtime
             else body.ApplyLinearImpulseToCenter(impulse, true);
         }
 
+        // A collider can move between worlds. A fresh stamp for each index prevents
+        // stale links after a swap removal, an exit, or a step of a different world.
+        static ulong s_PairPass, s_BuoyancyPass;
+
+        static void IndexPairs(List<Physics2DWorld.Pair> pairs)
+        {
+            s_PairPass++;
+            Physics2DWorld.s_EffectorPairVisits += pairs.Count;
+            // Prepending in reverse preserves the dense pair order per source.
+            for (int i = pairs.Count - 1; i >= 0; i--)
+            {
+                var pair = pairs[i];
+                if (pair.Touching <= 0) continue;
+                if (pair.A.m_UsedByEffector) pair.NextEffectorA = Link(pair.A, i);
+                if (pair.B.m_UsedByEffector) pair.NextEffectorB = Link(pair.B, i);
+            }
+
+            static int Link(Collider2D source, int index)
+            {
+                int next = source.m_EffectorPass == s_PairPass ? source.m_FirstEffectorPair : -1;
+                source.m_EffectorPass = s_PairPass;
+                source.m_FirstEffectorPair = index;
+                return next;
+            }
+        }
+
+        internal struct VolumeTarget
+        {
+            internal Body Body;
+            internal Collider2D Source, Target;
+            internal float Area;
+            internal V2 Weighted;
+        }
+
+        // Reuse a dense buffer in first-encounter order for each effector's random
+        // draws. A previous slot is just a hint until the body identity matches.
+        static ref VolumeTarget TargetFor(List<VolumeTarget> targets, Rigidbody2D rb)
+        {
+            int slot = rb.m_EffectorSlot;
+            if (slot >= targets.Count || !ReferenceEquals(targets[slot].Body, rb.m_Body))
+            {
+                rb.m_EffectorSlot = slot = targets.Count;
+                targets.Add(new VolumeTarget { Body = rb.m_Body });
+            }
+            return ref CollectionsMarshal.AsSpan(targets)[slot];
+        }
+
         // Volume forces are queued after integration and survive until the next step.
-        // Compound bodies receive Area/Point force once; their application points differ.
         internal static void AfterStep(float dt)
         {
             if (dt <= 0f || s_Effectors.Count == 0) return;
-            foreach (var effector in s_Effectors.Values)
+            var space = Physics2DWorld.CurrentSpace;
+            var pairs = space.ContactPairs;
+            if (pairs.Count == 0) return;
+            var targets = space.EffectorTargets;
+            bool indexed = false;
+            foreach (var item in s_Effectors)
             {
-                // Only the effectors of the physics scene that was just stepped act.
-                if (!Physics2DWorld.InCurrentSpace(effector.m_GameObject)) continue;
-                if (effector is BuoyancyEffector2D buoyancy) { Float(buoyancy); continue; }
-                if (effector is not AreaEffector2D && effector is not PointEffector2D) continue;
-                var targets = new Dictionary<Body, (Collider2D source, Collider2D target)>();
+                var effector = item.Value;
+                if (effector is not (AreaEffector2D or PointEffector2D or BuoyancyEffector2D)
+                    || !Physics2DWorld.InCurrentSpace(effector.m_GameObject)) continue;
+                var fluid = effector as BuoyancyEffector2D;
+                float level = 0f;
+                if (fluid != null)
+                {
+                    s_BuoyancyPass++;
+                    level = fluid.transform.position.y + fluid.m_Surface * fluid.transform.lossyScale.y;
+                }
                 foreach (var component in effector.m_GameObject.m_Components)
                 {
                     if (component is not Collider2D source || !source.m_UsedByEffector || !source.isActiveAndEnabled) continue;
-                    foreach (var pair in Physics2DWorld.PairsOf(source))
+                    if (!indexed) { IndexPairs(pairs); indexed = true; }
+                    if (source.m_EffectorPass != s_PairPass) continue;
+                    int index = source.m_FirstEffectorPair;
+                    while (index >= 0)
                     {
-                        var target = ReferenceEquals(pair.A, source) ? pair.B : pair.A;
-                        var body = target.attachedRigidbody?.m_Body;
-                        if (body == null || !body.IsEnabled || body.BodyType != BodyType.DynamicBody) continue;
-                        if (!targets.TryGetValue(body, out var previous) || body.Fixtures.FindIndex(f => ReferenceEquals(f.UserData, target))
-                            < body.Fixtures.FindIndex(f => ReferenceEquals(f.UserData, previous.target))) targets[body] = (source, target);
+                        var pair = pairs[index];
+                        bool a = ReferenceEquals(pair.A, source);
+                        index = a ? pair.NextEffectorA : pair.NextEffectorB;
+                        var target = a ? pair.B : pair.A;
+                        // The just-solved fixtures already have their attachments.
+                        var rb = target.m_AttachedBody;
+                        if (rb?.m_Body is not { IsEnabled: true, BodyType: BodyType.DynamicBody }) continue;
+                        if (fluid != null)
+                        {
+                            if (target.m_IsTrigger || target.m_BuoyancyPass == s_BuoyancyPass || !Overlap(source, target)) continue;
+                            target.m_BuoyancyPass = s_BuoyancyPass;
+                            foreach (var fixture in target.m_Fixtures)
+                            {
+                                float area = Submerged(fixture, level, out var center);
+                                if (area <= 0f) continue;
+                                ref var submerged = ref TargetFor(targets, rb);
+                                submerged.Area += area;
+                                submerged.Weighted += area * center;
+                            }
+                        }
+                        else
+                        {
+                            ref var entry = ref TargetFor(targets, rb);
+                            if (entry.Target != null && target.m_FixtureOrder >= entry.Target.m_FixtureOrder) continue;
+                            entry.Source = source;
+                            entry.Target = target;
+                        }
                     }
                 }
-                foreach (var entry in targets)
-                {
-                    var body = entry.Key; var source = entry.Value.source; var target = entry.Value.target;
-                    V2 force, point; float drag, angularDrag;
-                    if (effector is AreaEffector2D area)
-                    {
-                        float angle = area.m_Angle + (area.m_GlobalAngle ? 0f : effector.transform.eulerAngles.z);
-                        float radians = angle * Mathf.Deg2Rad;
-                        float magnitude = area.m_Force + area.m_Variation * area.m_Random.NextValue();
-                        force = magnitude * new V2(Mathf.Cos(radians), Mathf.Sin(radians));
-                        point = area.m_Target == EffectorSelection2D.Collider ? ShapeCenter(body) : body.GetWorldCenter();
-                        drag = area.m_Drag; angularDrag = area.m_AngularDrag;
-                    }
-                    else
-                    {
-                        var p = (PointEffector2D)effector;
-                        point = p.m_Target == EffectorSelection2D.Collider ? Center(target) : body.GetWorldCenter();
-                        var origin = p.m_Source == EffectorSelection2D.Collider ? Center(source) : Physics2DWorld.ToB2((Vector2)effector.transform.position);
-                        var delta = point - origin; float distance = delta.Length();
-                        float magnitude = p.m_Force + p.m_Variation * p.m_Random.NextValue();
-                        float scaled = Mathf.Max(.0001f, distance * p.m_DistanceScale);
-                        if (p.m_Mode == EffectorForceMode2D.InverseLinear) magnitude /= scaled;
-                        else if (p.m_Mode == EffectorForceMode2D.InverseSquared) magnitude /= scaled * scaled;
-                        force = distance > 0f ? magnitude * (delta / distance) : V2.Zero;
-                        drag = p.m_Drag; angularDrag = p.m_AngularDrag;
-                    }
-                    body.ApplyForce(force, point, true);
-                    body.LinearVelocity *= 1f / (1f + dt * drag);
-                    body.AngularVelocity *= 1f / (1f + dt * angularDrag);
-                }
+                if (fluid != null) Float(fluid, targets);
+                else ApplyForces(effector, targets, dt);
+                targets.Clear();
             }
         }
+
+        static void ApplyForces(Effector2D effector, List<VolumeTarget> targets, float dt)
+        {
+            foreach (var entry in targets)
+            {
+                var body = entry.Body; var source = entry.Source; var target = entry.Target;
+                V2 force, point; float drag, angularDrag;
+                if (effector is AreaEffector2D area)
+                {
+                    float angle = area.m_Angle + (area.m_GlobalAngle ? 0f : effector.transform.eulerAngles.z);
+                    float radians = angle * Mathf.Deg2Rad;
+                    float magnitude = area.m_Force + area.m_Variation * area.m_Random.NextValue();
+                    force = magnitude * new V2(Mathf.Cos(radians), Mathf.Sin(radians));
+                    point = area.m_Target == EffectorSelection2D.Collider ? ShapeCenter(body) : body.GetWorldCenter();
+                    drag = area.m_Drag; angularDrag = area.m_AngularDrag;
+                }
+                else
+                {
+                    var p = (PointEffector2D)effector;
+                    point = p.m_Target == EffectorSelection2D.Collider ? Center(target) : body.GetWorldCenter();
+                    var origin = p.m_Source == EffectorSelection2D.Collider ? Center(source) : Physics2DWorld.ToB2((Vector2)effector.transform.position);
+                    var delta = point - origin; float distance = delta.Length();
+                    float magnitude = p.m_Force + p.m_Variation * p.m_Random.NextValue();
+                    float scaled = Mathf.Max(.0001f, distance * p.m_DistanceScale);
+                    if (p.m_Mode == EffectorForceMode2D.InverseLinear) magnitude /= scaled;
+                    else if (p.m_Mode == EffectorForceMode2D.InverseSquared) magnitude /= scaled * scaled;
+                    force = distance > 0f ? magnitude * (delta / distance) : V2.Zero;
+                    drag = p.m_Drag; angularDrag = p.m_AngularDrag;
+                }
+                body.ApplyForce(force, point, true);
+                body.LinearVelocity *= 1f / (1f + dt * drag);
+                body.AngularVelocity *= 1f / (1f + dt * angularDrag);
+            }
+        }
+
         static V2 Center(Collider2D collider)
         {
             return BoundsCenter(collider.m_Fixtures, Physics2DWorld.ToB2((Vector2)collider.transform.position));
         }
         static V2 ShapeCenter(Body body) => BoundsCenter(body.Fixtures, body.GetPosition());
-        static V2 BoundsCenter(IEnumerable<Fixture> fixtures, V2 fallback)
+        static V2 BoundsCenter(List<Fixture> fixtures, V2 fallback)
         {
             bool any = false; V2 min = default, max = default;
             foreach (var fixture in fixtures)
@@ -193,35 +283,11 @@ namespace Unbound.Runtime
             }
             return any ? .5f * (min + max) : fallback;
         }
-        static void Float(BuoyancyEffector2D effector)
+        static void Float(BuoyancyEffector2D effector, List<VolumeTarget> submerged)
         {
-            var colliders = new HashSet<Collider2D>();
-            foreach (var component in effector.m_GameObject.m_Components)
-            {
-                if (component is not Collider2D source || !source.m_UsedByEffector || !source.isActiveAndEnabled) continue;
-                foreach (var pair in Physics2DWorld.PairsOf(source))
-                {
-                    var target = ReferenceEquals(pair.A, source) ? pair.B : pair.A;
-                    if (!target.m_IsTrigger && Overlap(source, target)) colliders.Add(target);
-                }
-            }
-            float level = effector.transform.position.y + effector.m_Surface * effector.transform.lossyScale.y;
-            var submerged = new Dictionary<Body, (float area, V2 weighted)>();
-            foreach (var collider in colliders)
-            {
-                var body = collider.attachedRigidbody?.m_Body;
-                if (body == null || !body.IsEnabled || body.BodyType != BodyType.DynamicBody) continue;
-                foreach (var fixture in collider.m_Fixtures)
-                {
-                    float area = Submerged(fixture, level, out var center);
-                    if (area <= 0f) continue;
-                    submerged.TryGetValue(body, out var previous);
-                    submerged[body] = (previous.area + area, previous.weighted + area * center);
-                }
-            }
             foreach (var entry in submerged)
             {
-                var body = entry.Key; float area = entry.Value.area; var center = entry.Value.weighted / area;
+                var body = entry.Body; float area = entry.Area; var center = entry.Weighted / area;
                 float flow = effector.m_Flow + effector.m_Variation * effector.m_Random.NextValue();
                 float angle = effector.m_FlowAngle * Mathf.Deg2Rad;
                 var force = -effector.m_Density * area * body.GravityScale * Physics2DWorld.ToB2(Physics2D.s_Gravity);
@@ -247,34 +313,44 @@ namespace Unbound.Runtime
                 return area;
             }
             if (fixture.Shape is not PolygonShape polygon) return 0f; // Edges have no submerged area.
-            V2[] vertices;
+            Span<V2> rectangle = stackalloc V2[4];
+            scoped ReadOnlySpan<V2> vertices;
             if (polygon is CapsuleShape capsule)
             {
                 // Unity's fluid calculation uses the capsule's oriented bounding rectangle.
                 var delta = capsule.P2 - capsule.P1;
                 var axis = (delta.LengthSquared() > 0f ? V2.Normalize(delta) : V2.UnitY) * capsule.Radius;
                 var side = new V2(axis.Y, -axis.X);
-                vertices = new[] { capsule.P1 - axis + side, capsule.P2 + axis + side, capsule.P2 + axis - side, capsule.P1 - axis - side };
-                if (vertices.All(v => fixture.Body.GetWorldPoint(v).Y < level))
+                rectangle[0] = capsule.P1 - axis + side;
+                rectangle[1] = capsule.P2 + axis + side;
+                rectangle[2] = capsule.P2 + axis - side;
+                rectangle[3] = capsule.P1 - axis - side;
+                vertices = rectangle;
+                bool immersed = true;
+                foreach (var vertex in vertices)
+                    if (!(fixture.Body.GetWorldPoint(vertex).Y < level)) { immersed = false; break; }
+                if (immersed)
                 {
                     // Fully immersed capsules use their true mass area, unlike the partial clip.
                     capsule.ComputeMass(out var mass, 1f); center = fixture.Body.GetWorldPoint(mass.Center); return mass.Mass;
                 }
             }
-            else vertices = polygon.Vertices.Take(polygon.Count).ToArray();
-            var points = new List<V2>(vertices.Length + 2);
+            else vertices = polygon.Vertices.AsSpan(0, polygon.Count);
+            // At most one intersection and one retained vertex per polygon edge.
+            Span<V2> points = stackalloc V2[2 * PolygonShape.MaxPolygonVertices];
+            int count = 0;
             V2 previous = fixture.Body.GetWorldPoint(vertices[vertices.Length - 1]);
             for (int i = 0; i < vertices.Length; i++)
             {
                 V2 current = fixture.Body.GetWorldPoint(vertices[i]);
                 if ((previous.Y < level) != (current.Y < level))
-                    points.Add(previous + (current - previous) * ((level - previous.Y) / (current.Y - previous.Y)));
-                if (current.Y < level) points.Add(current);
+                    points[count++] = previous + (current - previous) * ((level - previous.Y) / (current.Y - previous.Y));
+                if (current.Y < level) points[count++] = current;
                 previous = current;
             }
-            if (points.Count < 3) return 0f;
+            if (count < 3) return 0f;
             V2 origin = points[0], weighted = V2.Zero; float twiceArea = 0f;
-            for (int i = 1; i + 1 < points.Count; i++)
+            for (int i = 1; i + 1 < count; i++)
             {
                 V2 a = points[i] - origin, b = points[i + 1] - origin;
                 float cross = a.X * b.Y - a.Y * b.X;

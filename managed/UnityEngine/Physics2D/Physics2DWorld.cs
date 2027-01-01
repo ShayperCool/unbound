@@ -91,6 +91,8 @@ namespace Unbound.Runtime
             // Native getters filter the scene's dense touching-pair list. Removal
             // fills a slot from the end. Solver edges keep their linked order.
             internal readonly List<Pair> ContactPairs = new List<Pair>();
+            internal readonly List<Physics2DEffectors.VolumeTarget> EffectorTargets = new();
+            internal ulong FixtureOrder;
             internal int TriggerPairCount;
             internal uint ContactPairRemovalVersion;
             internal int SubStepCount;
@@ -498,6 +500,8 @@ namespace Unbound.Runtime
             rb.m_Registered = true;
             rb.m_Space = s_Space;
             s_Rigidbodies.Add(rb);
+            // At most one target per rigidbody, even for compound overlaps.
+            s_Space.EffectorTargets.EnsureCapacity(s_Rigidbodies.Count);
             rb.m_TransformVersion = -1;
             s_StructureDirty = true;
             s_AttachmentDirty = true;
@@ -817,6 +821,9 @@ namespace Unbound.Runtime
             }
             float friction = c.m_EffectiveFriction;
             float bounciness = c.m_EffectiveBounciness;
+            // A rebuild appends all of this collider's fixtures together. Removing
+            // earlier fixtures preserves relative order, so no FindIndex is needed.
+            c.m_FixtureOrder = ++s_Space.FixtureOrder;
             foreach (var shape in s_ShapeBuffer)
             {
                 var fixture = body.CreateFixture(new FixtureDef
@@ -1641,6 +1648,7 @@ namespace Unbound.Runtime
             internal bool FirstIsB;
             internal bool PublicListed;
             internal int PublicListIndex = -1;
+            internal int NextEffectorA, NextEffectorB;
             internal bool Pooled;
             internal ulong DispatchStamp;
             internal bool VelocityCaptured;
@@ -1697,17 +1705,7 @@ namespace Unbound.Runtime
         internal static Pair FindPair(Collider2D a, Collider2D b) =>
             SpaceOf(a).Pairs.TryGetValue(new PairKey(a, b), out var pair) ? pair : null;
 
-        /// <summary>The pairs a collider is part of.</summary>
-        internal static IEnumerable<Pair> PairsOf(Collider2D c)
-        {
-            var pairs = SpaceOf(c).ContactPairs;
-            s_EffectorPairVisits += pairs.Count;
-            for (int i = 0; i < pairs.Count; i++)
-            {
-                var p = pairs[i];
-                if (p.Touching > 0 && (p.A == (object)c || p.B == (object)c)) yield return p;
-            }
-        }
+        internal static Space CurrentSpace => s_Space;
 
         internal sealed class Listener : IContactListener
         {

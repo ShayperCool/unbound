@@ -40,6 +40,7 @@ namespace UnityEngine
         internal bool m_BodyDirty;
         internal bool m_MassDirty;
         internal int m_AttachedColliderCount;
+        internal int m_EffectorSlot;
         internal Vector2 m_PendingVelocity;
         internal float m_PendingAngularVelocity;
         internal float m_PendingInertia;

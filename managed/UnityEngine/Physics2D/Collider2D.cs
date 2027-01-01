@@ -40,6 +40,9 @@ namespace UnityEngine
         internal Rigidbody2D m_AttachedBody;
         internal Body m_StaticBody;
         internal readonly List<Fixture> m_Fixtures = new List<Fixture>();
+        // Links into the stepped world's dense contact list, valid only for this pass.
+        internal ulong m_EffectorPass, m_BuoyancyPass, m_FixtureOrder;
+        internal int m_FirstEffectorPair;
         internal int m_TransformVersion = -1;
         internal Matrix4x4 m_ShapeMatrix;
         internal int m_Layer;
