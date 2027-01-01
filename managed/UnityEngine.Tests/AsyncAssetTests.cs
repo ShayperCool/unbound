@@ -1,0 +1,240 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Unbound.Runtime;
+using UnityEngine.SceneManagement;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Frames")]
+    public sealed class AsyncAssetTests : IDisposable
+    {
+        const string Guid = "70ed739abdf5466e88a706674cd7f265";
+        const string File = "CAB-async";
+        const string Path = "Assets/Resources/stone.mat";
+        readonly IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
+        readonly bool m_Playing = EditorSession.IsPlaying;
+        readonly int m_Frame = Time.s_FrameCount;
+        readonly Func<string, List<YDocument>> m_Loader = Native.DocumentLoaderOverride;
+        readonly Func<string, AssetDatabaseRuntime.AssetInfo> m_Info = AssetDatabaseRuntime.InfoOverride;
+        readonly Func<string, bool, List<(string, string)>> m_Find = Resources.PackedFinder;
+        readonly int m_Main = Environment.CurrentManagedThreadId;
+        readonly ManualResetEventSlim m_Entered = new(), m_Resume = new();
+        readonly AssetBundle m_Bundle = new() { m_NativeId = 57, m_AssetFile = File };
+        int m_Reads, m_Reader;
+        string m_Key;
+
+        public AsyncAssetTests()
+        {
+            SceneManagerInternal.ResetPending();
+            EditorSession.IsPlaying = true;
+            m_Bundle.m_Files.Add(File);
+            m_Bundle.m_Container.Add(("assets/stone.mat", 0, 0, 42));
+            BundleFiles.Register(m_Bundle, File);
+            Resources.PackedFinder = (path, _) => path == "stone" ? new() { (Guid, Path) } : new();
+            AssetDatabaseRuntime.InfoOverride = guid => new() { Guid = guid, Path = Path, Kind = "yaml", MainFileId = 42 };
+            Native.DocumentLoaderOverride = key =>
+            {
+                Interlocked.Increment(ref m_Reads);
+                m_Reader = Environment.CurrentManagedThreadId;
+                m_Key = key;
+                m_Entered.Set();
+                if (m_Reader != m_Main && !m_Resume.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                return new() { Document(42) };
+            };
+        }
+
+        static YDocument Document(long id) => new()
+        {
+            FileId = id, TypeName = "Material", ClassId = 21,
+            Body = new YNode
+            {
+                Kind = YKind.Map, Keys = new[] { "m_Name" },
+                Values = new[] { YNode.MakeScalar("stone") }
+            }
+        };
+
+        public void Dispose()
+        {
+            m_Resume.Set();
+            SceneManagerInternal.ResetPending();
+            if (m_Bundle != null) m_Bundle.Unload(true);
+            AssetDatabaseRuntime.Invalidate(Guid);
+            AssetDatabaseRuntime.ForgetPersistentIds(Guid);
+            Native.DocumentLoaderOverride = m_Loader;
+            AssetDatabaseRuntime.InfoOverride = m_Info;
+            Resources.PackedFinder = m_Find;
+            EditorSession.IsPlaying = m_Playing;
+            Time.s_FrameCount = m_Frame;
+            m_Release.Dispose();
+        }
+
+        static void Frame()
+        {
+            Time.s_FrameCount++;
+            SceneManagerInternal.PreparePending();
+            SceneManagerInternal.ProcessPending();
+        }
+
+        static void Pump(AsyncOperation op)
+        {
+            Assert.True(SpinWait.SpinUntil(() => { Frame(); return op.isDone; }, TimeSpan.FromSeconds(10)));
+        }
+
+        ResourceRequest Start(string kind) => kind switch
+        {
+            "resource" => Resources.LoadAsync<Material>("stone"),
+            "single" => m_Bundle.LoadAssetAsync<Material>("stone"),
+            "all" => m_Bundle.LoadAllAssetsAsync<Material>(),
+            _ => m_Bundle.LoadAssetWithSubAssetsAsync<Material>("stone")
+        };
+
+        void WhileBlocked(ResourceRequest request)
+        {
+            Assert.True(m_Entered.Wait(TimeSpan.FromSeconds(10)));
+            Assert.NotEqual(m_Main, m_Reader);
+            Assert.Equal(request is AssetBundleRequest ? "bundle:prepare:57/CAB-async#42" : "offmain:" + Guid, m_Key);
+            Frame(); // Must return while the worker is still at the barrier.
+            Assert.False(request.isDone);
+            Assert.False(AssetDatabaseRuntime.IsFileLoaded(Guid));
+            Assert.False(BundleFiles.TryGetLoaded("bundle:" + File, 42, out _));
+        }
+
+        [Theory]
+        [InlineData("resource")]
+        [InlineData("single")]
+        [InlineData("all")]
+        [InlineData("sub")]
+        public void WorkerReadsMainIntegratesAndDuplicateSharesObject(string kind)
+        {
+            var first = Start(kind);
+            var duplicate = Start(kind);
+            int callback = 0, calls = 0;
+            first.completed += _ => { callback = Environment.CurrentManagedThreadId; calls++; };
+            WhileBlocked(first);
+            Assert.Equal(0, calls);
+            Assert.Equal(1, m_Reads);
+            m_Resume.Set();
+            Pump(first);
+            Pump(duplicate);
+            Assert.Equal(m_Main, callback);
+            Assert.Equal(1f, first.progress);
+            Assert.Equal(1, calls);
+            first.completed += _ => calls++;
+            Assert.Equal(2, calls);
+            var value = Assert.IsType<Material>(first.asset);
+            Assert.Same(value, duplicate.asset);
+            Assert.Same(value, kind == "resource" ? Resources.Load<Material>("stone") : m_Bundle.LoadAsset<Material>("stone"));
+            Assert.Equal(1, m_Reads);
+        }
+
+        [Theory]
+        [InlineData("resource")]
+        [InlineData("single")]
+        [InlineData("all")]
+        [InlineData("sub")]
+        public void SynchronousGetterWaitsForPreparation(string kind)
+        {
+            var request = Start(kind);
+            int calls = 0;
+            request.completed += _ => calls++;
+            WhileBlocked(request);
+            using var release = new Timer(_ => m_Resume.Set(), null, 20, Timeout.Infinite);
+            var value = kind is "all" or "sub" ? Assert.Single(((AssetBundleRequest)request).allAssets) : request.asset;
+            Assert.True(m_Resume.IsSet);
+            Assert.IsType<Material>(value);
+            Assert.Equal(1f, request.progress);
+            Assert.Equal(kind != "resource", request.isDone);
+            Assert.Equal(kind == "resource" ? 0 : 1, calls);
+            Pump(request);
+            Assert.Equal(1, calls);
+            Assert.Same(value, request.asset);
+        }
+
+        [Theory]
+        [InlineData("resource")]
+        [InlineData("single")]
+        public void ResetDuringWorkerRejectsLatePublicationAndDetachesBundle(string kind)
+        {
+            var old = Start(kind);
+            var queued = Start(kind);
+            int stale = 0;
+            old.completed += _ => stale++;
+            queued.completed += _ => stale++;
+            WhileBlocked(old);
+            SceneManagerInternal.ResetPending();
+            Assert.Null(old.asset);
+            Assert.Null(queued.asset);
+            m_Bundle.Unload(true);
+            m_Resume.Set();
+            var fresh = Resources.LoadAsync<Material>("stone");
+            Pump(fresh);
+            Assert.IsType<Material>(fresh.asset);
+            Assert.False(old.isDone);
+            Assert.False(queued.isDone);
+            Assert.Null(old.asset);
+            Assert.Equal(0, stale);
+            Assert.Equal(2, m_Reads);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void UnloadDrainsBeforeDestroy(bool destroy)
+        {
+            var request = m_Bundle.LoadAssetAsync("stone");
+            WhileBlocked(request);
+            bool live = false;
+            request.completed += _ => live = request.asset != null;
+            m_Resume.Set();
+            m_Bundle.Unload(destroy);
+            Assert.True(live);
+            Assert.True(request.isDone);
+            Assert.Equal(!destroy, request.asset != null);
+            Assert.Equal(destroy ? 0 : 1, request.allAssets.Length);
+            if (!destroy) Object.DestroyImmediate(request.asset, true);
+            Frame();
+        }
+
+        [Fact]
+        public void MissingRequestsRespectQueuedPriorityAndDeliverEmptyResults()
+        {
+            var order = new List<string>();
+            var gate = Resources.UnloadUnusedAssets();
+            gate.completed += _ => order.Add("gate");
+            var low = Resources.LoadAsync("missing");
+            low.priority = -10;
+            low.completed += _ => order.Add("low");
+            var high = m_Bundle.LoadAssetAsync("missing");
+            high.priority = 10;
+            high.completed += _ => order.Add("high");
+            Pump(low);
+            Assert.Equal(new[] { "gate", "high", "low" }, order);
+            Assert.Null(low.asset);
+            Assert.Null(high.asset);
+            Assert.Empty(high.allAssets);
+            Assert.Equal(0, m_Reads);
+        }
+
+        [Fact]
+        public void MultiBatchAllAssetsRetainsOrderAndYieldsBetweenGroups()
+        {
+            for (int i = 43; i < 142; i++) m_Bundle.m_Container.Add(($"assets/{i}.mat", 0, 0, i));
+            Native.DocumentLoaderOverride = key =>
+            {
+                var docs = new List<YDocument>();
+                foreach (string id in key.Split('#')[1].Split(',')) docs.Add(Document(long.Parse(id)));
+                Interlocked.Increment(ref m_Reads);
+                return docs;
+            };
+            var op = m_Bundle.LoadAllAssetsAsync<Material>();
+            Assert.True(SpinWait.SpinUntil(() => { Frame(); return BundleFiles.TryGetLoaded("bundle:" + File, 42, out _); }, 10000));
+            Assert.False(op.isDone);
+            Pump(op);
+            Assert.Equal(2, m_Reads);
+            Assert.Equal(100, op.allAssets.Length);
+            Assert.Equal(m_Bundle.LoadAllAssets(), op.allAssets);
+        }
+    }
+}
