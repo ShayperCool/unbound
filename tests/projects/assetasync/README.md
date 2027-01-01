@@ -14,8 +14,11 @@ interleaving a coroutine resumed by completion with the registered handlers.
 * [Background loading](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Application-backgroundLoadingPriority.html)
   divides loading into background work and time-limited main-thread integration.
   [Resources.LoadAsync](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Resources.LoadAsync.html)
-  describes retrieval after completion. In both runs an early read returned the
-  object (or null) at progress 1 while isDone stayed false. The callback was deferred.
+  describes retrieval after completion. An early read returned the object (or
+  null) while isDone stayed false. The callback was deferred. The two original
+  captures reported progress 1 at that read. A later Editor run reported 0
+  for both the hit and the miss. The gate retains both exact progress checks
+  from the published trace and reports any difference.
 * [Bundle request results](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AssetBundleRequest-allAssets.html)
   can stall loading. Both getters forced completion and synchronous callback delivery
   here, including on a miss, despite the usual next-frame rule for
@@ -29,6 +32,8 @@ interleaving a coroutine resumed by completion with the registered handlers.
   held integration. [Priority](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AsyncOperation-priority.html)
   matters for queued work, without preempting started work. The order behind a
   held scene is an observation. The unused-asset unload provides a queued control.
+  In additional instrumented runs the high-priority callback sometimes preceded
+  that unload. Both priorities still completed in high-to-low order.
 * [Play mode transitions](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/PlayModeStateChange.html)
   delimit the return to Edit mode. The Editor sends
   [OnApplicationQuit](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/MonoBehaviour.OnApplicationQuit.html)
@@ -37,7 +42,7 @@ interleaving a coroutine resumed by completion with the registered handlers.
   Additional 6000.0.71f1 controls with cold, missing and bundle requests
   observed completion after ExitingPlayMode and before OnApplicationQuit,
   including a request made by an ExitingPlayMode handler. A request made
-  inside a completion handler did not deliver. Unbound drains the queued
+  inside a completion handler did not deliver, including for a bundle asset. Unbound drains the queued
   asset prefix during graceful exit. Scene barriers stay in place, and a
   session reset still discards all remaining work without callbacks.
 
