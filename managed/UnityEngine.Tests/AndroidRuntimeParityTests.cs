@@ -943,7 +943,11 @@ public static class HashShimProbe
                 if (PreloadedAssets.Loaded != null)
                 {
                     foreach (var o in PreloadedAssets.Loaded)
+                    {
+                        if (o is PreloadedReachabilitySettings s && s.Database?.TransitiveTable != null)
+                            UnityEngine.Object.DestroyImmediate(s.Database.TransitiveTable);
                         if (o != null) UnityEngine.Object.DestroyImmediate(o);
+                    }
                 }
                 if (PreloadedAssets.ConfigLoaded != null)
                 {

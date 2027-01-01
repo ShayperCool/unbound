@@ -274,6 +274,7 @@ MonoBehaviour:
             var scriptsField = typeof(GameDomain).GetField("s_ScriptsByGuid", BindingFlags.Static | BindingFlags.NonPublic);
             var scripts = (Dictionary<string, Type>)scriptsField.GetValue(null);
             bool hadPrevScript = scripts.TryGetValue(scriptGuid, out var prevScript);
+            UnityEngine.Object loaded = null;
             try
             {
                 scripts[scriptGuid] = typeof(V1SettingsScriptableObject);
@@ -294,7 +295,7 @@ MonoBehaviour:
                         return YBinary.DecodeDocuments(ptr, uyb3.Length);
                 };
 
-                var loaded = AssetDatabaseRuntime.Load(assetGuid, 11400000, typeof(Object));
+                loaded = AssetDatabaseRuntime.Load(assetGuid, 11400000, typeof(Object));
                 var settings = Assert.IsType<V1SettingsScriptableObject>(loaded);
                 Assert.NotNull(settings.StringDatabase);
                 Assert.Equal("UI", settings.StringDatabase.DefaultTableReference.TableCollectionName);
@@ -306,6 +307,7 @@ MonoBehaviour:
             }
             finally
             {
+                if (loaded != null) UnityEngine.Object.DestroyImmediate(loaded);
                 AssetDatabaseRuntime.EvictForDomainReload(assetGuid);
                 AssetDatabaseRuntime.InfoOverride = prevInfo;
                 Native.DocumentLoaderOverride = prevDocLoader;
