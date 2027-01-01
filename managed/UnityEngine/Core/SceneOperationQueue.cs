@@ -117,7 +117,10 @@ namespace UnityEngine.SceneManagement
             if (started && kind == Kind.Asset) operation.RequireState().Preparation?.Poll();
         }
 
-        /// <summary>A request behind a LoadScene request is forced with it.</summary>
+        /// <summary>A request behind a LoadScene request is forced with it, except mobile standalone
+        /// unused-asset unloads when managed memory is below budget: those remain queued for the
+        /// next frame (matching LoadSceneAsync's next-frame unload timing) so the newly loaded scene
+        /// reaches Start/Update and its first rendered frame without a same-frame unload hitch.</summary>
         internal void EnqueueAfterLast(AsyncOperation operation, Action work, Kind kind, int frame)
         {
             var last = m_Requests.Count > m_Head ? m_Requests[^1] : null;
@@ -125,9 +128,15 @@ namespace UnityEngine.SceneManagement
             Enqueue(operation, null, work, kind, async: true, frame);
             if (!generation.Retired && last != null && last.Forced)
             {
-                var added = m_Requests[m_Requests.Count - 1];
-                added.Forced = true;
-                added.ForcedFrame = last.ForcedFrame;
+                bool deferMobileUnload = kind == Kind.UnloadUnused
+                    && (ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer)
+                    && !Resources.IsMobileUnloadUnderMemoryPressure();
+                if (!deferMobileUnload)
+                {
+                    var added = m_Requests[m_Requests.Count - 1];
+                    added.Forced = true;
+                    added.ForcedFrame = last.ForcedFrame;
+                }
             }
         }
 

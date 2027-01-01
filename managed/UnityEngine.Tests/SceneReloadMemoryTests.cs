@@ -897,18 +897,26 @@ namespace UnityEngine.Tests
                 BuildSceneDocumentCache.Store("0123456789abcdef0123456789abcdef", Native.LoadDocuments, null, stageADocs);
                 Assert.Equal(1, BuildSceneDocumentCache.Count);
 
-                // Bounded entry cap (MaxEntries = 2) evicts LRU on a 3rd distinct scene.
+                // Bounded entry cap (MaxEntries = 4) evicts LRU on a 5th distinct scene.
+                Assert.Equal(4, BuildSceneDocumentCache.MaxEntries);
+                Assert.Equal(8 * 1024 * 1024, BuildSceneDocumentCache.MaxTotalBytes);
                 var stageBDocs = new List<YDocument> { new YDocument { ClassId = 1, FileId = 102, TypeName = "GameObject", Body = new YNode() } };
                 var stageCDocs = new List<YDocument> { new YDocument { ClassId = 1, FileId = 103, TypeName = "GameObject", Body = new YNode() } };
+                var stageDDocs = new List<YDocument> { new YDocument { ClassId = 1, FileId = 104, TypeName = "GameObject", Body = new YNode() } };
+                var stageEDocs = new List<YDocument> { new YDocument { ClassId = 1, FileId = 105, TypeName = "GameObject", Body = new YNode() } };
                 BuildSceneDocumentCache.Store("Assets/Scenes/StageB.unity", Native.LoadDocuments, null, stageBDocs);
-                Assert.Equal(2, BuildSceneDocumentCache.Count);
                 BuildSceneDocumentCache.Store("Assets/Scenes/StageC.unity", Native.LoadDocuments, null, stageCDocs);
+                BuildSceneDocumentCache.Store("Assets/Scenes/StageD.unity", Native.LoadDocuments, null, stageDDocs);
+                Assert.Equal(4, BuildSceneDocumentCache.Count);
+                BuildSceneDocumentCache.Store("Assets/Scenes/StageE.unity", Native.LoadDocuments, null, stageEDocs);
                 Assert.Equal(BuildSceneDocumentCache.MaxEntries, BuildSceneDocumentCache.Count);
                 Assert.False(BuildSceneDocumentCache.TryGet("Assets/Scenes/StageA.unity", Native.LoadDocuments, null, out _));
                 Assert.True(BuildSceneDocumentCache.TryGet("Assets/Scenes/StageB.unity", Native.LoadDocuments, null, out _));
                 Assert.True(BuildSceneDocumentCache.TryGet("Assets/Scenes/StageC.unity", Native.LoadDocuments, null, out _));
+                Assert.True(BuildSceneDocumentCache.TryGet("Assets/Scenes/StageD.unity", Native.LoadDocuments, null, out _));
+                Assert.True(BuildSceneDocumentCache.TryGet("Assets/Scenes/StageE.unity", Native.LoadDocuments, null, out _));
 
-                // Oversized scene (> 4 MiB) is rejected without evicting existing cached scenes.
+                // Oversized scene (> 8 MiB) is rejected without evicting existing cached scenes.
                 var hugeScene = new List<YDocument>
                 {
                     new YDocument
@@ -956,6 +964,17 @@ namespace UnityEngine.Tests
             return id;
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static int SeedDeadTextureAndDrop(string guid, string path, int width, int height, TextureFormat format)
+        {
+            var tex = new Texture2D(width, height, format, mipChain: false) { name = "DeadSingleReloadTex", IsPersistentAsset = true };
+            int id = tex.GetInstanceID();
+            var file = new LoadedFile { Guid = guid, Path = path, MainObject = tex };
+            file.Objects[2800000] = tex;
+            AssetDatabaseRuntime.AddLoaded(file);
+            return id;
+        }
+
         [Fact]
         public void MobileUnloadAfterSingleLoad_SkipsGcAndNativeTrimWhenIdleUnderBudget_AndRunsWhenDetachedOrPressured()
         {
@@ -964,9 +983,12 @@ namespace UnityEngine.Tests
             var prevCallOverride = Native.CallOverride;
             var prevPressureOverride = Resources.MobileUnloadPressureOverride;
             const string deadGuid = "c0de0000000000000000000000009911";
+            const string smallTexGuid = "c0de0000000000000000000000009912";
+            const string largeTexGuid = "c0de0000000000000000000000009913";
             int trimCalls = 0;
             try
             {
+                Resources.s_MobileSingleUnloadSinceGc = 0;
                 // Verify threshold calculation directly (including committed GC segments exceeding
                 // the cap while live managed heap remains low).
                 Assert.False(Resources.IsMobileUnloadUnderMemoryPressure(
@@ -1004,6 +1026,7 @@ namespace UnityEngine.Tests
                 ProjectInfo.IsAndroidPlayer = true;
                 Resources.MobileUnloadPressureOverride = () => false;
                 Resources.UnloadUnusedAssetsNow(forceGc: false);
+                Resources.s_MobileSingleUnloadSinceGc = 0;
                 trimCalls = 0;
                 int gcBefore = Resources.s_UnloadGcCount;
 
@@ -1011,16 +1034,55 @@ namespace UnityEngine.Tests
                 Assert.Equal(gcBefore, Resources.s_UnloadGcCount);
                 Assert.Equal(0, trimCalls);
 
-                // Control 1: when unreachable assets exist, mobile UnloadAfterSingleLoad still
-                // collects, unloads the dead asset, and trims native caches.
+                // Control 1: small detached assets (< 32 MiB) on low-pressure mobile transitions
+                // defer blocking Gen2 GC and native decode-cache wipes until MobileUnloadGcInterval,
+                // while still running UnloadUnusedAssetsInternal() (e.g. releasing idle temp RTs).
                 int deadId = SeedDeadAssetAndDrop(deadGuid, "Assets/Resources/DeadSingleReloadMat.mat");
+                var idleRt = RenderTexture.GetTemporary(64, 64, 0);
+                RenderTexture.ReleaseTemporary(idleRt);
+                for (int step = 1; step < Resources.MobileUnloadGcInterval; step++)
+                {
+                    Resources.UnloadAfterSingleLoad();
+                    Assert.Equal(gcBefore, Resources.s_UnloadGcCount);
+                    Assert.Equal(0, trimCalls);
+                    Assert.Equal(step, Resources.s_MobileSingleUnloadSinceGc);
+                }
+                Assert.True(idleRt.m_Destroyed);
+
+                // Control 2 (periodic cadence): the Nth consecutive unload with detached assets
+                // collects, unloads the dead asset, trims native caches, and resets the counter.
                 Resources.UnloadAfterSingleLoad();
                 Assert.Equal(gcBefore + 1, Resources.s_UnloadGcCount);
                 Assert.Equal(1, trimCalls);
+                Assert.Equal(0, Resources.s_MobileSingleUnloadSinceGc);
                 Assert.False(AssetDatabaseRuntime.IsLoaded(deadGuid));
                 Assert.Null(ObjectRegistry.FindById(deadId));
 
-                // Control 2: under memory pressure, mobile UnloadAfterSingleLoad forces GC + trim
+                // Control 3 (GPU byte threshold): a small detached texture (8 MiB < 32 MiB) defers
+                // on unload #1, whereas a large detached GPU asset (>= 32 MiB) triggers an immediate
+                // Gen2 GC + eviction + native cache trim on the very first unload.
+                gcBefore = Resources.s_UnloadGcCount;
+                trimCalls = 0;
+                int smallTexId = SeedDeadTextureAndDrop(
+                    smallTexGuid, "Assets/Resources/SmallDeadTex.png", 2048, 1024, TextureFormat.RGBA32);
+                Resources.UnloadAfterSingleLoad();
+                Assert.Equal(gcBefore, Resources.s_UnloadGcCount);
+                Assert.Equal(0, trimCalls);
+                Assert.Equal(1, Resources.s_MobileSingleUnloadSinceGc);
+                AssetDatabaseRuntime.Invalidate(smallTexGuid);
+                Resources.s_MobileSingleUnloadSinceGc = 0;
+
+                int largeTexId = SeedDeadTextureAndDrop(
+                    largeTexGuid, "Assets/Resources/LargeDeadTex.png", 4096, 2048, TextureFormat.RGBA32);
+                Resources.UnloadAfterSingleLoad();
+                Assert.Equal(gcBefore + 1, Resources.s_UnloadGcCount);
+                Assert.Equal(1, trimCalls);
+                Assert.Equal(0, Resources.s_MobileSingleUnloadSinceGc);
+                Assert.False(AssetDatabaseRuntime.IsLoaded(largeTexGuid));
+                Assert.Null(ObjectRegistry.FindById(largeTexId));
+                Assert.True(smallTexId != 0);
+
+                // Control 4: under memory pressure, mobile UnloadAfterSingleLoad forces GC + trim
                 // even with zero unreachable assets.
                 Resources.MobileUnloadPressureOverride = () => true;
                 gcBefore = Resources.s_UnloadGcCount;
@@ -1031,7 +1093,10 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                Resources.s_MobileSingleUnloadSinceGc = 0;
                 AssetDatabaseRuntime.Invalidate(deadGuid);
+                AssetDatabaseRuntime.Invalidate(smallTexGuid);
+                AssetDatabaseRuntime.Invalidate(largeTexGuid);
                 Resources.MobileUnloadPressureOverride = prevPressureOverride;
                 Native.CallOverride = prevCallOverride;
                 ProjectInfo.IsAndroidPlayer = prevAndroid;

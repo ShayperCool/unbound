@@ -262,6 +262,20 @@ namespace UnityEngine
 
         internal static int s_UnloadGcCount;
 
+        /// <summary>Number of consecutive mobile single-scene unloads that saw detached assets
+        /// since the last Gen2 collection; reset whenever <see cref="RunUnloadGcCollect(bool)"/>
+        /// executes.</summary>
+        internal static int s_MobileSingleUnloadSinceGc;
+
+        /// <summary>Periodic cadence for running a Gen2 collection + native cache trim on mobile
+        /// single-scene transitions with detached assets when memory is below budget.</summary>
+        internal const int MobileUnloadGcInterval = 4;
+
+        /// <summary>Detached GPU asset byte threshold above which mobile
+        /// <see cref="UnloadAfterSingleLoad"/> triggers an immediate Gen2 collection and GPU asset
+        /// disposal even when managed heap usage is below budget.</summary>
+        internal const long MobileUnloadDetachedGpuThresholdBytes = 32L * 1024 * 1024;
+
         internal static void RunUnloadGcCollect() => RunUnloadGcCollect(compact: true);
 
         internal static void RunUnloadGcCollect(bool compact)
@@ -276,14 +290,16 @@ namespace UnityEngine
             {
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
             }
+            System.Threading.Volatile.Write(ref s_MobileSingleUnloadSinceGc, 0);
             System.Threading.Interlocked.Increment(ref s_UnloadGcCount);
         }
 
         /// <summary>Managed heap floor above which mobile <see cref="UnloadAfterSingleLoad"/> runs
         /// a compacting Gen2 GC and native cache trim even when no unreachable assets were detached
         /// (e.g., rapid same-level reloads). Below this floor (and below 60% of CoreCLR's available
-        /// managed heap budget), rapid same-level reloads skip blocking Gen2 GC and keep hot native
-        /// decode caches warm.</summary>
+        /// managed heap budget), low-pressure single-scene transitions defer blocking Gen2 GC and
+        /// keep hot native decode caches warm until <see cref="MobileUnloadGcInterval"/> or
+        /// <see cref="MobileUnloadDetachedGpuThresholdBytes"/> is reached.</summary>
         internal const long MobileUnloadForceGcHeapBytes = 96L * 1024 * 1024;
 
         /// <summary>Optional test hook to inject deterministic mobile memory-pressure states.</summary>
@@ -305,7 +321,7 @@ namespace UnityEngine
             return currentHeap >= threshold;
         }
 
-        static bool IsMobileUnloadUnderMemoryPressure()
+        internal static bool IsMobileUnloadUnderMemoryPressure()
         {
             var probe = MobileUnloadPressureOverride;
             if (probe != null) return probe();
@@ -326,15 +342,30 @@ namespace UnityEngine
         internal static void UnloadUnusedAssetsNow() => UnloadUnusedAssetsNow(forceGc: false);
 
         internal static void UnloadUnusedAssetsNow(bool forceGc) =>
-            UnloadUnusedAssetsNow(forceGc, compactGc: forceGc, trimNativeWhenNoUnloads: true);
+            UnloadUnusedAssetsNow(forceGc, compactGc: forceGc, trimNativeWhenNoUnloads: true, mobileSingleLoad: false);
 
-        internal static void UnloadUnusedAssetsNow(bool forceGc, bool compactGc, bool trimNativeWhenNoUnloads)
+        internal static void UnloadUnusedAssetsNow(
+            bool forceGc,
+            bool compactGc,
+            bool trimNativeWhenNoUnloads,
+            bool mobileSingleLoad = false)
         {
             UnloadUnusedAssetsInternal();
             DetachAllUnusedCandidates(out var detachedAssets, out var detachedBundleAssets);
             bool hasDetached = (detachedAssets != null && detachedAssets.Count > 0)
                 || (detachedBundleAssets != null && detachedBundleAssets.Count > 0);
-            if (forceGc || hasDetached)
+            bool runGc = forceGc || hasDetached;
+            bool trimNative = trimNativeWhenNoUnloads || forceGc;
+            if (mobileSingleLoad && !forceGc && hasDetached)
+            {
+                long detachedGpuBytes = EstimateDetachedGpuBytes(detachedAssets, detachedBundleAssets);
+                int sinceGc = System.Threading.Interlocked.Increment(ref s_MobileSingleUnloadSinceGc);
+                bool overGpuThreshold = detachedGpuBytes >= MobileUnloadDetachedGpuThresholdBytes;
+                bool periodicDue = sinceGc >= MobileUnloadGcInterval;
+                runGc = overGpuThreshold || periodicDue;
+                trimNative = runGc;
+            }
+            if (runGc)
                 RunUnloadGcCollect(compact: compactGc);
             int assetUnloaded = detachedAssets != null
                 ? AssetDatabaseRuntime.FinalizeDetached(detachedAssets, compactRegistry: false)
@@ -350,12 +381,19 @@ namespace UnityEngine
                 Unbound.Runtime.GfxStream.TrimOversizedBuffer();
                 if (Unbound.Runtime.Native.IsReady)
                 {
-                    GC.WaitForPendingFinalizers();
+                    if (runGc)
+                        GC.WaitForPendingFinalizers();
                     Unbound.Runtime.GpuHandleLease.DrainPendingReleases(flushStream: true);
                 }
             }
+            else if (mobileSingleLoad && Unbound.Runtime.Native.IsReady)
+            {
+                // Flush already-queued GPU handle releases from destroyed outgoing-scene objects
+                // without stalling the main thread on GC.WaitForPendingFinalizers().
+                Unbound.Runtime.GpuHandleLease.DrainPendingReleases(flushStream: false);
+            }
             CookedMeshCache.PurgeDeadEntries();
-            if (trimNativeWhenNoUnloads || forceGc || didUnload)
+            if (trimNative || (!mobileSingleLoad && didUnload))
             {
                 if (ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer)
                     TrimNativeCaches();
@@ -363,6 +401,66 @@ namespace UnityEngine
                     BundleFiles.TrimNativeCaches();
             }
         }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static long EstimateDetachedGpuBytes(
+            List<AssetDatabaseRuntime.DetachedUnusedEntry> detachedAssets,
+            List<BundleFiles.DetachedBundleAsset> detachedBundleAssets)
+        {
+            long total = 0;
+            if (detachedAssets != null)
+            {
+                for (int i = 0; i < detachedAssets.Count; i++)
+                    if (detachedAssets[i].Weak.TryGetTarget(out var obj))
+                        total += EstimateAssetGpuBytes(obj);
+            }
+            if (detachedBundleAssets != null)
+            {
+                for (int i = 0; i < detachedBundleAssets.Count; i++)
+                    if (detachedBundleAssets[i].Weak.TryGetTarget(out var obj))
+                        total += EstimateAssetGpuBytes(obj);
+            }
+            return total;
+        }
+
+        static long EstimateAssetGpuBytes(Object obj)
+        {
+            switch (obj)
+            {
+                case Texture2D t2d:
+                {
+                    long bytes = (long)Math.Max(1, t2d.width) * Math.Max(1, t2d.height) * EstimateTextureBytesPerPixel(t2d.format);
+                    return t2d.mipmapCount > 1 ? (bytes * 4L) / 3L : bytes;
+                }
+                case Cubemap cube:
+                {
+                    long bytes = 6L * Math.Max(1, cube.width) * Math.Max(1, cube.height) * EstimateTextureBytesPerPixel(cube.format);
+                    return cube.mipmapCount > 1 ? (bytes * 4L) / 3L : bytes;
+                }
+                case RenderTexture rt:
+                    return (long)Math.Max(1, rt.width) * Math.Max(1, rt.height) * 4L;
+                case Texture3D t3d:
+                    return (long)Math.Max(1, t3d.width) * Math.Max(1, t3d.height) * Math.Max(1, t3d.depth) * 4L;
+                case Texture2DArray t2a:
+                    return (long)Math.Max(1, t2a.width) * Math.Max(1, t2a.height) * Math.Max(1, t2a.depth) * 4L;
+                case Mesh mesh:
+                    return (long)Math.Max(0, mesh.vertexCount) * 48L;
+                case AudioClip clip:
+                    return (long)Math.Max(0, clip.samples) * Math.Max(1, clip.channels) * 2L;
+                default:
+                    return 0;
+            }
+        }
+
+        static long EstimateTextureBytesPerPixel(TextureFormat format) => format switch
+        {
+            TextureFormat.RGBAFloat => 16L,
+            TextureFormat.RGBAHalf or TextureFormat.RGFloat => 8L,
+            TextureFormat.RGBA32 or TextureFormat.ARGB32 or TextureFormat.BGRA32 or TextureFormat.RFloat or TextureFormat.RGHalf => 4L,
+            TextureFormat.RGB24 => 3L,
+            TextureFormat.RGB565 or TextureFormat.RGBA4444 or TextureFormat.ARGB4444 or TextureFormat.R16 or TextureFormat.RG16 or TextureFormat.RHalf => 2L,
+            _ => 1L,
+        };
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         static void DetachAllUnusedCandidates(
@@ -389,8 +487,11 @@ namespace UnityEngine
         /// the managed heap): runs one unified reachability walk and one Gen2 GC pass across both
         /// AssetDatabase and open-bundle assets (measured: tests/projects/sceneunload, the outgoing
         /// scene's and unreferenced Resources assets are gone the frame after the load). On mobile
-        /// standalone players, rapid same-level reloads with zero detached assets and managed memory
-        /// well below budget skip blocking Gen2 GC and preserve warm native decode caches.</summary>
+        /// standalone players under healthy memory budgets, low-pressure single-scene transitions
+        /// still dispose runtime caches/temporary RTs/GPU leases immediately while skipping
+        /// blocking Gen2 GC, finalizer waits, and native decode-cache wipes unless memory pressure,
+        /// <see cref="MobileUnloadDetachedGpuThresholdBytes"/>, or <see cref="MobileUnloadGcInterval"/>
+        /// triggers a full sweep.</summary>
         internal static void UnloadAfterSingleLoad()
         {
             long started = Unbound.Runtime.Trace.ScenesOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -401,7 +502,8 @@ namespace UnityEngine
                 UnloadUnusedAssetsNow(
                     forceGc: underPressure,
                     compactGc: underPressure,
-                    trimNativeWhenNoUnloads: underPressure);
+                    trimNativeWhenNoUnloads: underPressure,
+                    mobileSingleLoad: true);
             }
             else
             {

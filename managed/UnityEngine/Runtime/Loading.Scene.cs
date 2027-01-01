@@ -678,13 +678,13 @@ namespace Unbound.Runtime
     /// <summary>Strictly bounded, thread-safe LRU cache of immutable decoded <see cref="YDocument"/>
     /// lists for packed standalone build scenes (<c>Assets/.../*.unity</c>). Avoids repeating
     /// <c>.udocpack</c> reads and <see cref="YBinary.DecodeDocuments"/> allocations when reloading
-    /// the same build scene in standalone/mobile players, while staying strictly bounded (2 scenes,
-    /// 4 MiB max), disabled in Editor mode so disk edits are never shadowed, and cleared on
+    /// recent build scenes in standalone/mobile players, while staying strictly bounded (4 scenes,
+    /// 8 MiB max), disabled in Editor mode so disk edits are never shadowed, and cleared on
     /// <see cref="Application.lowMemory"/> or session reset.</summary>
     internal static class BuildSceneDocumentCache
     {
-        internal const int MaxEntries = 2;
-        internal const long MaxTotalBytes = 4L * 1024 * 1024;
+        internal const int MaxEntries = 4;
+        internal const long MaxTotalBytes = 8L * 1024 * 1024;
 
         sealed class Entry
         {
