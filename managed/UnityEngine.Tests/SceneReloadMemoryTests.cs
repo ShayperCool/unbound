@@ -967,10 +967,15 @@ namespace UnityEngine.Tests
             int trimCalls = 0;
             try
             {
-                // Verify threshold calculation directly.
+                // Verify threshold calculation directly (including committed GC segments exceeding
+                // the cap while live managed heap remains low).
                 Assert.False(Resources.IsMobileUnloadUnderMemoryPressure(
                     managedHeapBytes: 32L * 1024 * 1024,
                     committedHeapBytes: 48L * 1024 * 1024,
+                    totalAvailableMemoryBytes: 320L * 1024 * 1024));
+                Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: 24L * 1024 * 1024,
+                    committedHeapBytes: Resources.MobileUnloadForceGcHeapBytes,
                     totalAvailableMemoryBytes: 320L * 1024 * 1024));
                 Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
                     managedHeapBytes: Resources.MobileUnloadForceGcHeapBytes,

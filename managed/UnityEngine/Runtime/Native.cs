@@ -693,15 +693,6 @@ namespace Unbound.Runtime
             catch { }
         }
 
-        /// <summary>Asks the native host to trim transient decode, document, and AssetBundle
-        /// caches regardless of whether any AssetBundle has been opened.</summary>
-        internal static void TrimNativeCaches()
-        {
-            if (!HasCall && CallOverride == null) return;
-            try { Call("bundle-trim-caches", "{}"); }
-            catch { }
-        }
-
         internal static void SubmitCommands(byte* commands, long length)
         {
             var fn = s_Api.SubmitCommands;

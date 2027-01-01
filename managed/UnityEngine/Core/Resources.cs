@@ -312,13 +312,13 @@ namespace UnityEngine
             var info = GC.GetGCMemoryInfo();
             return IsMobileUnloadUnderMemoryPressure(
                 GC.GetTotalMemory(forceFullCollection: false),
-                info.HeapSizeBytes,
+                Math.Max(info.HeapSizeBytes, info.TotalCommittedBytes),
                 info.TotalAvailableMemoryBytes);
         }
 
         /// <summary>Directly trims native decode and document caches on the host (independent of
         /// whether any <see cref="AssetBundle"/> has been opened).</summary>
-        internal static void TrimNativeCaches() => Unbound.Runtime.Native.TrimNativeCaches();
+        internal static void TrimNativeCaches() => BundleFiles.TrimNativeCaches(force: true);
 
         /// <summary>The unused-asset unload itself: runs a single shared reachability walk across
         /// both <see cref="AssetDatabaseRuntime"/> and <see cref="BundleFiles"/> and at most one
@@ -356,7 +356,12 @@ namespace UnityEngine
             }
             CookedMeshCache.PurgeDeadEntries();
             if (trimNativeWhenNoUnloads || forceGc || didUnload)
-                BundleFiles.TrimNativeCaches();
+            {
+                if (ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer)
+                    TrimNativeCaches();
+                else
+                    BundleFiles.TrimNativeCaches();
+            }
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
