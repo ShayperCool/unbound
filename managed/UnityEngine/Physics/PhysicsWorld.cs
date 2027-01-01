@@ -132,15 +132,16 @@ namespace Unbound.Runtime
         static readonly List<Space> s_Locals = new List<Space>();
         static readonly Dictionary<int, Space> s_ByScene = new Dictionary<int, Space>();
         static int s_NextLocalIndex = 1;
-        /// <summary>Native worlds of physics scenes released during a step, destroyed after it.</summary>
-        static readonly List<uint> s_PendingDestroy = new List<uint>();
+        // A scene can be merged during contact delivery. Keep its registrations
+        // and native reports alive until migration is safe, even for the last local.
+        static readonly List<Space> s_PendingDestroy = new();
 
         static void DestroyPendingWorlds()
         {
             if (s_Stepping || s_PendingDestroy.Count == 0) return;
-            var worlds = s_PendingDestroy.ToArray();
+            MigrateIfNeeded();
+            foreach (var space in s_PendingDestroy) DestroyLocal(space);
             s_PendingDestroy.Clear();
-            foreach (var world in worlds) B3.ua3_world_destroy(world);
         }
 
         // The state of the current physics scene, under the names it had when there was one.
@@ -243,18 +244,27 @@ namespace Unbound.Runtime
             CompleteQueryJobs();
             if (!s_ByScene.TryGetValue(sceneHandle, out var space)) return;
             MigrateIfNeeded();
+            if (s_Stepping) s_PendingDestroy.Add(space);
+            else DestroyLocal(space);
+            if (orphan)
+            {
+                space.Orphaned = true;
+                s_Orphaned.Add(space);
+            }
+            else space.Released = true;
+            s_Locals.Remove(space);
+            s_ByScene.Remove(sceneHandle);
+            s_Released[sceneHandle] = space;
+        }
+
+        static void DestroyLocal(Space space)
+        {
             using (Enter(space))
             {
                 foreach (var rb in s_Rigidbodies.ToArray()) Remove(rb);
                 foreach (var c in s_Colliders.ToArray()) Remove(c);
                 ClearArticulations(space);
-                // During a step's callbacks the native reports being delivered are the world's:
-                // it goes once the step has ended.
-                if (s_World != 0)
-                {
-                    if (s_Stepping) s_PendingDestroy.Add(s_World);
-                    else B3.ua3_world_destroy(s_World);
-                }
+                if (s_World != 0) B3.ua3_world_destroy(s_World);
                 s_World = 0;
                 s_InitiallyKinematic.Clear();
                 ReleaseAllSpacePairs();
@@ -269,15 +279,6 @@ namespace Unbound.Runtime
                 s_Space.LastMaterialSyncVersion = -1;
                 s_Space.LastMassSyncVersion = -1;
             }
-            if (orphan)
-            {
-                space.Orphaned = true;
-                s_Orphaned.Add(space);
-            }
-            else space.Released = true;
-            s_Locals.Remove(space);
-            s_ByScene.Remove(sceneHandle);
-            s_Released[sceneHandle] = space;
         }
 
         static bool s_MigrationPending;
@@ -320,10 +321,11 @@ namespace Unbound.Runtime
             // A move inside a callback remains pending until the next safe access.
             if (!s_MigrationPending || s_Stepping || s_Migrating) return;
             s_MigrationPending = false;
-            if (s_Locals.Count == 0) return;
+            if (s_Locals.Count == 0 && s_PendingDestroy.Count == 0) return;
             s_MigrationScans++;
             Collect(s_Default);
             for (int i = 0; i < s_Locals.Count; i++) Collect(s_Locals[i]);
+            foreach (var space in s_PendingDestroy) Collect(space);
             if (s_MovingBodies.Count == 0 && s_MovingColliders.Count == 0 && s_MovingArticulations.Count == 0) return;
             // Leave the old physics scene (a body takes its shapes along), then join the new one
             // as an activation does: at the current transform, keeping the body's linear and
@@ -348,14 +350,19 @@ namespace Unbound.Runtime
                 s_Migrating = false;
             }
 
+            // Registrations still owned by an unloading scene are retired with it,
+            // even though its handle no longer resolves through s_ByScene.
+            static bool Moved(GameObject go, Space space) =>
+                go.m_Scene.Value != space.Scene && !ReferenceEquals(SpaceOf(go), space);
+
             static void Collect(Space space)
             {
                 foreach (var rb in space.Rigidbodies)
-                    if (!ReferenceEquals(SpaceOf(rb.m_GameObject), space)) s_MovingBodies.Add(rb);
+                    if (Moved(rb.m_GameObject, space)) s_MovingBodies.Add(rb);
                 foreach (var body in space.Articulations)
-                    if (!ReferenceEquals(SpaceOf(body.m_GameObject), space)) s_MovingArticulations.Add(body);
+                    if (Moved(body.m_GameObject, space)) s_MovingArticulations.Add(body);
                 foreach (var c in space.Colliders)
-                    if (!ReferenceEquals(SpaceOf(c.m_GameObject), space)) s_MovingColliders.Add(c);
+                    if (Moved(c.m_GameObject, space)) s_MovingColliders.Add(c);
             }
         }
 
@@ -384,7 +391,7 @@ namespace Unbound.Runtime
         internal static bool IsEmpty(Space space)
         {
             SceneMembershipChanged();
-            return space.Rigidbodies.Count == 0 && space.Colliders.Count == 0 && space.Articulations.Count == 0;
+            return space.Orphaned || (space.Rigidbodies.Count == 0 && space.Colliders.Count == 0 && space.Articulations.Count == 0);
         }
 
         internal static uint World
@@ -517,7 +524,12 @@ namespace Unbound.Runtime
             s_ByScene.Clear();
             s_MigrationPending = false;
             s_Released.Clear();
-            foreach (var world in s_PendingDestroy) B3.ua3_world_destroy(world);
+            foreach (var space in s_PendingDestroy)
+            {
+                if (space.World != 0) B3.ua3_world_destroy(space.World);
+                space.World = 0;
+                ClearArticulations(space);
+            }
             s_PendingDestroy.Clear();
             s_Space = s_Default;
             if (s_World != 0) B3.ua3_world_destroy(s_World);

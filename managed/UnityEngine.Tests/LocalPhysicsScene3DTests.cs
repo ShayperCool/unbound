@@ -289,6 +289,47 @@ namespace UnityEngine.Tests
             }
         }
 
+        // MergeScenes moves roots and closes the source. Unity 6000.0.71f1 Linux
+        // also kept the body queryable and simulated after these contact callbacks.
+        // https://docs.unity3d.com/6000.0/Documentation/ScriptReference/SceneManagement.SceneManager.MergeScenes.html
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void MergeDuringContactPreservesTransfers(bool stepSource)
+        {
+            var a = LocalScene();
+            var b = LocalScene();
+            var stepped = stepSource ? a : LocalScene();
+            var at = new Vector3(20f, 5f, 0f);
+            var ball = In(a, () => Ball("Transferred", at));
+            In(stepped, () =>
+            {
+                Floor("Floor", Vector3.zero);
+                var other = Ball("Contact", Vector3.up * .8f);
+                other.GetComponent<Collider>().providesContacts = true;
+                return other;
+            });
+            var from = stepped.GetPhysicsScene();
+            bool merged = false;
+            Physics.ContactEventDelegate handler = (scene, headers) =>
+            {
+                if (merged || scene != from) return;
+                merged = true;
+                SceneManager.MergeScenes(a, b);
+            };
+            m_Handlers.Add(handler);
+            Physics.ContactEvent += handler;
+            from.Simulate(Dt);
+            Assert.True(merged);
+            Assert.Equal(b, ball.scene);
+            var destination = b.GetPhysicsScene();
+            Assert.True(destination.Raycast(at + Vector3.up * 5f, Vector3.down, out var hit, 10f));
+            Assert.Same(ball.GetComponent<Collider>(), hit.collider);
+            float height = ball.transform.position.y;
+            destination.Simulate(Dt);
+            Assert.True(ball.transform.position.y < height);
+        }
+
         [Fact]
         public void LocalWorldCreationRechecksRegisteredComponents()
         {
