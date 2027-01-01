@@ -1497,13 +1497,20 @@ struct Backend<R: Rendering> {
     staging_flusher: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Lock-free Metal GPU frame timing ring shared with `UnityRenderer` on macOS.
     #[cfg(target_os = "macos")]
-    metal_timing: std::sync::OnceLock<Arc<crate::executor::metal_timing::MetalGpuTimingRing>>,
+    metal_timing: std::sync::RwLock<Option<Arc<crate::executor::metal_timing::MetalGpuTimingRing>>>,
     /// Lock-free Vulkan GPU frame timing ring shared with `UnityRenderer`.
-    vulkan_timing: std::sync::OnceLock<Arc<crate::executor::vulkan_timing::VulkanGpuTimingRing>>,
+    vulkan_timing:
+        std::sync::RwLock<Option<Arc<crate::executor::vulkan_timing::VulkanGpuTimingRing>>>,
     /// Lock-free GPU graphics fence completion sequence shared with `UnityRenderer`.
-    fence_completed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
+    fence_completed: std::sync::RwLock<Option<Arc<std::sync::atomic::AtomicU64>>>,
     /// Asynchronous GPU readback coordinator shared with `UnityRenderer`.
-    readback_hub: std::sync::OnceLock<Arc<AsyncReadbackHub>>,
+    /// Stored behind a `RwLock` so tearing down or recreating a thread-pinned renderer drops the
+    /// old `AsyncReadbackHub` (and its `wgpu::Device` handle) on `"Unbound Render"` and installs
+    /// the new hub cleanly on rebuild.
+    readback_hub: std::sync::RwLock<Option<Arc<AsyncReadbackHub>>>,
+    /// Coalesces non-blocking async readback polls posted onto a thread-pinned render worker so
+    /// polling every frame never builds a backlog in `RenderQueue`.
+    readback_poll_pending: Arc<std::sync::atomic::AtomicBool>,
     /// Each installed renderer has its own program generation. Replace the map
     /// on device recreation so even late writes by an old renderer are isolated.
     material_stream_masks: std::sync::RwLock<Option<MaterialStreamMasks>>,
@@ -1559,10 +1566,11 @@ impl<R: Rendering> Default for Backend<R> {
             direct_staged_bytes: std::sync::atomic::AtomicUsize::new(0),
             staging_flusher: Mutex::new(None),
             #[cfg(target_os = "macos")]
-            metal_timing: std::sync::OnceLock::new(),
-            vulkan_timing: std::sync::OnceLock::new(),
-            fence_completed: std::sync::OnceLock::new(),
-            readback_hub: std::sync::OnceLock::new(),
+            metal_timing: std::sync::RwLock::new(None),
+            vulkan_timing: std::sync::RwLock::new(None),
+            fence_completed: std::sync::RwLock::new(None),
+            readback_hub: std::sync::RwLock::new(None),
+            readback_poll_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             material_stream_masks: Default::default(),
             deterministic_readback_poll: std::sync::atomic::AtomicBool::new(false),
             particle_gpu_index_cache: Mutex::new(
@@ -1579,6 +1587,10 @@ impl<R: Rendering> Drop for Backend<R> {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut inner.state, BackendState::Stopped)
         };
+        // Release `Backend`-side clones of GPU handles (`readback_hub`, `staging_flusher`,
+        // timing rings) BEFORE shutting down the worker so `"Unbound Render"` holds the last
+        // strong reference and drops `wgpu::Device` / `EGLContext` on its owning thread.
+        self.clear_shared_handles();
         match prev {
             BackendState::Threaded(worker) => worker.shutdown(),
             BackendState::Direct => {
@@ -1870,24 +1882,59 @@ impl RendererSharedHandles {
 }
 
 impl<R: Rendering> Backend<R> {
+    fn readback_hub(&self) -> Option<Arc<AsyncReadbackHub>> {
+        self.readback_hub
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn register_shared_handles(&self, handles: RendererSharedHandles) {
         #[cfg(target_os = "macos")]
-        if let Some(ring) = handles.metal_timing {
-            let _ = self.metal_timing.set(ring);
+        {
+            *self.metal_timing.write().unwrap_or_else(|e| e.into_inner()) = handles.metal_timing;
         }
-        if let Some(ring) = handles.vulkan_timing {
-            let _ = self.vulkan_timing.set(ring);
-        }
-        if let Some(fence_completed) = handles.fence_completed {
-            let _ = self.fence_completed.set(fence_completed);
-        }
-        if let Some(hub) = handles.readback_hub {
-            let _ = self.readback_hub.set(hub);
-        }
+        *self
+            .vulkan_timing
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = handles.vulkan_timing;
+        *self
+            .fence_completed
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = handles.fence_completed;
+        *self.readback_hub.write().unwrap_or_else(|e| e.into_inner()) = handles.readback_hub;
+        self.readback_poll_pending
+            .store(false, std::sync::atomic::Ordering::Release);
         *self
             .material_stream_masks
             .write()
             .unwrap_or_else(|e| e.into_inner()) = handles.material_stream_masks;
+    }
+
+    fn clear_shared_handles(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            *self.metal_timing.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        *self
+            .vulkan_timing
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .fence_completed
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.readback_hub.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.readback_poll_pending
+            .store(false, std::sync::atomic::Ordering::Release);
+        *self
+            .material_stream_masks
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .staging_flusher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn take_pending_replay(inner: &mut Inner<R>) -> PendingReplay {
@@ -2080,6 +2127,10 @@ impl<R: Rendering> Backend<R> {
                 _ => return,
             }
         };
+        // Release `Backend`-held GPU clones (`readback_hub`, `staging_flusher`, timing rings)
+        // BEFORE `worker.shutdown()` so `"Unbound Render"` drops the last `wgpu::Device` /
+        // `EGLContext` references on its own thread before joining.
+        self.clear_shared_handles();
         if let BackendState::Threaded(worker) = prev {
             worker.shutdown();
         }
@@ -2442,6 +2493,10 @@ impl<R: Rendering> Backend<R> {
     /// Native device work on the renderer (a native pointer handed to a plugin): on the caller,
     /// direct from now on (outside `-force-gfx-mt`). None without a renderer or when it stopped.
     fn lend<T>(&self, op: impl FnOnce(&mut R) -> T) -> Option<T> {
+        debug_assert!(
+            !self.has_thread_pinned_presenter(),
+            "Backend::lend must not migrate a thread-pinned renderer off its owning render thread"
+        );
         if !self.is_installed() {
             return None;
         }
@@ -2674,7 +2729,7 @@ impl RenderBackend for GpuBackend {
         if !self.0.is_installed() {
             return 0;
         }
-        let Some(hub) = self.0.readback_hub.get() else {
+        let Some(hub) = self.0.readback_hub() else {
             return 0;
         };
         let id = hub.allocate_queued();
@@ -2702,7 +2757,7 @@ impl RenderBackend for GpuBackend {
         if !self.0.is_installed() {
             return 0;
         }
-        let Some(hub) = self.0.readback_hub.get() else {
+        let Some(hub) = self.0.readback_hub() else {
             return 0;
         };
         let id = hub.allocate_queued();
@@ -2722,14 +2777,46 @@ impl RenderBackend for GpuBackend {
     }
 
     fn poll_async_readbacks(&self) {
-        let Some(hub) = self.0.readback_hub.get() else {
+        let Some(hub) = self.0.readback_hub() else {
             return;
         };
-        if self
+        let deterministic = self
             .0
             .deterministic_readback_poll
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self.0.has_thread_pinned_presenter() {
+            // Keep all `wgpu::Device::poll` calls strictly on `"Unbound Render"` so a thread-
+            // affine EGL context is never touched from `android_main`. The common idle path
+            // (no queued or mapped readbacks) stays wait-free with two atomic loads.
+            if !hub.has_queued() && !hub.has_mapped() {
+                return;
+            }
+            if deterministic {
+                let _ = self.0.call(move |r| {
+                    r.flush_deferred();
+                    hub.poll_wait_mapped();
+                });
+                return;
+            }
+            if !self
+                .0
+                .readback_poll_pending
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let pending_flag = Arc::clone(&self.0.readback_poll_pending);
+                if !self.0.post_with_presenter(move |r, _| {
+                    pending_flag.store(false, std::sync::atomic::Ordering::Release);
+                    r.flush_deferred();
+                    hub.poll_nonblocking();
+                }) {
+                    self.0
+                        .readback_poll_pending
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            return;
+        }
+        if deterministic {
             if hub.has_queued() {
                 self.0.flush();
             }
@@ -2743,23 +2830,62 @@ impl RenderBackend for GpuBackend {
     }
 
     fn try_take_async_readback(&self, id: u64) -> AsyncReadbackPoll {
-        let Some(hub) = self.0.readback_hub.get() else {
+        let Some(hub) = self.0.readback_hub() else {
             return AsyncReadbackPoll::Error;
         };
+        if self.0.has_thread_pinned_presenter() {
+            // Pending / Ready / Error states are pure CPU checks; only a completed `Mapped`
+            // staging buffer needs `get_mapped_range` + `unmap` on `"Unbound Render"`.
+            if let Some(poll) = hub.try_take_cpu_only(id) {
+                return poll;
+            }
+            return self
+                .0
+                .call(move |_r| hub.try_take(id))
+                .unwrap_or(AsyncReadbackPoll::Error);
+        }
         hub.try_take(id)
     }
 
     fn wait_async_readback(&self, id: u64) -> Option<Vec<u8>> {
-        let hub = self.0.readback_hub.get()?;
+        let hub = self.0.readback_hub()?;
+        if self.0.has_thread_pinned_presenter() {
+            match hub.try_take_cpu_only(id) {
+                Some(AsyncReadbackPoll::Ready(bytes)) => return Some(bytes),
+                Some(AsyncReadbackPoll::Error) => return None,
+                Some(AsyncReadbackPoll::Pending) | None => {}
+            }
+            return self
+                .0
+                .call(move |r| {
+                    hub.wait(id, || {
+                        r.flush_deferred();
+                    })
+                })
+                .flatten();
+        }
         hub.wait(id, || {
             self.0.flush();
         })
     }
 
     fn cancel_async_readback(&self, id: u64) {
-        if let Some(hub) = self.0.readback_hub.get() {
-            hub.cancel(id);
+        let Some(hub) = self.0.readback_hub() else {
+            return;
+        };
+        if self.0.has_thread_pinned_presenter() {
+            if hub.cancel_cpu_only(id) {
+                return;
+            }
+            let hub_for_worker = Arc::clone(&hub);
+            if !self.0.post_with_presenter(move |_r, _| {
+                hub_for_worker.cancel(id);
+            }) {
+                hub.cancel(id);
+            }
+            return;
         }
+        hub.cancel(id);
     }
 
     fn graphics_fence(&self, insert: bool) -> Result<u64, String> {
@@ -2935,6 +3061,15 @@ impl RenderBackend for GpuBackend {
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn render_buffer_texture(&self, texture: u64, image: u8) -> u64 {
+        if self.0.has_thread_pinned_presenter() {
+            return self
+                .0
+                .call(move |r| {
+                    r.flush_deferred();
+                    r.metal_render_buffer_texture(texture, image)
+                })
+                .unwrap_or(0);
+        }
         self.0
             .lend(|r| r.metal_render_buffer_texture(texture, image))
             .unwrap_or(0)
@@ -2988,19 +3123,29 @@ impl RenderBackend for GpuBackend {
 
     fn gpu_frame_time_ns(&self, gpu_frame_id: u64) -> u64 {
         #[cfg(target_os = "macos")]
-        if let Some(ring) = self.0.metal_timing.get() {
+        if let Some(ring) = self
+            .0
+            .metal_timing
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             return ring.gpu_frame_time_ns(gpu_frame_id);
         }
         self.0
             .vulkan_timing
-            .get()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
             .map_or(0, |ring| ring.gpu_frame_time_ns(gpu_frame_id))
     }
 
     fn graphics_fence_completed(&self) -> u64 {
         self.0
             .fence_completed
-            .get()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
             .map_or(0, |c| c.load(std::sync::atomic::Ordering::Acquire))
     }
 }
@@ -4869,5 +5014,203 @@ SubShader {
         );
 
         unbound_world::skinning::reset_retained_store();
+    }
+
+    #[test]
+    fn threaded_presenter_shared_handles_clear_on_render_thread_and_replace_on_reinstall() {
+        struct DropProbe {
+            label: &'static str,
+            log: Arc<Mutex<Vec<(&'static str, std::thread::ThreadId)>>>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push((self.label, std::thread::current().id()));
+            }
+        }
+
+        struct FenceRenderer {
+            fence: Arc<std::sync::atomic::AtomicU64>,
+            _drop: DropProbe,
+        }
+        impl Rendering for FenceRenderer {
+            fn apply(&mut self, _upload: Upload) {}
+            fn execute(&mut self, _commands: CommandBatch) {}
+            fn shader_warmup(&mut self, _request: ShaderWarmupRequest) -> Result<String, String> {
+                Ok("{}".into())
+            }
+            fn graphics_fence_completed_atomic(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+                Some(Arc::clone(&self.fence))
+            }
+        }
+
+        struct LatestClearingPresenter {
+            latest: Arc<Mutex<Option<DropProbe>>>,
+            _drop: DropProbe,
+        }
+        impl RenderThreadPresenter<FenceRenderer> for LatestClearingPresenter {
+            fn on_end_frame(&mut self, _renderer: &mut FenceRenderer, _end_frames: usize) {}
+            fn on_before_renderer_drop(&mut self) {
+                *self.latest.lock().unwrap() = None;
+            }
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        let main_tid = std::thread::current().id();
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let latest = Arc::new(Mutex::new(Some(DropProbe {
+            label: "latest_view",
+            log: Arc::clone(&drops),
+        })));
+        let fence1 = Arc::new(std::sync::atomic::AtomicU64::new(7));
+
+        let backend = Backend::<FenceRenderer>::default();
+        let flusher_probe = DropProbe {
+            label: "staging_flusher",
+            log: Arc::clone(&drops),
+        };
+        *backend.staging_flusher.lock().unwrap() = Some(Arc::new(move || {
+            let _keep_alive = &flusher_probe;
+        }));
+
+        let render_tid_1 = {
+            let drops = Arc::clone(&drops);
+            let latest = Arc::clone(&latest);
+            let fence1 = Arc::clone(&fence1);
+            let tid_slot = Arc::new(Mutex::new(None));
+            let tid_slot_c = Arc::clone(&tid_slot);
+            backend
+                .install_on_render_thread(move || -> Result<_, String> {
+                    *tid_slot_c.lock().unwrap() = Some(std::thread::current().id());
+                    Ok((
+                        FenceRenderer {
+                            fence: fence1,
+                            _drop: DropProbe {
+                                label: "renderer_1",
+                                log: Arc::clone(&drops),
+                            },
+                        },
+                        Box::new(LatestClearingPresenter {
+                            latest,
+                            _drop: DropProbe {
+                                label: "presenter_1",
+                                log: drops,
+                            },
+                        }),
+                        (),
+                    ))
+                })
+                .expect("install #1");
+            let tid = tid_slot.lock().unwrap().expect("render tid #1");
+            assert_ne!(tid, main_tid);
+            tid
+        };
+
+        assert_eq!(
+            backend
+                .fence_completed
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .load(std::sync::atomic::Ordering::Acquire),
+            7
+        );
+
+        // Shut down: staging_flusher, latest_view, renderer_1, and presenter_1 must ALL drop on
+        // "Unbound Render" before shutdown returns, with latest_view strictly before renderer_1.
+        backend.shutdown_to_pending();
+        assert!(
+            backend.fence_completed.read().unwrap().is_none(),
+            "shared fence handle must be cleared on shutdown"
+        );
+        assert!(
+            backend.staging_flusher.lock().unwrap().is_none(),
+            "staging_flusher must be cleared on shutdown"
+        );
+
+        let drop_log = drops.lock().unwrap().clone();
+        for (label, tid) in &drop_log {
+            assert_eq!(
+                *tid, render_tid_1,
+                "{label} must drop on the owning render thread, not caller thread"
+            );
+        }
+        let labels: Vec<&str> = drop_log.iter().map(|(l, _)| *l).collect();
+        let pos = |name: &str| {
+            labels
+                .iter()
+                .position(|l| *l == name)
+                .unwrap_or_else(|| panic!("missing drop event {name} in {labels:?}"))
+        };
+        assert!(
+            pos("latest_view") < pos("renderer_1"),
+            "latest_view TextureView must drop BEFORE renderer_1: {labels:?}"
+        );
+        assert!(
+            pos("renderer_1") < pos("presenter_1"),
+            "renderer_1 must drop BEFORE presenter_1/RenderResources: {labels:?}"
+        );
+        assert!(
+            labels.contains(&"staging_flusher"),
+            "staging_flusher must drop on render thread before shutdown joins: {labels:?}"
+        );
+
+        // Reinstall renderer #2 with a fresh fence atomic: Backend must serve the new handle and
+        // ignore mutations to the old handle.
+        let fence2 = Arc::new(std::sync::atomic::AtomicU64::new(42));
+        let fence2_c = Arc::clone(&fence2);
+        let drops2 = Arc::clone(&drops);
+        let latest2 = Arc::clone(&latest);
+        backend
+            .install_on_render_thread(move || -> Result<_, String> {
+                Ok((
+                    FenceRenderer {
+                        fence: fence2_c,
+                        _drop: DropProbe {
+                            label: "renderer_2",
+                            log: Arc::clone(&drops2),
+                        },
+                    },
+                    Box::new(LatestClearingPresenter {
+                        latest: latest2,
+                        _drop: DropProbe {
+                            label: "presenter_2",
+                            log: drops2,
+                        },
+                    }),
+                    (),
+                ))
+            })
+            .expect("install #2");
+
+        // Control: mutating old renderer #1's atomic does NOT affect Backend after reinstall.
+        fence1.store(999, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            backend
+                .fence_completed
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .load(std::sync::atomic::Ordering::Acquire),
+            42
+        );
+        fence2.store(84, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            backend
+                .fence_completed
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .load(std::sync::atomic::Ordering::Acquire),
+            84
+        );
+        backend.shutdown_to_pending();
     }
 }

@@ -968,8 +968,7 @@ fn depth_texture_usage_enables_copies_for_single_sample_only() {
     assert!(msaa.contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
 }
 
-pub(super) fn test_renderer() -> Option<(UnityRenderer, std::sync::MutexGuard<'static, ()>)> {
-    let guard = crate::gpu_test_lock();
+fn create_headless_test_renderer() -> Option<UnityRenderer> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -985,20 +984,22 @@ pub(super) fn test_renderer() -> Option<(UnityRenderer, std::sync::MutexGuard<'s
     let compiled = compiled::CompiledPrograms::new(None);
     let presented = Arc::new(Mutex::new(None));
     let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
-    Some((
-        UnityRenderer::new(
-            adapter,
-            device,
-            queue,
-            resolver,
-            compiled,
-            presented,
-            conventions,
-            true,
-            None,
-        ),
-        guard,
+    Some(UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        true,
+        None,
     ))
+}
+
+pub(super) fn test_renderer() -> Option<(UnityRenderer, std::sync::MutexGuard<'static, ()>)> {
+    let guard = crate::gpu_test_lock();
+    Some((create_headless_test_renderer()?, guard))
 }
 
 #[test]
@@ -1881,6 +1882,115 @@ fn gpu_backend_deterministic_readback_poll_completes_on_first_poll() {
             panic!("expected immediate Ready in deterministic poll mode, got Error")
         }
     }
+}
+
+#[test]
+fn thread_pinned_presenter_async_readbacks_survive_shutdown_and_reinstall() {
+    use crate::backend::RenderThreadPresenter;
+    use crate::protocol::{AsyncReadbackPoll, RenderBackend};
+
+    let _gpu_lock = crate::gpu_test_lock();
+    // Skip cleanly on machines without a headless GPU adapter (matching `test_renderer()`).
+    let Some(first_probe) = create_headless_test_renderer() else {
+        return;
+    };
+    drop(first_probe);
+
+    struct NoopPresenter;
+    impl RenderThreadPresenter<UnityRenderer> for NoopPresenter {
+        fn on_end_frame(&mut self, _renderer: &mut UnityRenderer, _end_frames: usize) {}
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    let install_pinned = |backend: &crate::backend::GpuBackend| {
+        backend
+            .install_on_render_thread(|| -> Result<_, String> {
+                let renderer =
+                    create_headless_test_renderer().ok_or_else(|| "no headless GPU".to_string())?;
+                Ok((
+                    renderer,
+                    Box::new(NoopPresenter) as Box<dyn RenderThreadPresenter<UnityRenderer>>,
+                    (),
+                ))
+            })
+            .expect("headless renderer initialized");
+    };
+
+    let backend = crate::backend::GpuBackend::new();
+    install_pinned(&backend);
+
+    // Run wait + non-blocking poll/take + cancel on generation #1.
+    let mut b1 = CommandBatch::new();
+    b1.push(Command::CreateBuffer {
+        handle: 401,
+        size: 16,
+        usage: 0,
+    });
+    let payload1 = b1.push_bytes(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    b1.push(Command::BufferData {
+        handle: 401,
+        offset: 0,
+        data: payload1,
+    });
+    backend.submit_commands(b1);
+
+    let id_wait = backend.read_buffer_async(401, 0, 4);
+    let id_poll = backend.read_buffer_async(401, 4, 4);
+    let id_cancel = backend.read_buffer_async(401, 0, 4);
+    assert_ne!(id_wait, 0);
+    assert_ne!(id_poll, 0);
+    assert_ne!(id_cancel, 0);
+
+    backend.cancel_async_readback(id_cancel);
+    assert_eq!(
+        backend.wait_async_readback(id_wait).as_deref(),
+        Some(&[1u8, 2, 3, 4][..])
+    );
+
+    let mut polled = None;
+    for _ in 0..2000 {
+        backend.poll_async_readbacks();
+        match backend.try_take_async_readback(id_poll) {
+            AsyncReadbackPoll::Ready(bytes) => {
+                polled = Some(bytes);
+                break;
+            }
+            AsyncReadbackPoll::Pending => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            AsyncReadbackPoll::Error => panic!("unexpected async readback error on gen #1"),
+        }
+    }
+    assert_eq!(polled.as_deref(), Some(&[5u8, 6, 7, 8][..]));
+
+    // Shut down generation #1 and reinstall generation #2 on a new render thread: the
+    // readback hub must be cleared on shutdown and replaced with generation #2's hub.
+    backend.shutdown_render_thread();
+    assert_eq!(backend.read_buffer_async(401, 0, 4), 0);
+
+    install_pinned(&backend);
+    let mut b2 = CommandBatch::new();
+    b2.push(Command::CreateBuffer {
+        handle: 402,
+        size: 16,
+        usage: 0,
+    });
+    let payload2 = b2.push_bytes(&[42, 43, 44, 45]);
+    b2.push(Command::BufferData {
+        handle: 402,
+        offset: 0,
+        data: payload2,
+    });
+    backend.submit_commands(b2);
+    let id_gen2 = backend.read_buffer_async(402, 0, 4);
+    assert_ne!(id_gen2, 0);
+    assert_eq!(
+        backend.wait_async_readback(id_gen2).as_deref(),
+        Some(&[42u8, 43, 44, 45][..])
+    );
+    backend.shutdown_render_thread();
 }
 
 #[test]

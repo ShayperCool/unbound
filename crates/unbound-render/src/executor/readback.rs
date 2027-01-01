@@ -381,6 +381,10 @@ impl AsyncReadbackHub {
         self.queued_count.load(Ordering::Acquire) > 0
     }
 
+    pub(crate) fn has_mapped(&self) -> bool {
+        self.mapped_count.load(Ordering::Acquire) > 0
+    }
+
     pub(super) fn acquire_staging(&self, min_size: u64, frame: u64) -> Option<wgpu::Buffer> {
         let limit = self.device.limits().max_buffer_size;
         if min_size > limit {
@@ -548,6 +552,50 @@ impl AsyncReadbackHub {
             }
         };
         output
+    }
+
+    /// CPU-only fast path for [`Self::try_take`]: handles `Error`, `Queued`, still-pending
+    /// `Mapped`, and already-decoded `Ready` entries without touching `wgpu::Buffer`. Returns
+    /// `None` only when `id` is a completed `Mapped` staging buffer that must be read and unmapped
+    /// on the GPU/render thread.
+    pub(crate) fn try_take_cpu_only(&self, id: u64) -> Option<AsyncReadbackPoll> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match entries.get(&id) {
+            None => Some(AsyncReadbackPoll::Error),
+            Some(AsyncReadbackState::Queued) => Some(AsyncReadbackPoll::Pending),
+            Some(AsyncReadbackState::Mapped { mapped, .. })
+                if mapped.load(Ordering::Acquire) == MAP_PENDING =>
+            {
+                Some(AsyncReadbackPoll::Pending)
+            }
+            Some(AsyncReadbackState::Ready(_)) => match entries.remove(&id) {
+                Some(AsyncReadbackState::Ready(Some(bytes))) => {
+                    Some(AsyncReadbackPoll::Ready(bytes))
+                }
+                _ => Some(AsyncReadbackPoll::Error),
+            },
+            Some(AsyncReadbackState::Mapped { .. }) => None,
+        }
+    }
+
+    /// CPU-only fast path for [`Self::cancel`]: removes missing, `Queued`, or `Ready` entries
+    /// without touching any `wgpu::Buffer` and returns `true`. Returns `false` when `id` holds a
+    /// `Mapped` staging buffer whose unmap/drop must run on the GPU/render thread.
+    pub(crate) fn cancel_cpu_only(&self, id: u64) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match entries.get(&id) {
+            None => true,
+            Some(AsyncReadbackState::Queued) => {
+                entries.remove(&id);
+                self.queued_count.fetch_sub(1, Ordering::AcqRel);
+                true
+            }
+            Some(AsyncReadbackState::Ready(_)) => {
+                entries.remove(&id);
+                true
+            }
+            Some(AsyncReadbackState::Mapped { .. }) => false,
+        }
     }
 
     /// Non-blocking take of an asynchronous readback result.
