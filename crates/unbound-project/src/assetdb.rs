@@ -1,7 +1,7 @@
 //! The asset database: every asset of `Assets/` and the resolved packages, by GUID and by path.
 use rayon::prelude::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -65,11 +65,27 @@ pub struct MetaHeader {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MetaStamp {
-    mtime_ns: u128,
-    len: u64,
-    ino: u64,
-    /// Wall-clock nanoseconds (`UNIX_EPOCH`) when this `.meta` content was last verified.
+    /// Latest change time, length and inode.
+    file: (u128, u64, u64),
+    /// Time of verification for this file, independent of other entries being saved.
     verified_at_ns: u128,
+}
+
+impl MetaStamp {
+    fn new(file: (u128, u64, u64), verified_at_ns: u128) -> Self {
+        Self {
+            file,
+            verified_at_ns,
+        }
+    }
+
+    fn stable(self) -> bool {
+        self.file.0 != 0 && self.verified_at_ns.saturating_sub(self.file.0) >= RACY_MTIME_MARGIN_NS
+    }
+
+    fn matches(self, file: (u128, u64, u64)) -> bool {
+        self.stable() && self.file == file
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,9 +98,7 @@ struct PathPrefixAlias {
 #[derive(Debug, Default, Clone)]
 pub struct AssetDb {
     assets: Vec<Asset>,
-    /// `(mtime_ns, len, ino, verified_at_ns)` of each asset's `.meta` file when verified
-    /// (parallel to `assets`), used by incremental refresh to skip re-reading unchanged `.meta`
-    /// files whose mtime is older than the racy filesystem-tick window.
+    /// Verified `.meta` stamps parallel to `assets`, for incremental refresh.
     meta_stamps: Vec<Option<MetaStamp>>,
     /// Whether any symlink was observed under the project's mutable roots during the scan.
     has_symlinks: bool,
@@ -102,74 +116,48 @@ pub struct AssetDb {
     pub problems: Vec<String>,
 }
 
-/// Files whose mtime is within this window of the database snapshot are always re-read during
-/// [`changes`] so same-tick, same-length edits can never be missed.
+/// Re-read files modified or status-changed within this window of verification so that
+/// [`changes`] catches same-tick, same-length edits.
 pub const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
 
 const ASSET_META_CACHE_MAGIC: &[u8; 4] = b"UAMC";
 /// Bump whenever [`MetaHeader`] or [`authored_meta_guid_from_text`] parsing semantics change.
-const ASSET_META_CACHE_VERSION: u32 = 4;
-const ASSET_META_CACHE_FILE: &str = "asset-meta-cache-v4.bin";
+const ASSET_META_CACHE_VERSION: u32 = 5;
+const ASSET_META_CACHE_FILE: &str = "asset-meta-cache-v5.bin";
 
 #[derive(Debug, Clone)]
-pub(crate) struct CachedMetaHeader {
-    pub(crate) mtime_ns: u128,
-    pub(crate) len: u64,
-    pub(crate) ino: u64,
-    pub(crate) header: MetaHeader,
-    pub(crate) authored_guid: Option<Guid>,
+struct CachedMetaHeader {
+    stamp: MetaStamp,
+    hash: [u8; 32],
+    header: MetaHeader,
+    authored_guid: Option<Guid>,
 }
 
-/// Persistent versioned binary cache of parsed `.meta` headers keyed by `(path, mtime_ns, len, ino)`
-/// so warm boots avoid opening and parsing tens of thousands of unchanged `.meta` YAML files.
-pub(crate) struct MetaHeaderCache {
+/// Content-validated headers. Stable file stamps let warm scans skip the file read.
+struct MetaHeaderCache {
     path: PathBuf,
-    recorded_at_ns: u128,
     entries: HashMap<String, CachedMetaHeader>,
     dirty: bool,
 }
 
 impl MetaHeaderCache {
-    pub(crate) fn load(unbound_dir: &Path) -> Self {
+    fn load(unbound_dir: &Path) -> Self {
         let path = unbound_dir.join(ASSET_META_CACHE_FILE);
         let mut cache = Self {
             path,
-            recorded_at_ns: 0,
             entries: HashMap::new(),
             dirty: false,
         };
         let Ok(bytes) = std::fs::read(&cache.path) else {
             return cache;
         };
-        if let Some((recorded_at_ns, entries)) = decode_meta_cache(&bytes) {
-            cache.recorded_at_ns = recorded_at_ns;
+        if let Some(entries) = decode_meta_cache(&bytes) {
             cache.entries = entries;
         }
         cache
     }
 
-    pub(crate) fn lookup(
-        &self,
-        meta_path_key: &str,
-        stamp: (u128, u64, u64),
-    ) -> Option<(&MetaHeader, Option<Guid>)> {
-        let entry = self.entries.get(meta_path_key)?;
-        if self.recorded_at_ns.saturating_sub(entry.mtime_ns) < RACY_MTIME_MARGIN_NS {
-            return None;
-        }
-        if entry.mtime_ns == stamp.0 && entry.len == stamp.1 && entry.ino == stamp.2 {
-            Some((&entry.header, entry.authored_guid))
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn insert(&mut self, meta_path_key: String, entry: CachedMetaHeader) {
-        self.entries.insert(meta_path_key, entry);
-        self.dirty = true;
-    }
-
-    pub(crate) fn save(&mut self) -> std::io::Result<()> {
+    fn save(&mut self) -> std::io::Result<()> {
         static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
         if !self.dirty {
             return Ok(());
@@ -177,8 +165,7 @@ impl MetaHeaderCache {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let recorded_at_ns = now_unix_ns();
-        let bytes = encode_meta_cache(recorded_at_ns, &self.entries);
+        let bytes = encode_meta_cache(&self.entries);
         let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .path
@@ -189,9 +176,78 @@ impl MetaHeaderCache {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
-        self.recorded_at_ns = recorded_at_ns;
         self.dirty = false;
         Ok(())
+    }
+}
+
+#[derive(Default)]
+enum CacheUpdate {
+    #[default]
+    Keep,
+    Store(String, [u8; 32]),
+    Remove(String),
+}
+
+#[derive(Default)]
+struct ScannedHeader {
+    header: MetaHeader,
+    stamp: Option<MetaStamp>,
+    authored_guid: Option<Guid>,
+    update: CacheUpdate,
+}
+
+fn scan_meta_header(
+    meta: &Path,
+    cache: Option<&MetaHeaderCache>,
+    started_ns: u128,
+) -> ScannedHeader {
+    let stamp = meta_file_stamp(meta).map(|s| MetaStamp::new(s, started_ns));
+    // Do not alias distinct paths through lossy Unicode conversion.
+    let indexed = cache.zip(meta.to_str());
+    let cached = indexed.and_then(|(cache, key)| cache.entries.get(key));
+    if let (Some(entry), Some(stamp)) = (cached, stamp)
+        && entry.stamp.matches(stamp.file)
+    {
+        return ScannedHeader {
+            header: entry.header.clone(),
+            authored_guid: entry.authored_guid,
+            stamp: Some(stamp),
+            update: CacheUpdate::Keep,
+        };
+    }
+    let Ok(text) = std::fs::read_to_string(meta) else {
+        return ScannedHeader {
+            update: indexed.map_or(CacheUpdate::Keep, |(_, key)| {
+                CacheUpdate::Remove(key.to_owned())
+            }),
+            ..Default::default()
+        };
+    };
+    let mut update = CacheUpdate::Keep;
+    if let (Some((_, key)), Some(stamp)) = (indexed, stamp) {
+        let hash = *blake3::hash(text.as_bytes()).as_bytes();
+        if let Some(entry) = cached
+            && entry.hash == hash
+        {
+            // Refresh the stamp once it's safe to use, without parsing unchanged YAML.
+            if stamp.stable() {
+                update = CacheUpdate::Store(key.to_owned(), hash);
+            }
+            return ScannedHeader {
+                header: entry.header.clone(),
+                authored_guid: entry.authored_guid,
+                stamp: Some(stamp),
+                update,
+            };
+        }
+        update = CacheUpdate::Store(key.to_owned(), hash);
+    }
+    ScannedHeader {
+        header: read_meta_header_from_text(meta, &text),
+        authored_guid: authored_meta_guid_from_text(&text),
+        stamp,
+        update,
     }
 }
 
@@ -220,17 +276,19 @@ fn push_opt_guid(buf: &mut Vec<u8>, g: Option<Guid>) {
     }
 }
 
-fn encode_meta_cache(recorded_at_ns: u128, entries: &HashMap<String, CachedMetaHeader>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(28 + entries.len() * 140);
+fn encode_meta_cache(entries: &HashMap<String, CachedMetaHeader>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + entries.len() * 188);
     out.extend_from_slice(ASSET_META_CACHE_MAGIC);
     out.extend_from_slice(&ASSET_META_CACHE_VERSION.to_le_bytes());
-    out.extend_from_slice(&recorded_at_ns.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (key, entry) in entries {
         push_str(&mut out, key);
-        out.extend_from_slice(&entry.mtime_ns.to_le_bytes());
-        out.extend_from_slice(&entry.len.to_le_bytes());
-        out.extend_from_slice(&entry.ino.to_le_bytes());
+        let (change_ns, len, ino) = entry.stamp.file;
+        out.extend_from_slice(&change_ns.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&ino.to_le_bytes());
+        out.extend_from_slice(&entry.stamp.verified_at_ns.to_le_bytes());
+        out.extend_from_slice(&entry.hash);
         push_opt_guid(&mut out, entry.header.guid);
         out.extend_from_slice(&(entry.header.labels.len() as u32).to_le_bytes());
         for label in &entry.header.labels {
@@ -317,21 +375,22 @@ fn read_opt_guid(slice: &mut &[u8]) -> Option<Option<Guid>> {
     }
 }
 
-fn decode_meta_cache(mut bytes: &[u8]) -> Option<(u128, HashMap<String, CachedMetaHeader>)> {
+fn decode_meta_cache(mut bytes: &[u8]) -> Option<HashMap<String, CachedMetaHeader>> {
     if read_bytes(&mut bytes, 4)? != ASSET_META_CACHE_MAGIC {
         return None;
     }
     if read_u32(&mut bytes)? != ASSET_META_CACHE_VERSION {
         return None;
     }
-    let recorded_at_ns = read_u128(&mut bytes)?;
     let count = read_u32(&mut bytes)? as usize;
     let mut entries = HashMap::with_capacity(count.min(1 << 20));
     for _ in 0..count {
         let key = read_str(&mut bytes)?;
-        let mtime_ns = read_u128(&mut bytes)?;
+        let change_ns = read_u128(&mut bytes)?;
         let len = read_u64(&mut bytes)?;
         let ino = read_u64(&mut bytes)?;
+        let verified_at_ns = read_u128(&mut bytes)?;
+        let hash = read_bytes(&mut bytes, 32)?.try_into().ok()?;
         let guid = read_opt_guid(&mut bytes)?;
         let label_count = read_u32(&mut bytes)? as usize;
         let mut labels = Vec::with_capacity(label_count.min(1024));
@@ -367,9 +426,8 @@ fn decode_meta_cache(mut bytes: &[u8]) -> Option<(u128, HashMap<String, CachedMe
         entries.insert(
             key,
             CachedMetaHeader {
-                mtime_ns,
-                len,
-                ino,
+                stamp: MetaStamp::new((change_ns, len, ino), verified_at_ns),
+                hash,
                 header: MetaHeader {
                     guid,
                     labels,
@@ -394,7 +452,7 @@ fn decode_meta_cache(mut bytes: &[u8]) -> Option<(u128, HashMap<String, CachedMe
     if !bytes.is_empty() {
         return None;
     }
-    Some((recorded_at_ns, entries))
+    Some(entries)
 }
 
 /// Checks whether following symlink directory `link_path` (with target metadata `target_meta`)
@@ -472,21 +530,28 @@ pub fn now_unix_ns() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-pub(crate) fn meta_file_stamp(meta: &Path) -> Option<(u128, u64, u64)> {
+/// A writer can restore mtime after an in-place rewrite. On Unix that also updates ctime.
+/// Without a reliable change clock, use zero to require content validation on every scan.
+fn meta_file_stamp(meta: &Path) -> Option<(u128, u64, u64)> {
     let stat = std::fs::metadata(meta).ok()?;
-    let mtime_ns = stat
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
     #[cfg(unix)]
-    let ino = {
+    {
         use std::os::unix::fs::MetadataExt;
-        stat.ino()
-    };
+        let mtime = stat
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let ctime = i128::from(stat.ctime()) * 1_000_000_000 + i128::from(stat.ctime_nsec());
+        let change_ns = if ctime > 0 {
+            mtime.as_nanos().max(ctime as u128)
+        } else {
+            0
+        };
+        Some((change_ns, stat.len(), stat.ino()))
+    }
     #[cfg(not(unix))]
-    let ino = 0u64;
-    (mtime_ns != 0).then_some((mtime_ns, stat.len(), ino))
+    Some((0, stat.len(), 0))
 }
 
 fn meta_stamp_for_asset(asset: &Asset) -> Option<MetaStamp> {
@@ -495,13 +560,11 @@ fn meta_stamp_for_asset(asset: &Asset) -> Option<MetaStamp> {
     }
     let mut meta = asset.file.as_os_str().to_owned();
     meta.push(".meta");
-    let (mtime_ns, len, ino) = meta_file_stamp(Path::new(&meta))?;
-    Some(MetaStamp {
-        mtime_ns,
-        len,
-        ino,
-        verified_at_ns: now_unix_ns(),
-    })
+    let verified_at_ns = now_unix_ns();
+    Some(MetaStamp::new(
+        meta_file_stamp(Path::new(&meta))?,
+        verified_at_ns,
+    ))
 }
 
 /// The GUID the Editor gives the project's `Assets` folder, which has no `.meta` (matches the
@@ -655,7 +718,7 @@ impl AssetDb {
         Self::scan_with_cache(roots, None)
     }
 
-    /// Scans `roots` in parallel, optionally reusing and updating `<unbound_dir>/asset-meta-cache-v4.bin`
+    /// Scans `roots` in parallel, optionally reusing and updating `<unbound_dir>/asset-meta-cache-v5.bin`
     /// to skip re-reading unchanged `.meta` files across warm launches.
     pub fn scan_with_cache(roots: &[Root<'_>], unbound_dir: Option<&Path>) -> Self {
         let recorded_at_ns = now_unix_ns();
@@ -674,76 +737,40 @@ impl AssetDb {
             has_symlinks |= root_sym;
             metas.append(&mut batch);
         }
-        let mut cache = unbound_dir.map(MetaHeaderCache::load);
-        let read: Vec<_> = metas
-            .into_par_iter()
-            .map(|(meta, file, path, sibling_is_dir)| {
-                let stamp = meta_file_stamp(&meta);
-                let key = meta.to_string_lossy();
-                let cached = cache
-                    .as_ref()
-                    .zip(stamp)
-                    .and_then(|(c, st)| c.lookup(key.as_ref(), st).map(|(h, _)| h.clone()));
-                let (header, miss) = match cached {
-                    Some(header) => (header, None),
-                    None => {
-                        let text = std::fs::read_to_string(&meta).ok();
-                        let header = text
-                            .as_deref()
-                            .map(|t| read_meta_header_from_text(&meta, t))
-                            .unwrap_or_default();
-                        let authored = text.as_deref().and_then(authored_meta_guid_from_text);
-                        let update = stamp.map(|(mtime_ns, len, ino)| {
-                            (
-                                key.into_owned(),
-                                CachedMetaHeader {
-                                    mtime_ns,
-                                    len,
-                                    ino,
-                                    header: header.clone(),
-                                    authored_guid: authored,
-                                },
-                            )
-                        });
-                        (header, update)
-                    }
-                };
-                let is_folder = if header.guid.is_some() {
-                    sibling_is_dir.or_else(|| std::fs::metadata(&file).ok().map(|m| m.is_dir()))
-                } else {
-                    None
-                };
-                (header, stamp, is_folder, file, path, miss)
-            })
-            .collect();
-        let mut entries = Vec::with_capacity(read.len());
-        for (header, stamp, is_folder, file, path, miss) in read {
-            if let (Some(cache), Some((key, cached_entry))) = (cache.as_mut(), miss) {
-                cache.insert(key, cached_entry);
-            }
-            entries.push((header, stamp, is_folder, file, path));
-        }
-        if let Some(mut cache) = cache
-            && let Err(err) = cache.save()
-        {
-            tracing::debug!("cannot save asset meta header cache: {err}");
-        }
-        let mut db = Self::from_scanned(roots, recorded_at_ns, entries);
+        let (mut db, _) = Self::scan_metas(
+            roots,
+            recorded_at_ns,
+            unbound_dir,
+            metas
+                .into_par_iter()
+                .map(|(meta, file, path, is_dir)| (meta, file, path, false, is_dir)),
+        );
         db.has_symlinks = has_symlinks;
         db
     }
 
-    pub(crate) fn from_scanned(
+    /// Both project opening and standalone database scans use this path, including the
+    /// authored GUIDs needed for plugin collision checks.
+    pub(crate) fn scan_metas(
         roots: &[Root<'_>],
         recorded_at_ns: u128,
-        read: Vec<(
-            MetaHeader,
-            Option<(u128, u64, u64)>,
-            Option<bool>,
-            PathBuf,
-            String,
-        )>,
-    ) -> Self {
+        unbound_dir: Option<&Path>,
+        metas: impl IndexedParallelIterator<Item = (PathBuf, PathBuf, String, bool, Option<bool>)>,
+    ) -> (Self, BTreeMap<Guid, Vec<String>>) {
+        let mut cache = unbound_dir.map(MetaHeaderCache::load);
+        let read: Vec<_> = metas
+            .map(|(meta, file, path, track_authored, sibling_is_dir)| {
+                let scanned = scan_meta_header(&meta, cache.as_ref(), recorded_at_ns);
+                let is_folder = if scanned.header.guid.is_some() || track_authored {
+                    sibling_is_dir.or_else(|| std::fs::metadata(&file).ok().map(|m| m.is_dir()))
+                } else {
+                    None
+                };
+                (scanned, is_folder, file, path, track_authored)
+            })
+            .collect();
+
+        let mut authored_guids = BTreeMap::<_, Vec<_>>::new();
         let mut db = AssetDb::default();
         // The `Assets` folder is an asset of its own (GetAllAssetPaths lists it; it loads as a
         // folder), under a fixed GUID instead of one from a `.meta`.
@@ -780,7 +807,37 @@ impl AssetDb {
                 });
             }
         }
-        for (header, stamp, is_folder, file, path) in read {
+        for (scanned, is_folder, file, path, track_authored) in read {
+            let ScannedHeader {
+                header,
+                stamp,
+                authored_guid,
+                update,
+            } = scanned;
+            if let Some(cache) = cache.as_mut() {
+                match update {
+                    CacheUpdate::Keep => {}
+                    CacheUpdate::Store(key, hash) => {
+                        cache.entries.insert(
+                            key,
+                            CachedMetaHeader {
+                                stamp: stamp.expect("verified header"),
+                                hash,
+                                header: header.clone(),
+                                authored_guid,
+                            },
+                        );
+                        cache.dirty = true;
+                    }
+                    CacheUpdate::Remove(key) => cache.dirty |= cache.entries.remove(&key).is_some(),
+                }
+            }
+            if track_authored
+                && is_folder.is_some()
+                && let Some(guid) = authored_guid
+            {
+                authored_guids.entry(guid).or_default().push(path.clone());
+            }
             let MetaHeader {
                 guid,
                 labels,
@@ -817,15 +874,14 @@ impl AssetDb {
                 execution_order,
                 info,
             });
-            db.meta_stamps
-                .push(stamp.map(|(mtime_ns, len, ino)| MetaStamp {
-                    mtime_ns,
-                    len,
-                    ino,
-                    verified_at_ns: recorded_at_ns,
-                }));
+            db.meta_stamps.push(stamp);
         }
-        db
+        if let Some(mut cache) = cache
+            && let Err(err) = cache.save()
+        {
+            tracing::debug!("cannot save asset meta header cache: {err}");
+        }
+        (db, authored_guids)
     }
 
     /// Whether any symlink was observed under the project's mutable roots during scanning.
@@ -838,7 +894,7 @@ impl AssetDb {
         self.has_symlinks = value;
     }
 
-    /// Whether `path`'s `.meta` on disk matches its verified `(mtime_ns, len, ino)` stamp and is
+    /// Whether `path`'s `.meta` on disk matches its verified `(change_ns, len, ino)` stamp and is
     /// safely outside the racy filesystem-tick window.
     pub fn meta_stamp_unchanged(&self, path: &str, meta: &Path) -> bool {
         let Some(&index) = self.by_path.get(&normalize_path_key(path)) else {
@@ -850,10 +906,7 @@ impl AssetDb {
         let Some(recorded) = self.meta_stamps.get(index).copied().flatten() else {
             return false;
         };
-        if recorded.verified_at_ns.saturating_sub(recorded.mtime_ns) < RACY_MTIME_MARGIN_NS {
-            return false;
-        }
-        meta_file_stamp(meta) == Some((recorded.mtime_ns, recorded.len, recorded.ino))
+        recorded.stable() && meta_file_stamp(meta) == Some(recorded.file)
     }
 
     /// Advances the recorded verification timestamp for `path`'s `.meta` stamp after its contents
@@ -871,12 +924,7 @@ impl AssetDb {
             return;
         }
         if let Some(slot) = self.meta_stamps.get_mut(index) {
-            *slot = Some(MetaStamp {
-                mtime_ns: stamp.0,
-                len: stamp.1,
-                ino: stamp.2,
-                verified_at_ns,
-            });
+            *slot = Some(MetaStamp::new(stamp, verified_at_ns));
         }
     }
 
@@ -1509,7 +1557,7 @@ pub fn read_meta_header(meta: &Path) -> MetaHeader {
     read_meta_header_from_text(meta, &text)
 }
 
-pub(crate) fn read_meta_header_from_text(meta: &Path, text: &str) -> MetaHeader {
+fn read_meta_header_from_text(meta: &Path, text: &str) -> MetaHeader {
     if meta_needs_yaml_validation(text) {
         match unbound_yaml::parse_meta_value_with_recovery(text) {
             Ok((value, recovered)) => {
@@ -1843,7 +1891,7 @@ pub(crate) fn authored_meta_guid(meta: &Path) -> Option<Guid> {
     authored_meta_guid_from_text(&text)
 }
 
-pub(crate) fn authored_meta_guid_from_text(text: &str) -> Option<Guid> {
+fn authored_meta_guid_from_text(text: &str) -> Option<Guid> {
     let scalar = text.scalar("guid")?;
     Guid::parse(scalar).or_else(|| meta_header(&unbound_yaml::parse_meta_value(text).ok()?).0)
 }
@@ -2256,12 +2304,16 @@ mod db_tests {
                 .verified_at_ns
                 .saturating_add(RACY_MTIME_MARGIN_NS + 1_000_000_000);
         }
-        assert!(db.meta_stamp_unchanged("Assets/Mover.cs", &meta));
+        let reliable_clock = cfg!(unix);
+        assert_eq!(
+            db.meta_stamp_unchanged("Assets/Mover.cs", &meta),
+            reliable_clock
+        );
         let delta = scan_changes_and_missing(&db, &roots, |_| true, |_| false);
         assert!(
             delta.changed.is_empty() && delta.gone.is_empty() && delta.missing_metas.is_empty()
         );
-        assert!(delta.reverified.is_empty());
+        assert_eq!(delta.reverified.is_empty(), reliable_clock);
 
         // Editing executionOrder (even with a different length) invalidates the stamp and reports
         // the asset as changed.
@@ -2285,6 +2337,111 @@ mod db_tests {
             2500
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_cache_detects_guid_edits_with_restored_mtime() {
+        use std::{
+            fs,
+            time::{Duration, UNIX_EPOCH},
+        };
+
+        let dir = std::env::temp_dir().join(format!("unbound-meta-guid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+        let roots = [Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }];
+        let path = "Assets/Clip.wav";
+        let meta = assets.join("Clip.wav.meta");
+        fs::write(assets.join("Clip.wav"), []).unwrap();
+        let write = |file: &Path, guid: Guid| {
+            let stamp = UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+            fs::write(
+                file,
+                format!(
+                    "fileFormatVersion: 2\nguid: {guid}\nAudioImporter:\n  serializedVersion: 6\n"
+                ),
+            )
+            .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        };
+        write(&meta, Guid(1));
+        let before = meta.metadata().unwrap();
+        let first = AssetDb::scan_with_cache(&roots, Some(&dir));
+        assert_eq!(first.by_path(path).unwrap().guid, Guid(1));
+        write(&meta, Guid(2));
+        let after = meta.metadata().unwrap();
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(before.len(), after.len());
+        let warm = AssetDb::scan_with_cache(&roots, Some(&dir));
+        assert_eq!(warm.by_path(path).unwrap().guid, Guid(2));
+        assert!(warm.by_guid(Guid(1)).is_none());
+        assert_eq!(warm.by_guid(Guid(2)).unwrap().path, path);
+        assert_eq!(changes(&first, &roots, |_| false).0, [path]);
+        assert!(changes(&warm, &roots, |_| false).0.is_empty());
+
+        let replacement = dir.join("replacement");
+        write(&replacement, Guid(3));
+        fs::rename(replacement, &meta).unwrap();
+        let replaced = AssetDb::scan_with_cache(&roots, Some(&dir));
+        assert_eq!(replaced.by_path(path).unwrap().guid, Guid(3));
+        assert!(replaced.by_guid(Guid(2)).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn meta_cache_does_not_persist_read_errors() {
+        use std::{
+            fs,
+            time::{Duration, UNIX_EPOCH},
+        };
+
+        let dir = std::env::temp_dir().join(format!("unbound-meta-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+        let roots = [Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }];
+        fs::write(assets.join("note.txt"), []).unwrap();
+        let meta = assets.join("note.txt.meta");
+        const VALID: &[u8] = b"fileFormatVersion: 2\nguid: 00000000000000000000000000000042\n";
+        let write = |bytes: &[u8]| {
+            fs::write(&meta, bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&meta)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+                .unwrap();
+        };
+        write(VALID);
+        let initial = AssetDb::scan_with_cache(&roots, Some(&dir));
+        assert_eq!(initial.by_path("Assets/note.txt").unwrap().guid, Guid(0x42));
+        assert_eq!(MetaHeaderCache::load(&dir).entries.len(), 1);
+        // InvalidData exercises a read_to_string failure even with elevated privileges.
+        write(&[0xff; VALID.len()]);
+        let bad = AssetDb::scan_with_cache(&roots, Some(&dir));
+        assert!(bad.by_path("Assets/note.txt").is_none());
+        assert_eq!(bad.problems.len(), 1);
+        assert!(MetaHeaderCache::load(&dir).entries.is_empty());
+
+        write(VALID);
+        let recovered = AssetDb::scan_with_cache(&roots, Some(&dir));
+        assert_eq!(
+            recovered.by_path("Assets/note.txt").unwrap().guid,
+            Guid(0x42)
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2316,19 +2473,18 @@ mod db_tests {
         assert_eq!(hero.labels, ["player"]);
         assert!(cache_dir.join(ASSET_META_CACHE_FILE).is_file());
 
-        // Advance cache's recorded_at_ns past the racy-mtime window and verify lookup hits.
+        // Only a successful verification outside the filesystem tick permits skipping the read.
         let mut loaded = MetaHeaderCache::load(&cache_dir);
         let stamp = meta_file_stamp(&meta).unwrap();
-        let key = meta.to_string_lossy().into_owned();
-        assert!(loaded.lookup(&key, stamp).is_none()); // freshly written -> racy window guard
-        loaded.recorded_at_ns = loaded
-            .recorded_at_ns
-            .saturating_add(RACY_MTIME_MARGIN_NS + 1_000_000_000);
-        let (cached_header, _) = loaded
-            .lookup(&key, stamp)
-            .expect("cache should hit after racy window");
-        assert_eq!(cached_header.execution_order, -42);
-        assert_eq!(cached_header.labels, ["player"]);
+        let key = meta.to_str().unwrap();
+        let entry = loaded.entries.get_mut(key).unwrap();
+        assert!(!entry.stamp.matches(stamp));
+        entry.stamp.verified_at_ns += RACY_MTIME_MARGIN_NS + 1_000_000_000;
+        assert_eq!(entry.stamp.matches(stamp), cfg!(unix));
+        let cached = scan_meta_header(&meta, Some(&loaded), now_unix_ns());
+        assert!(matches!(cached.update, CacheUpdate::Keep));
+        assert_eq!(cached.header.execution_order, -42);
+        assert_eq!(cached.header.labels, ["player"]);
 
         // Control: editing the .meta file invalidates the cached stamp immediately.
         std::fs::write(
@@ -2337,7 +2493,7 @@ mod db_tests {
         )
         .unwrap();
         let updated_stamp = meta_file_stamp(&meta).unwrap();
-        assert!(loaded.lookup(&key, updated_stamp).is_none());
+        assert!(!loaded.entries[key].stamp.matches(updated_stamp));
         let second = AssetDb::scan_with_cache(&roots, Some(&cache_dir));
         let hero2 = second.by_path("Assets/Hero.cs").unwrap();
         assert_eq!(hero2.execution_order, 99);
@@ -2398,7 +2554,7 @@ mod db_tests {
     }
 
     #[test]
-    fn meta_info_fields_parse_and_round_trip_through_binary_cache_v2() {
+    fn meta_info_fields_parse_and_round_trip_through_binary_cache() {
         let scripted_meta = "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nimporterOverride:\n  nativeImporterType: 2089858483\n  scriptedImporterType:\n    serializedVersion: 2\n    Hash: AABBCCDDEEFF00112233445566778899\nScriptedImporter:\n  script: {fileID: 11500000, guid: 99887766554433221100ffeeddccbbaa, type: 3}\n";
         let fields = parse_meta_info_fields(scripted_meta);
         assert!(fields.has_importer_override);
@@ -2430,9 +2586,8 @@ mod db_tests {
         map.insert(
             "Assets/Custom.ext.meta".into(),
             CachedMetaHeader {
-                mtime_ns: 12345,
-                len: 200,
-                ino: 77,
+                stamp: MetaStamp::new((12345, 200, 77), 999_000_000_000),
+                hash: *blake3::hash(scripted_meta.as_bytes()).as_bytes(),
                 header: MetaHeader {
                     guid: Guid::parse("11111111111111111111111111111111"),
                     labels: vec!["lbl".into()],
@@ -2444,9 +2599,16 @@ mod db_tests {
                 authored_guid: None,
             },
         );
-        let encoded = encode_meta_cache(999_000_000_000, &map);
-        let (ts, decoded) = decode_meta_cache(&encoded).expect("v2 cache decodes");
-        assert_eq!(ts, 999_000_000_000);
+        let encoded = encode_meta_cache(&map);
+        let decoded = decode_meta_cache(&encoded).expect("cache decodes");
+        assert_eq!(
+            decoded["Assets/Custom.ext.meta"].stamp.verified_at_ns,
+            999_000_000_000
+        );
+        assert_eq!(
+            decoded["Assets/Custom.ext.meta"].hash,
+            *blake3::hash(scripted_meta.as_bytes()).as_bytes()
+        );
         assert_eq!(decoded["Assets/Custom.ext.meta"].header.info, fields);
 
         // Control: changes() must detect .meta edits that alter only MetaInfoFields

@@ -1057,7 +1057,7 @@ impl Project {
     }
 
     /// Scans `Assets/` and every resolved package in a single parallel walk, reusing the
-    /// stamp-validated `.meta` header cache in `<unbound_dir>/asset-meta-cache-v4.bin` to build
+    /// content-validated `.meta` header cache in `<unbound_dir>/asset-meta-cache-v5.bin` to build
     /// the [`AssetDb`], managed plugins, authored GUID collision map, and pre-walked script-graph
     /// entries (`.asmdef`, `.asmref`, `.cs`).
     pub fn scan_project(&self, is_folder_plugin: fn(&Path) -> bool) -> ProjectScan {
@@ -1122,74 +1122,16 @@ impl Project {
         }
 
         let need_authored_guids = plugins.iter().any(|plugin| plugin.guid.is_some());
-        let mut meta_cache = assetdb::MetaHeaderCache::load(&self.unbound_dir());
-        let scanned_metas: Vec<_> = metas
-            .into_par_iter()
-            .map(|(meta, file, path, track_authored, sibling_is_dir)| {
-                let stamp = assetdb::meta_file_stamp(&meta);
-                let key = meta.to_string_lossy();
-                let cached = stamp.and_then(|st| {
-                    meta_cache
-                        .lookup(key.as_ref(), st)
-                        .map(|(h, authored)| (h.clone(), authored))
-                });
-                let (header, cached_authored, miss) = match cached {
-                    Some((header, authored)) => (header, authored, None),
-                    None => {
-                        let text = std::fs::read_to_string(&meta).ok();
-                        let header = text
-                            .as_deref()
-                            .map(|t| assetdb::read_meta_header_from_text(&meta, t))
-                            .unwrap_or_default();
-                        let authored = text
-                            .as_deref()
-                            .and_then(assetdb::authored_meta_guid_from_text);
-                        let update = stamp.map(|(mtime_ns, len, ino)| {
-                            (
-                                key.into_owned(),
-                                assetdb::CachedMetaHeader {
-                                    mtime_ns,
-                                    len,
-                                    ino,
-                                    header: header.clone(),
-                                    authored_guid: authored,
-                                },
-                            )
-                        });
-                        (header, authored, update)
-                    }
-                };
-                let is_folder = if header.guid.is_some() || (need_authored_guids && track_authored)
-                {
-                    sibling_is_dir.or_else(|| std::fs::metadata(&file).ok().map(|m| m.is_dir()))
-                } else {
-                    None
-                };
-                let authored = if need_authored_guids && track_authored && is_folder.is_some() {
-                    cached_authored
-                } else {
-                    None
-                };
-                (header, stamp, is_folder, file, path, authored, miss)
-            })
-            .collect();
-
-        let mut authored_guids = BTreeMap::<_, Vec<_>>::new();
-        let mut db_entries = Vec::with_capacity(scanned_metas.len());
-        for (header, stamp, is_folder, file, path, authored, miss) in scanned_metas {
-            if let Some((key, entry)) = miss {
-                meta_cache.insert(key, entry);
-            }
-            if let Some(guid) = authored {
-                authored_guids.entry(guid).or_default().push(path.clone());
-            }
-            db_entries.push((header, stamp, is_folder, file, path));
-        }
-        if let Err(err) = meta_cache.save() {
-            tracing::debug!("cannot save asset meta header cache: {err}");
-        }
-
-        let mut db = AssetDb::from_scanned(&asset_roots, recorded_at_ns, db_entries);
+        let (mut db, authored_guids) = AssetDb::scan_metas(
+            &asset_roots,
+            recorded_at_ns,
+            Some(&self.unbound_dir()),
+            metas
+                .into_par_iter()
+                .map(|(meta, file, path, track, is_dir)| {
+                    (meta, file, path, need_authored_guids && track, is_dir)
+                }),
+        );
         db.set_has_symlinks(has_symlinks);
         db.apply_package_aliases(&self.packages);
         ProjectScan {
@@ -2790,11 +2732,24 @@ mod tests {
 
         // Scripts + asmdef + asmref
         std::fs::write(assets.join("Scripts/Main.cs"), "class Main {}").unwrap();
-        std::fs::write(
-            assets.join("Scripts/Main.cs.meta"),
-            "fileFormatVersion: 2\nguid: 00000000000000000000000000000011\nMonoImporter:\n  executionOrder: -50\n",
-        )
-        .unwrap();
+        let write_script_meta = |guid: unbound_yaml::Guid| {
+            let meta = assets.join("Scripts/Main.cs.meta");
+            std::fs::write(
+                &meta,
+                format!(
+                    "fileFormatVersion: 2\nguid: {guid}\nMonoImporter:\n  executionOrder: -50\n"
+                ),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(meta)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000))
+                .unwrap();
+        };
+        let old = unbound_yaml::Guid(0x11);
+        write_script_meta(old);
         std::fs::write(
             assets.join("Scripts/Sub/MyAsm.asmdef"),
             r#"{"name":"MyAsm"}"#,
@@ -2968,6 +2923,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(graph_sig(&g_db), graph_sig(&g_walk));
+
+        // Project opening must refresh the plugin collision map together with the GUID index.
+        let new = unbound_yaml::Guid(0x41);
+        write_script_meta(new);
+        let reopened = project.scan_project(is_folder_plugin);
+        assert!(reopened.db.by_guid(old).is_none());
+        assert_eq!(
+            reopened.db.by_guid(new).unwrap().path,
+            "Assets/Scripts/Main.cs"
+        );
+        assert!(!reopened.authored_guids.contains_key(&old));
+        assert_eq!(reopened.authored_guids[&new], ["Assets/Scripts/Main.cs"]);
 
         std::fs::remove_dir_all(&root).unwrap();
     }
