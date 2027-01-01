@@ -75,17 +75,17 @@ namespace Unbound.Runtime
 
         /// <summary>Replaces a file's text whole: written beside it, then moved over it, so a failed
         /// write leaves the file as it was.</summary>
-        internal static void WriteFile(string file, string text)
+        internal static void WriteFile(string file, string text, bool overwrite = true)
         {
             // A linked file is written where it links to; the temporary file's leading dot keeps the
             // Editor's asset database from importing it.
-            if (File.Exists(file) && new FileInfo(file).ResolveLinkTarget(true) is FileSystemInfo target) file = target.FullName;
-            bool bytesChanged = !File.Exists(file) || !AssetFiles.Unchanged(File.ReadAllText(file), text);
+            if (overwrite && File.Exists(file) && new FileInfo(file).ResolveLinkTarget(true) is FileSystemInfo target) file = target.FullName;
+            bool bytesChanged = !overwrite || !File.Exists(file) || !AssetFiles.Unchanged(File.ReadAllText(file), text);
             var temporary = Path.Combine(Path.GetDirectoryName(file), "." + Path.GetFileName(file) + ".unbound-save");
             try
             {
                 File.WriteAllText(temporary, text);
-                File.Move(temporary, file, overwrite: true);
+                File.Move(temporary, file, overwrite);
                 if (!file.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
                     AssetDatabaseRuntime.BumpPrefabAssetRevision();
                 UnityEditor.ProjectImports.Wrote(file);
@@ -175,7 +175,7 @@ namespace Unbound.Runtime
 
         /// <summary>Writes the scene to <paramref name="path"/>, with a new .meta when the file is
         /// new; false, with the reason logged, when it cannot be written.</summary>
-        internal static bool Save(SceneData scene, string path)
+        internal static bool Save(SceneData scene, string path, bool overwrite = true)
         {
             if (!CanSave(scene, path)) return false;
             path = ProjectRelative(path);
@@ -192,7 +192,7 @@ namespace Unbound.Runtime
             {
                 var file = Path.Combine(ProjectInfo.ProjectPath, path);
                 Directory.CreateDirectory(Path.GetDirectoryName(file));
-                WriteFile(file, text);
+                WriteFile(file, text, overwrite);
                 UnityEditor.AssetDatabase.ImportWritten(path);
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)

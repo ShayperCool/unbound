@@ -68,6 +68,8 @@ public static unsafe partial class EditorGuiNativeBridge
         SceneSetActive = 43,
         SceneSave = 44,
         SceneSaveAll = 45,
+        EditorExit = 46,
+        SceneSaveAs = 47,
 
         GameObjectCreate = 50,
         GameObjectDuplicate = 51,
@@ -514,6 +516,11 @@ public static unsafe partial class EditorGuiNativeBridge
                         }
                     }
                 }
+                // Optional handle table after the legacy hierarchy body, in row order.
+                if (activeStageRoot != null) body.Write(activeStageRoot.scene.handle);
+                else foreach (var scene in SceneRegistry.Loaded)
+                    if (scene != null && !SceneRegistry.IsDontDestroyOnLoad(scene))
+                        body.Write(scene.Handle.Value);
                 body.Flush();
             }
 
@@ -2949,6 +2956,11 @@ public static unsafe partial class EditorGuiNativeBridge
             WriteOpOk(result, outPtr, outLen);
             return 0;
         }
+        catch (DocumentPrompt prompt)
+        {
+            WriteDocumentPrompt(prompt.Documents, outPtr, outLen);
+            return 0;
+        }
         catch (GuiOpError err)
         {
             WriteOpErr(err.Code, err.Message, outPtr, outLen);
@@ -2996,7 +3008,9 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.SceneClose => OpSceneClose(req, ref pos),
         GuiOp.SceneSetActive => OpSceneSetActive(req, ref pos),
         GuiOp.SceneSave => OpSceneSave(req, ref pos),
-        GuiOp.SceneSaveAll => OpSceneSaveAll(),
+        GuiOp.SceneSaveAll => OpSceneSaveAll(req, ref pos),
+        GuiOp.EditorExit => OpEditorExit(req, ref pos),
+        GuiOp.SceneSaveAs => OpSceneSaveAs(req, ref pos),
 
         // GameObjects / Transform / Components / Properties / UI
         GuiOp.GameObjectCreate => OpGameObjectCreate(req, ref pos),

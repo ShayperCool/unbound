@@ -35,14 +35,14 @@ namespace Unbound.Editor
             bool closedAny = false;
             var snm = StageNavigationManager.instance;
             var history = snm.stageHistory;
-            if (save && !ProjectInfo.ReadOnly)
+            if (save)
             {
                 for (int i = history.Count - 1; i >= 1; i--)
                 {
                     if (history[i] is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
                     {
-                        try { ps.Save(); }
-                        catch (Exception e) { Debug.LogWarning($"Unbound: saving prefab stage '{ps.assetPath}' before closing: {e.Message}"); }
+                        if (ProjectInfo.ReadOnly || !ps.Save() || ps.hasUnsavedChanges)
+                            throw new IOException($"Could not save prefab stage '{ps.assetPath}'. Stages remain open.");
                     }
                 }
             }

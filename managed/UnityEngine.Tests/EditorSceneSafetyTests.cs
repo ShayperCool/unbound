@@ -66,6 +66,195 @@ namespace UnityEngine.Tests
             return (scene, marker);
         }
 
+        internal static void Str(BinaryWriter w, string value)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(value);
+            w.Write(bytes.Length);
+            w.Write(bytes);
+        }
+
+        static string Read(BinaryReader r) => Encoding.UTF8.GetString(r.ReadBytes(r.ReadInt32()));
+
+        internal static byte[] Gui(int op, Action<BinaryWriter> write = null)
+        {
+            using var stream = new MemoryStream();
+            using var w = new BinaryWriter(stream);
+            w.Write(0x31514255u);
+            write?.Invoke(w);
+            var response = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(op, stream.ToArray());
+            Assert.Equal(0x31524255u, BitConverter.ToUInt32(response));
+            return response;
+        }
+
+        internal static (int Handle, int Revision, string Path, string Suggested)[] Prompt(byte[] response)
+        {
+            Assert.Equal(2, response[4]);
+            using var r = new BinaryReader(new MemoryStream(response, 5, response.Length - 5));
+            return Enumerable.Range(0, r.ReadInt32()).Select(_ => (r.ReadInt32(), r.ReadInt32(), Read(r), Read(r))).ToArray();
+        }
+
+        internal static void Confirm(BinaryWriter w, byte[] prompt, bool save, params string[] paths)
+        {
+            var docs = Prompt(prompt);
+            w.Write(save ? (byte)1 : (byte)2);
+            w.Write(docs.Length);
+            for (int i = 0; i < docs.Length; i++)
+            {
+                w.Write(docs[i].Handle);
+                w.Write(docs[i].Revision);
+                Str(w, docs[i].Path);
+                Str(w, i < paths.Length ? paths[i] : docs[i].Suggested);
+            }
+        }
+
+        static byte[] Save(string scene, string path) => Gui(44, w =>
+        {
+            w.Write(true);
+            Str(w, scene);
+            w.Write(path != null);
+            if (path != null) Str(w, path);
+        });
+
+        [Fact]
+        public void UntitledCollision()
+        {
+            var (first, _) = Dirty("FirstMarker");
+            const string path = "Assets/NewObject.unity";
+            Assert.Equal(0, Save("", path)[4]);
+            var file = Path.Combine(root, path);
+            var yaml = File.ReadAllBytes(file);
+            // The standalone managed fixture has no native importer to create the sidecar.
+            File.WriteAllText(file + ".meta", $"fileFormatVersion: 2\nguid: {Guid.NewGuid():N}\n");
+            var meta = File.ReadAllBytes(file + ".meta");
+            var (second, _) = Dirty("SecondMarker");
+            Assert.Equal(1, Save("", path)[4]);
+            Assert.True(second.isDirty);
+            Assert.Empty(second.path);
+            Directory.CreateDirectory(Path.Combine(root, "Assets/Blocked.unity"));
+            Assert.Equal(1, Save("", "Assets/Blocked.unity")[4]);
+            Assert.True(second.isDirty);
+            Assert.Empty(second.path);
+            Assert.Equal(yaml, File.ReadAllBytes(file));
+            Assert.Equal(meta, File.ReadAllBytes(file + ".meta"));
+            Assert.Equal(path, first.path);
+        }
+
+        [Fact]
+        public void SaveAsCannotOverwriteAFileCreatedBySavingCallback()
+        {
+            var (scene, _) = Dirty("Marker");
+            var prompt = Gui(47, w => w.Write(false));
+            var doc = Assert.Single(Prompt(prompt));
+            Assert.Equal(scene.handle, doc.Handle);
+            var path = Path.Combine(root, doc.Suggested);
+            void Claim(Scene source, string destination) => File.WriteAllText(path, "Other writer");
+            EditorSceneManager.sceneSaving += Claim;
+            try { Assert.Equal(1, Save($"scene:{doc.Handle}", doc.Suggested)[4]); }
+            finally { EditorSceneManager.sceneSaving -= Claim; }
+            Assert.Equal("Other writer", File.ReadAllText(path));
+            Assert.True(scene.isDirty);
+            Assert.Empty(scene.path);
+        }
+
+        [Fact]
+        public void SaveAllPromptsForDistinctUntitledDestinations()
+        {
+            var (first, _) = Dirty("First");
+            var (second, _) = Dirty("Second");
+            var prompt = Gui(45);
+            var docs = Prompt(prompt);
+            Assert.Equal(2, docs.Length);
+            Assert.NotEqual(docs[0].Suggested, docs[1].Suggested);
+            Assert.Equal(0, Gui(45, w => Confirm(w, prompt, true))[4]);
+            Assert.False(first.isDirty || second.isDirty);
+            Assert.Contains("First", File.ReadAllText(Path.Combine(root, first.path)));
+            Assert.Contains("Second", File.ReadAllText(Path.Combine(root, second.path)));
+        }
+
+        [Fact]
+        public void UntitledIdentity()
+        {
+            var (first, _) = Dirty("FirstMarker");
+            var (second, _) = Dirty("SecondMarker");
+            var prompt = Save($"scene:{first.handle}", null);
+            var doc = Assert.Single(Prompt(prompt));
+            Assert.Equal(first.handle, doc.Handle);
+            Assert.True(first.isDirty && second.isDirty);
+            Assert.False(File.Exists(Path.Combine(root, doc.Suggested))); // cancel
+            Assert.Equal(0, Save($"scene:{first.handle}", doc.Suggested)[4]);
+            Assert.Contains("FirstMarker", File.ReadAllText(Path.Combine(root, doc.Suggested)));
+            Assert.True(second.isDirty);
+            var next = Assert.Single(Prompt(Save($"scene:{second.handle}", null)));
+            Assert.NotEqual(doc.Suggested, next.Suggested);
+            Assert.Equal(0, Save($"scene:{second.handle}", next.Suggested)[4]);
+            Assert.Contains("SecondMarker", File.ReadAllText(Path.Combine(root, next.Suggested)));
+        }
+
+        [Theory]
+        [InlineData(40)]
+        [InlineData(41)]
+        [InlineData(42)]
+        public void DirtyTransition(int op)
+        {
+            var (first, marker) = Dirty("First");
+            var (other, _) = Dirty("Other");
+            void Action(BinaryWriter w)
+            {
+                if (op == 42) { w.Write(true); Str(w, $"scene:{first.handle}"); w.Write(true); }
+                else { Str(w, op == 40 ? "EmptyScene" : "Assets/Other.unity"); Str(w, "Single"); }
+            }
+            if (op == 41) Assert.True(EditorSceneManager.SaveScene(other, "Assets/Other.unity"));
+            var prompt = Gui(op, Action);
+            Assert.Contains(Prompt(prompt), d => d.Handle == first.handle);
+            if (op == 42) Assert.Single(Prompt(prompt));
+            Assert.True(marker != null && first.isDirty); // cancel
+            EditorSceneManager.MarkSceneDirty(first);
+            Assert.Equal(2, Gui(op, w => { Action(w); Confirm(w, prompt, false); })[4]);
+            Assert.True(marker != null);
+            prompt = Gui(op, Action);
+            var reader = SceneLoader.DocumentReader;
+            try
+            {
+                SceneLoader.DocumentReader = path => EditStartupDomainReload.ParseYamlDocuments(File.ReadAllText(Path.Combine(root, path)));
+                Assert.Equal(0, Gui(op, w => { Action(w); Confirm(w, prompt, false); })[4]);
+                Assert.True(marker == null);
+                if (op == 41) Assert.Equal("Other", Assert.Single(SceneManager.GetActiveScene().GetRootGameObjects()).name);
+            }
+            finally { SceneLoader.DocumentReader = reader; }
+        }
+
+        [Fact]
+        public void AdditiveAndProgrammatic()
+        {
+            var (scene, marker) = Dirty("Keep");
+            Assert.True(EditorSceneManager.SaveScene(scene, "Assets/Keep.unity"));
+            EditorSceneManager.MarkSceneDirty(scene);
+            Assert.Equal(0, Gui(40, w => { Str(w, "EmptyScene"); Str(w, "Additive"); })[4]);
+            Assert.True(marker != null);
+            EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            Assert.True(marker == null);
+        }
+
+        [Fact]
+        public void SecondSaveFailure()
+        {
+            var (first, a) = Dirty("First");
+            var (second, b) = Dirty("Second");
+            void New(BinaryWriter w) { Str(w, "EmptyScene"); Str(w, "Single"); }
+            var prompt = Gui(40, New);
+            Assert.Equal(2, Prompt(prompt).Length);
+            File.WriteAllText(Path.Combine(root, "Assets/Blocked"), "file");
+            Assert.Equal(1, Gui(40, w => { New(w); Confirm(w, prompt, true, "Assets/A.unity", "Assets/Blocked/B.unity"); })[4]);
+            Assert.True(a != null && b != null);
+            Assert.False(first.isDirty);
+            Assert.True(second.isDirty);
+            Assert.Empty(second.path);
+            Assert.Equal(2, Gui(40, w => { New(w); Confirm(w, prompt, false); })[4]);
+            var retry = Gui(40, New);
+            Assert.Equal(0, Gui(40, w => { New(w); Confirm(w, retry, true, "Assets/B.unity"); })[4]);
+            Assert.True(a == null && b == null);
+        }
+
         [Fact]
         public void StopPlayValidatesAllBackupsBeforeTeardownAndCanRetry()
         {

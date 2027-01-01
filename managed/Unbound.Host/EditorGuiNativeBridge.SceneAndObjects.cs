@@ -157,6 +157,11 @@ public static unsafe partial class EditorGuiNativeBridge
         {
             if (s == null || SceneRegistry.IsDontDestroyOnLoad(s)) continue;
             if (requireLoaded && !s.IsLoaded) continue;
+            if (normalized.StartsWith("scene:", StringComparison.Ordinal))
+            {
+                if (int.TryParse(normalized.AsSpan(6), out var handle) && s.Handle.Value == handle) return s;
+                continue;
+            }
             if (string.Equals(s.Path, normalized, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(s.Name, normalized, StringComparison.OrdinalIgnoreCase))
                 return s;
@@ -921,6 +926,7 @@ public static unsafe partial class EditorGuiNativeBridge
             : NewSceneMode.Single;
         if (mode == NewSceneMode.Single)
         {
+            GuardDocuments(req, ref pos);
             ClearSceneDragPreviewState();
             CloseGuiPrefabStage();
             EditModeView.CancelInteraction();
@@ -944,6 +950,7 @@ public static unsafe partial class EditorGuiNativeBridge
         };
         if (mode == OpenSceneMode.Single)
         {
+            GuardDocuments(req, ref pos);
             ClearSceneDragPreviewState();
             CloseGuiPrefabStage();
             EditModeView.CancelInteraction();
@@ -962,6 +969,7 @@ public static unsafe partial class EditorGuiNativeBridge
         string? sceneArg = ReadOptStr(req, ref pos);
         bool remove = ReadBool(req, ref pos);
         var data = ResolveSceneHandle(sceneArg, requireLoaded: false);
+        GuardDocuments(req, ref pos, data);
         ClearSceneDragPreviewState();
         EditModeView.CancelInteraction();
         if (!EditorSceneManager.CloseScene(new Scene(data.Handle), remove))
@@ -987,25 +995,9 @@ public static unsafe partial class EditorGuiNativeBridge
         string? rawDst = ReadOptStr(req, ref pos);
         string? dstPath = !string.IsNullOrWhiteSpace(rawDst) ? ValidateGuiAssetPath(rawDst) : null;
         var data = ResolveSceneHandle(sceneArg, requireLoaded: true);
-        if (string.IsNullOrEmpty(dstPath) && string.IsNullOrEmpty(data.Path))
-            throw new GuiOpError("invalid_argument", "Untitled scene requires a destination path.");
-        if (!EditorSceneManager.SaveScene(new Scene(data.Handle), dstPath ?? "", saveAsCopy: false))
-            throw new GuiOpError("save_failed", SceneFiles.LastWriteError ?? $"Failed to save scene '{data.Name}'.");
-        return null;
-    }
-
-    static BinVal? OpSceneSaveAll()
-    {
-        RequireEditModeOp("scene_save_all");
-        RequireWritableProjectOp("scene_save_all");
-        RestoreAnimPreviewPose();
-        foreach (var s in SceneRegistry.Loaded)
-        {
-            if (s != null && !SceneRegistry.IsDontDestroyOnLoad(s) && s.IsLoaded && string.IsNullOrEmpty(s.Path) && s.IsDirty)
-                throw new GuiOpError("invalid_argument", "Cannot save all while an untitled scene is dirty.");
-        }
-        if (!EditorSceneManager.SaveOpenScenes())
-            throw new GuiOpError("save_failed", SceneFiles.LastWriteError ?? "Failed to save open scenes.");
+        if (dstPath == null && string.IsNullOrEmpty(data.Path))
+            throw new DocumentPrompt(new() { new(data) });
+        SaveGuiScene(data, dstPath ?? data.Path);
         return null;
     }
 
@@ -2567,6 +2559,11 @@ public static unsafe partial class EditorGuiNativeBridge
         {
             var s = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
             if (!s.IsValid() || !s.isLoaded) continue;
+            if (sceneRef.StartsWith("scene:", StringComparison.Ordinal))
+            {
+                if (int.TryParse(sceneRef.AsSpan(6), out var handle) && s.handle == handle) return s;
+                continue;
+            }
             if (string.Equals(s.path, sceneRef, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(s.name, sceneRef, StringComparison.OrdinalIgnoreCase))
             {

@@ -901,12 +901,8 @@ namespace UnityEngine.Tests
             }
         }
 
-        [Fact]
-        public void PrefabStage_NestedBreadcrumbJumpSavesDirtyAncestorAndDragDefersAutoSave()
+        (PrefabStage Parent, PrefabStage Child) OpenDirtyParent()
         {
-            const int OpUndoBeginGroup = 22;
-            const int OpUndoEndGroup = 23;
-
             // 1. Register NestedParent.prefab holding a nested StageHero instance.
             const string parentPath = "Assets/NestedDirtyParent.prefab";
             string parentGuid = Guid.NewGuid().ToString("N");
@@ -948,6 +944,59 @@ namespace UnityEngine.Tests
             Assert.NotNull(childStage);
             Assert.False(childStage.hasUnsavedChanges);
 
+            Assert.True(parentStage.hasUnsavedChanges);
+            return (parentStage, childStage);
+        }
+
+        [Fact]
+        public void HiddenExit()
+        {
+            var (parent, child) = OpenDirtyParent();
+            EditorSceneManager.MarkSceneDirty(new Scene(m_MainScene.Handle));
+            var visible = DecodeHierarchySummary(EditorGuiNativeBridge.ReadHierarchyBytesForTests());
+            Assert.Equal(Path.GetFileNameWithoutExtension(child.assetPath), visible.SceneName);
+            Assert.DoesNotContain("DirtyAncestorMarker", visible.RootNames);
+            var request = EditorSceneSafetyTests.Gui(46);
+            var docs = EditorSceneSafetyTests.Prompt(request);
+            Assert.Contains(docs, d => d.Handle == m_MainScene.Handle.Value);
+            Assert.Contains(docs, d => d.Handle == parent.scene.handle);
+            Assert.DoesNotContain(docs, d => d.Handle == child.scene.handle);
+
+            void Refuse(GameObject go) => throw new IOException("no write");
+            PrefabStage.prefabSaving += Refuse;
+            try
+            {
+                Assert.Equal(1, EditorSceneSafetyTests.Gui(46, w => EditorSceneSafetyTests.Confirm(w, request, true))[4]);
+                Assert.Same(child, StageUtility.GetCurrentStage());
+                Assert.True(parent.hasUnsavedChanges);
+            }
+            finally { PrefabStage.prefabSaving -= Refuse; }
+            request = EditorSceneSafetyTests.Gui(46);
+            Assert.Equal(0, EditorSceneSafetyTests.Gui(46, w => EditorSceneSafetyTests.Confirm(w, request, true))[4]);
+            Assert.False(m_MainScene.IsDirty || parent.hasUnsavedChanges);
+            Assert.Contains("DirtyAncestorMarker", File.ReadAllText(Path.Combine(m_Project, parent.assetPath)));
+        }
+
+        [Fact]
+        public void StageSaveFailure()
+        {
+            var (parent, child) = OpenDirtyParent();
+            var destination = Path.Combine(m_Project, parent.assetPath);
+            File.Delete(destination);
+            Directory.CreateDirectory(destination);
+            Assert.ThrowsAny<Exception>(() => Unbound.Editor.EditorSession.CloseOpenPrefabStages(true));
+            Assert.Same(child, StageUtility.GetCurrentStage());
+            Assert.True(parent.hasUnsavedChanges);
+        }
+
+        [Fact]
+        public void PrefabStage_NestedBreadcrumbJumpSavesDirtyAncestorAndDragDefersAutoSave()
+        {
+            const int OpUndoBeginGroup = 22;
+            const int OpUndoEndGroup = 23;
+
+            var (parent, _) = OpenDirtyParent();
+            string parentPath = parent.assetPath;
             // Jumping directly to MainStage (index 0) with saveBeforeExit=true MUST save the dirty ancestor Parent!
             Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpStageNavigateTo, BuildNavigateToReq(0, saveBeforeExit: true))).Ok);
             Assert.IsType<MainStage>(StageUtility.GetCurrentStage());

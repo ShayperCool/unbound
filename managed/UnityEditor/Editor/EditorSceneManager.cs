@@ -273,6 +273,17 @@ namespace UnityEditor.SceneManagement
             return Save(new[] { (scene, dstScenePath) }, saveAsCopy);
         }
 
+        // Interactive Save As only creates a new asset. Check again at the atomic move
+        // because another writer (including a sceneSaving callback) can claim the path.
+        internal static bool SaveNewAsset(Scene scene, string path)
+        {
+            if (UnityEngine.Application.isPlaying) throw new InvalidOperationException(PlayModeRefusal);
+            Undo.FlushDirtiness();
+            if (scene.Data == null) return false;
+            using var write = SessionImports.Write();
+            return Save(new[] { (scene, path) }, saveAsCopy: false, overwrite: false);
+        }
+
         const string PlayModeRefusal = "This cannot be used during play mode.";
 
         /// <summary>Saves the dirty ones of the scenes.</summary>
@@ -299,7 +310,7 @@ namespace UnityEditor.SceneManagement
         /// scene save new|edited|open|dropped|two open: one call for two scenes, their order in it
         /// differing from run to run; a titled scene saved to another path is unmeasured: as the
         /// untitled one here).</summary>
-        static bool Save(IReadOnlyList<(Scene Scene, string Destination)> scenes, bool saveAsCopy)
+        static bool Save(IReadOnlyList<(Scene Scene, string Destination)> scenes, bool saveAsCopy, bool overwrite = true)
         {
             bool all = true;
             var planned = new List<(Scene Scene, SceneData Data, string Path, bool Own)>();
@@ -334,7 +345,7 @@ namespace UnityEditor.SceneManagement
             var saved = new List<Scene>();
             foreach (var p in saving)
             {
-                if (!SceneFiles.Save(p.Data, p.Path)) { all = false; continue; }
+                if (!SceneFiles.Save(p.Data, p.Path, overwrite)) { all = false; continue; }
                 EditorSession.InvalidatePlayModeRamCache();
                 if (!saveAsCopy)
                 {
