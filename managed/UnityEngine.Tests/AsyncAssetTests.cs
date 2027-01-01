@@ -182,6 +182,37 @@ namespace UnityEngine.Tests
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
+        public void GracefulExitDrainsTheOriginalAssetPrefixUntilReset(bool resetInCallback)
+        {
+            var first = Start("resource");
+            var second = Start("single");
+            WhileBlocked(first);
+            var events = new List<string>();
+            ResourceRequest nested = null;
+            first.completed += _ =>
+            {
+                events.Add("first");
+                nested = Resources.LoadAsync("missing");
+                nested.priority = int.MaxValue;
+                nested.completed += _ => events.Add("nested");
+                Frame();
+                if (resetInCallback) SceneManagerInternal.ResetPending();
+            };
+            second.completed += _ => events.Add("second");
+            m_Resume.Set();
+            SceneManagerInternal.CompleteAssetsOnPlayExit();
+            Assert.True(first.isDone);
+            Assert.Equal(!resetInCallback, second.isDone);
+            Assert.NotNull(nested);
+            SceneManagerInternal.ResetPending();
+            Frame();
+            Assert.False(nested.isDone);
+            Assert.Equal(resetInCallback ? new[] { "first" } : new[] { "first", "second" }, events);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
         public void UnloadDrainsBeforeDestroy(bool destroy)
         {
             var request = m_Bundle.LoadAssetAsync("stone");

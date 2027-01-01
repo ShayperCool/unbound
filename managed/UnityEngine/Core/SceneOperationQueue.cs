@@ -312,6 +312,32 @@ namespace UnityEngine.SceneManagement
             finally { m_Processing = false; }
         }
 
+        /// <summary>On a graceful Play exit the Editor completes queued asset requests
+        /// before OnApplicationQuit (assetasync, 6000.0.71f1). Stop at a scene or other
+        /// barrier. Work added by completion callbacks belongs to the subsequent reset.</summary>
+        internal void CompleteAssetsOnPlayExit()
+        {
+            if (!Compat.SceneAsyncPreparationMeasured || m_Processing || m_Preparing) return;
+            int end = m_Head;
+            while (end < m_Requests.Count && m_Requests[end].Kind == Kind.Asset
+                && m_Requests[end].Operation is ResourceRequest) end++;
+            if (end == m_Head) return;
+
+            var generation = m_Generation;
+            int remaining = end - m_Head;
+            int first = m_Head;
+            while (first < end && (m_Requests[first].Started || m_Requests[first].Forced)) first++;
+            if (end - first > 1) m_Requests.Sort(first, end - first, PriorityOrder.Instance);
+            // A reentrant preloading pass must not move newly queued work into this prefix.
+            m_Preparing = m_Processing = true;
+            try
+            {
+                while (remaining-- > 0 && !generation.Retired)
+                    Integrate(m_Requests[m_Head]);
+            }
+            finally { m_Preparing = m_Processing = false; }
+        }
+
         void ProcessMeasured(int frame)
         {
             int limit = LoadingLimitMilliseconds(Application.backgroundLoadingPriority);

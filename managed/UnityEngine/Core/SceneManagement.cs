@@ -909,6 +909,8 @@ namespace UnityEngine.SceneManagement
             if ((mode & LocalPhysicsMode.Physics2D) != 0) Unbound.Runtime.Physics2DWorld.CreateLocal(data.Handle.Value);
         }
 
+        internal static void CompleteAssetsOnPlayExit() => s_Operations.CompleteAssetsOnPlayExit();
+
         // Session teardown discards queued work without invoking a previous session's handlers.
         internal static void ResetPending()
         {

@@ -2308,6 +2308,14 @@ namespace Unbound.Editor
             PlayPerfLog($"EnterPlay(reloadDom={reloadDomain},reloadScene={reloadScene}) total={PlayPerfMs(tAll):F1}ms snap={msSnap:F1}ms atlas={msAtlas:F1}ms leaveEdit={msLeaveEdit:F1}ms destroyPre={msDestroyPre:F1}ms reloadDom={msReloadDomain:F1}ms loadEdDom={msLoadEditorDom:F1}ms keepDom={msKeepDomain:F1}ms restore={msRestore:F1}ms rtInitPre={msRuntimeInitPre:F1}ms playScenes={msPlayScenes:F1}ms sendStart={msSendStart:F1}ms rtInitAfter={msRuntimeInitAfter:F1}ms");
         }
 
+        static void NotifyPlayModeExit()
+        {
+            EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
+            SceneManagerInternal.CompleteAssetsOnPlayExit();
+            Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
+            if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
+        }
+
         static void ExitPlayMode()
         {
             if (InteractiveEditMode)
@@ -2322,9 +2330,7 @@ namespace Unbound.Editor
                     EditModeView.CancelInteraction();
                     BeginLeavingPlayMode();
                     long tQuit = PlayPerfNow();
-                    EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
-                    Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
-                    if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
+                    NotifyPlayModeExit();
                     msQuit = PlayPerfMs(tQuit);
                     long tDestroy = PlayPerfNow();
                     DestroyPlayModeObjects();
@@ -2374,9 +2380,7 @@ namespace Unbound.Editor
                 }
             }
             BeginLeavingPlayMode();
-            EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
-            Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
-            if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
+            NotifyPlayModeExit();
             DestroyPlayModeObjects();
             VirtualWallClock.ResetOnExitPlayMode();
             EndLeavingPlayMode();

@@ -29,9 +29,17 @@ interleaving a coroutine resumed by completion with the registered handlers.
   held integration. [Priority](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AsyncOperation-priority.html)
   matters for queued work, without preempting started work. The order behind a
   held scene is an observation. The unused-asset unload provides a queued control.
-* A pending callback ran during Play exit, before entering Edit mode. This is
-  distinct from carrying pending work across a completed session reset, which
-  Unbound discards. No cross-session delivery is inferred from this capture.
+* [Play mode transitions](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/PlayModeStateChange.html)
+  delimit the return to Edit mode. The Editor sends
+  [OnApplicationQuit](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/MonoBehaviour.OnApplicationQuit.html)
+  when Play stops. Neither page specifies where pending asset callbacks run.
+  The trace places completion between ExitingPlayMode and EnteredEditMode.
+  Additional 6000.0.71f1 controls with cold, missing and bundle requests
+  observed completion after ExitingPlayMode and before OnApplicationQuit,
+  including a request made by an ExitingPlayMode handler. A request made
+  inside a completion handler did not deliver. Unbound drains the queued
+  asset prefix during graceful exit. Scene barriers stay in place, and a
+  session reset still discards all remaining work without callbacks.
 
 ## Release measurements on Linux x86_64
 

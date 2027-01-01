@@ -258,6 +258,7 @@ namespace UnityEngine.Tests
             var previousRoots = persistent.Roots.ToArray();
             persistent.Roots.Clear();
             bool playing = EditorSession.IsPlaying, startedInEdit = EditorSession.StartedInEditMode;
+            var finder = Resources.PackedFinder;
             var calls = new List<string>();
             Action<UnityEditor.PlayModeStateChange> state = s => calls.Add(s.ToString());
             Action quitting = () => calls.Add("Application.quitting");
@@ -267,16 +268,21 @@ namespace UnityEngine.Tests
             {
                 EditorSession.StartedInEditMode = true;
                 EditorSession.IsPlaying = true;
+                SceneManagerInternal.ResetPending();
+                Resources.PackedFinder = (_, _) => new();
+                Resources.LoadAsync("missing").completed += _ => calls.Add("completed");
                 var token = Application.exitCancellationToken;
                 EditorSession.Request(false);
                 EditorSession.ApplyRequest();
-                Assert.Equal(new[] { "ExitingPlayMode", "Application.quitting", "EnteredEditMode" }, calls);
+                Assert.Equal(new[] { "ExitingPlayMode", "completed", "Application.quitting", "EnteredEditMode" }, calls);
                 Assert.True(token.IsCancellationRequested);
                 Application.Internal_PlayModeStarting();
                 Assert.False(Application.exitCancellationToken.IsCancellationRequested);
             }
             finally
             {
+                Resources.PackedFinder = finder;
+                SceneManagerInternal.ResetPending();
                 UnityEditor.EditorApplication.playModeStateChanged -= state;
                 Application.quitting -= quitting;
                 if (SceneRegistry.Active != null && SceneRegistry.Active.Path == "") SceneRegistry.Forget(SceneRegistry.Active);
