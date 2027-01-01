@@ -92,18 +92,42 @@ namespace Unbound.Tests
             first.maximumLOD = 1;
             var collection = new ShaderVariantCollection();
             collection.Add(new ShaderVariantCollection.ShaderVariant(first, PassType.Normal, "A"));
+            int flushes = 0;
+            var rpcCalls = new List<string>();
             var sent = new Dictionary<string, int>();
+            ShaderWarmup.s_FlushForTests = () => flushes++;
             ShaderWarmup.s_SendForTests = json =>
             {
+                rpcCalls.Add(json);
                 using var document = JsonDocument.Parse(json);
                 var root = document.RootElement;
-                Assert.True(root.GetProperty("all_variants").GetBoolean());
-                Assert.Empty(root.GetProperty("passes").EnumerateArray());
-                Assert.Empty(root.GetProperty("keywords").EnumerateArray());
-                var name = root.GetProperty("shader").GetString();
-                sent[name] = sent.TryGetValue(name, out var count) ? count + 1 : 1;
+                var shaderField = root.GetProperty("shader").GetString();
+                Assert.NotNull(shaderField);
+                if (shaderField.StartsWith(ShaderWarmup.BatchShaderPrefix, StringComparison.Ordinal))
+                {
+                    Assert.False(root.GetProperty("all_variants").GetBoolean());
+                    using var batch = JsonDocument.Parse(shaderField.Substring(ShaderWarmup.BatchShaderPrefix.Length));
+                    Assert.Equal(JsonValueKind.Array, batch.RootElement.ValueKind);
+                    foreach (var item in batch.RootElement.EnumerateArray())
+                    {
+                        Assert.True(item.GetProperty("all_variants").GetBoolean());
+                        Assert.Empty(item.GetProperty("passes").EnumerateArray());
+                        Assert.Empty(item.GetProperty("keywords").EnumerateArray());
+                        var name = item.GetProperty("shader").GetString();
+                        sent[name] = sent.TryGetValue(name, out var count) ? count + 1 : 1;
+                    }
+                }
+                else
+                {
+                    Assert.True(root.GetProperty("all_variants").GetBoolean());
+                    Assert.Empty(root.GetProperty("passes").EnumerateArray());
+                    Assert.Empty(root.GetProperty("keywords").EnumerateArray());
+                    sent[shaderField] = sent.TryGetValue(shaderField, out var count) ? count + 1 : 1;
+                }
             };
             Shader.WarmupAllShaders();
+            Assert.Equal(1, flushes);
+            Assert.Single(rpcCalls);
             Assert.Equal(1, sent[first.name]);
             Assert.Equal(1, sent[second.name]);
             Assert.False(sent.ContainsKey(unknown.name));
@@ -115,6 +139,44 @@ namespace Unbound.Tests
             Object.DestroyImmediate(second);
             Object.DestroyImmediate(unknown);
             Object.DestroyImmediate(hidden);
+        }
+
+        [Fact]
+        public void GlobalWarmupDeduplicatesDuplicateSourceNamesInSingleBatch()
+        {
+            var a = Declared(new string[] { null }, Array.Empty<string>());
+            var b = Declared(new string[] { null }, Array.Empty<string>());
+            // Both shader objects resolve to the same SourceName; PrepareAll must deduplicate them.
+            b.name = a.name;
+            var other = Declared(new string[] { null }, Array.Empty<string>());
+            ShaderPassInfo.s_CallForTests = name =>
+                "{\"shader\":\"" + name + "\",\"found\":true,\"known\":true,\"tags\":{},\"passes\":[]}";
+            int flushes = 0;
+            var rpcCalls = new List<string>();
+            ShaderWarmup.s_FlushForTests = () => flushes++;
+            ShaderWarmup.s_SendForTests = rpcCalls.Add;
+
+            Shader.WarmupAllShaders();
+
+            Assert.Equal(1, flushes);
+            Assert.Single(rpcCalls);
+            using var outer = JsonDocument.Parse(rpcCalls[0]);
+            var field = outer.RootElement.GetProperty("shader").GetString();
+            Assert.NotNull(field);
+            Assert.StartsWith(ShaderWarmup.BatchShaderPrefix, field, StringComparison.Ordinal);
+            using var items = JsonDocument.Parse(field.Substring(ShaderWarmup.BatchShaderPrefix.Length));
+            var counts = new Dictionary<string, int>();
+            foreach (var item in items.RootElement.EnumerateArray())
+            {
+                Assert.True(item.GetProperty("all_variants").GetBoolean());
+                var name = item.GetProperty("shader").GetString();
+                counts[name] = counts.TryGetValue(name, out var c) ? c + 1 : 1;
+            }
+            Assert.Equal(1, counts[a.name]);
+            Assert.Equal(1, counts[other.name]);
+            Object.DestroyImmediate(a);
+            Object.DestroyImmediate(b);
+            Object.DestroyImmediate(other);
         }
 
         // ---------------------------------------------------------------- LightingSettings

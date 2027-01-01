@@ -32,6 +32,137 @@ struct WarmupVariantPlan {
     stencil_ref: u32,
 }
 
+/// Returns whether a pass should be skipped during global `Shader.WarmupAllShaders()`
+/// (`all_variants: true`) matching Unity player stripping rules.
+///
+/// Explicit `ShaderVariantCollection.WarmUp()` requests (`all_variants: false`) do NOT call this
+/// filter so explicitly requested `PassType`s are always honored.
+fn skip_all_variants_pass(
+    light_mode: Option<&str>,
+    pass_name: &str,
+    active_pipeline: &str,
+    forward_only_mobile: bool,
+) -> bool {
+    let lm = light_mode.unwrap_or("").trim();
+    let pn = pass_name.trim();
+
+    // Editor-only / non-player passes are never executed at player runtime.
+    let is_editor_only = |tag: &str| {
+        tag.eq_ignore_ascii_case("Meta")
+            || tag.eq_ignore_ascii_case("SceneSelectionPass")
+            || tag.eq_ignore_ascii_case("ScenePickingPass")
+            || tag.eq_ignore_ascii_case("Picking")
+    };
+    if is_editor_only(lm) || (lm.is_empty() && is_editor_only(pn)) {
+        return true;
+    }
+
+    // Forward-only mobile renderers do not execute Deferred/GBuffer or unused MotionVectors passes.
+    if forward_only_mobile
+        && (lm.eq_ignore_ascii_case("UniversalGBuffer")
+            || lm.eq_ignore_ascii_case("Deferred")
+            || lm.eq_ignore_ascii_case("PrepassBase")
+            || lm.eq_ignore_ascii_case("PrepassFinal")
+            || lm.eq_ignore_ascii_case("MotionVectors")
+            || (lm.is_empty() && pn.eq_ignore_ascii_case("MotionVectors")))
+    {
+        return true;
+    }
+
+    if lm.is_empty() {
+        return false;
+    }
+
+    let is_urp_only = lm.eq_ignore_ascii_case("UniversalForward")
+        || lm.eq_ignore_ascii_case("UniversalForwardOnly")
+        || lm.eq_ignore_ascii_case("UniversalGBuffer")
+        || lm.eq_ignore_ascii_case("Universal2D")
+        || lm.eq_ignore_ascii_case("UniversalDecal")
+        || lm.eq_ignore_ascii_case("DepthNormals")
+        || lm.eq_ignore_ascii_case("DepthNormalsOnly")
+        || lm.eq_ignore_ascii_case("NormalsRendering")
+        || lm.eq_ignore_ascii_case("SRPDefaultUnlit");
+
+    let is_builtin_only = lm.eq_ignore_ascii_case("ForwardBase")
+        || lm.eq_ignore_ascii_case("ForwardAdd")
+        || lm.eq_ignore_ascii_case("Deferred")
+        || lm.eq_ignore_ascii_case("PrepassBase")
+        || lm.eq_ignore_ascii_case("PrepassFinal")
+        || lm.eq_ignore_ascii_case("Vertex")
+        || lm.eq_ignore_ascii_case("VertexLM")
+        || lm.eq_ignore_ascii_case("VertexLMRGBM")
+        || lm.eq_ignore_ascii_case("ShadowCollector");
+
+    let is_hdrp_only = lm.eq_ignore_ascii_case("GBuffer")
+        || lm.eq_ignore_ascii_case("ForwardOnly")
+        || lm.eq_ignore_ascii_case("TransparentDepthPrepass")
+        || lm.eq_ignore_ascii_case("TransparentBackface")
+        || lm.eq_ignore_ascii_case("TransparentDepthPostpass")
+        || lm.eq_ignore_ascii_case("FullScreenDebug")
+        || lm.eq_ignore_ascii_case("SceneDepth")
+        || lm.eq_ignore_ascii_case("DepthForwardOnly");
+
+    if active_pipeline.is_empty() {
+        // Built-in RP: skip URP-only and HDRP-only passes.
+        is_urp_only || is_hdrp_only
+    } else if active_pipeline.eq_ignore_ascii_case("UniversalPipeline") {
+        // URP: skip Built-in-only and HDRP-only passes.
+        is_builtin_only || is_hdrp_only
+    } else if active_pipeline.eq_ignore_ascii_case("HDRenderPipeline") {
+        // HDRP: skip Built-in-only and URP-only passes.
+        is_builtin_only || is_urp_only
+    } else {
+        false
+    }
+}
+
+/// Filters `warmup_sources` SubShaders to those runnable under `active_pipeline`.
+///
+/// Preserves lower-LOD SubShaders of the active RP and untagged SubShaders (e.g. UI/Sprites/Unlit)
+/// when a shader has no explicit SubShader tagged for `active_pipeline`. When `active_pipeline` is
+/// non-empty (e.g. `UniversalPipeline`) and a shader defines an explicit SubShader matching it,
+/// untagged Built-in fallback SubShaders on that same shader are omitted.
+fn filter_all_variants_subshaders(
+    resolved_list: Vec<ResolvedMaterial>,
+    active_pipeline: &str,
+) -> Vec<ResolvedMaterial> {
+    let matching: Vec<ResolvedMaterial> = resolved_list
+        .into_iter()
+        .filter(|resolved| {
+            let sub_rp = resolved.lab.tags.get("RenderPipeline").map(String::as_str);
+            unbound_shaders::shaderlab::runs_under(sub_rp, active_pipeline)
+        })
+        .collect();
+    if active_pipeline.is_empty() {
+        return matching;
+    }
+    let mut shaders_with_explicit_rp: HashSet<String> = HashSet::default();
+    for resolved in &matching {
+        if resolved
+            .lab
+            .tags
+            .get("RenderPipeline")
+            .is_some_and(|tag| !tag.trim().is_empty())
+        {
+            shaders_with_explicit_rp.insert(resolved.shader.clone());
+        }
+    }
+    if shaders_with_explicit_rp.is_empty() {
+        return matching;
+    }
+    matching
+        .into_iter()
+        .filter(|resolved| {
+            !shaders_with_explicit_rp.contains(&resolved.shader)
+                || resolved
+                    .lab
+                    .tags
+                    .get("RenderPipeline")
+                    .is_some_and(|tag| !tag.trim().is_empty())
+        })
+        .collect()
+}
+
 /// Primary draw topology warmed up for a shader variant.
 ///
 /// Rare topologies (`Lines`, `LineStrip`, `Points` on non-geometry shaders) remain lazy on-demand
@@ -101,6 +232,12 @@ impl UnityRenderer {
         if items.is_empty() {
             return Ok("{}".into());
         }
+        let t0 = std::time::Instant::now();
+        let (pt_before, wgsl_before) = compiled::CompiledPrograms::gles_passthrough_stage_counts();
+        let item_count = items.len();
+        let active_pipeline = self.shaders.resolver.index.pipeline().to_string();
+        let forward_only_mobile =
+            self.gpu.is_gles || cfg!(any(target_os = "android", target_os = "ios"));
 
         let target = match self.state.target.clone() {
             Some(target) => target,
@@ -113,20 +250,30 @@ impl UnityRenderer {
         let default_winding_turned = self.gpu.conventions.top_down(target.screen_like);
 
         // Resolve each unique shader once across the batch and collect all
-        // `(resolved_idx, pass_index, keyword_sets)` entries so cold variants and their primary
-        // PSO compile in parallel before the canonical install/validation loop below.
+        // `(resolved_idx, pass_index, keyword_sets, all_variants)` entries so cold variants and
+        // their primary PSO compile in parallel with cross-shader program deduplication before
+        // the canonical install/validation loop below.
         let mut sources: Vec<ResolvedMaterial> = Vec::new();
         let mut single_source_cache: HashMap<String, usize> = HashMap::default();
-        let mut expanded: Vec<(usize, usize, Vec<Vec<String>>)> = Vec::new();
+        let mut seen_all_variants_shaders: HashSet<String> = HashSet::default();
+        let mut expanded: Vec<(usize, usize, Vec<Vec<String>>, bool)> = Vec::new();
+        let mut skipped_passes = 0usize;
+        let mut total_variants = 0usize;
 
         for item in items {
             let source_indices: Vec<usize> = if item.all_variants {
+                if !seen_all_variants_shaders.insert(item.shader.clone()) {
+                    continue;
+                }
                 let material = owned::Material {
                     shader: item.shader,
                     render_queue: -1,
                     ..Default::default()
                 };
-                let resolved_list = self.shaders.resolver.warmup_sources(&material)?;
+                let resolved_list = filter_all_variants_subshaders(
+                    self.shaders.resolver.warmup_sources(&material)?,
+                    &active_pipeline,
+                );
                 let start = sources.len();
                 sources.extend(resolved_list);
                 (start..sources.len()).collect()
@@ -170,11 +317,35 @@ impl UnityRenderer {
                     if pass.grab.is_some() {
                         continue;
                     }
+                    if item.all_variants {
+                        let pass_info = sources[src_idx].lab.passes.get(index);
+                        let light_mode = pass.program.light_mode.as_deref().or_else(|| {
+                            pass_info
+                                .and_then(|p| p.states.tags.get("LightMode"))
+                                .map(String::as_str)
+                        });
+                        let pass_name = pass_info.map_or("", |p| p.name.as_str());
+                        if skip_all_variants_pass(
+                            light_mode,
+                            pass_name,
+                            &active_pipeline,
+                            forward_only_mobile,
+                        ) {
+                            skipped_passes += 1;
+                            continue;
+                        }
+                    }
                     let raw_variants: Vec<Vec<String>> = if item.all_variants {
-                        self.shaders
-                            .compiled
-                            .warmup_variants(&pass.program, linear)?
-                            .collect()
+                        match self.shaders.compiled.warmup_variants(&pass.program, linear) {
+                            Ok(variants) => variants.collect(),
+                            Err(_) if self.shaders.compiled.precompiled().is_some() => {
+                                // Precompiled-only builds (e.g. mobile standalone without a
+                                // runtime shader compiler) resolve their default pass variant
+                                // directly from the precompiled bundle.
+                                vec![Vec::new()]
+                            }
+                            Err(err) => return Err(err),
+                        }
                     } else {
                         vec![item.keywords.clone()]
                     };
@@ -182,7 +353,8 @@ impl UnityRenderer {
                     for variant in raw_variants {
                         kw_sets.push(warmup_variant_keywords(&variant));
                     }
-                    expanded.push((src_idx, index, kw_sets));
+                    total_variants += kw_sets.len();
+                    expanded.push((src_idx, index, kw_sets, item.all_variants));
                 }
             }
         }
@@ -200,8 +372,10 @@ impl UnityRenderer {
             !self.gpu.is_gles && self.shaders.compiled.worker_gpu_create_allowed();
         let mut cold_psos: Vec<(u32, PipelineKey)> = Vec::new();
         let mut seen_cold_psos: HashSet<(u32, PipelineKey)> = HashSet::default();
+        let mut seen_all_variants_program_ids: HashSet<u32> = HashSet::default();
+        let mut unique_program_ids: HashSet<u32> = HashSet::default();
 
-        for (src_idx, index, kw_sets) in expanded {
+        for (src_idx, index, kw_sets, all_variants) in expanded {
             let resolved = &sources[src_idx];
             let Ok(pass) = &resolved.all[index] else {
                 continue;
@@ -221,6 +395,12 @@ impl UnityRenderer {
                         resolved.shader
                     )
                 })?;
+                unique_program_ids.insert(id);
+                // Global `PrepareAll()` warms at most one primary PSO per unique deduplicated
+                // shader program, avoiding redundant PSO compilation across aliased shaders.
+                if all_variants && !seen_all_variants_program_ids.insert(id) {
+                    continue;
+                }
                 // Program preparation does not require this attachment configuration.
                 // As with other later target changes, an incompatible scalar type can
                 // require a pipeline on the first draw into the appropriate target.
@@ -262,19 +442,32 @@ impl UnityRenderer {
             }
         }
 
+        let cold_pso_count = cold_psos.len();
         if build_pso_on_worker && cold_psos.len() >= 2 {
             self.parallel_prewarm_pipelines_batch(&cold_psos);
         }
         for (id, pk) in cold_psos {
             self.shaders.compiled.pipeline(&self.gpu.device, id, pk)?;
         }
+        let (pt_after, wgsl_after) = compiled::CompiledPrograms::gles_passthrough_stage_counts();
+        tracing::info!(
+            "shader_warmup: items={} variants={} unique_programs={} cold_psos={} skipped_passes={} passthrough_stages={} wgsl_stages={} elapsed_ms={:.1}",
+            item_count,
+            total_variants,
+            unique_program_ids.len(),
+            cold_pso_count,
+            skipped_passes,
+            pt_after.saturating_sub(pt_before),
+            wgsl_after.saturating_sub(wgsl_before),
+            t0.elapsed().as_secs_f64() * 1000.0,
+        );
         Ok("{}".into())
     }
 
     fn parallel_prewarm_variants(
         &mut self,
         sources: &[ResolvedMaterial],
-        expanded: &[(usize, usize, Vec<Vec<String>>)],
+        expanded: &[(usize, usize, Vec<Vec<String>>, bool)],
         target: &Target,
         layout: &wgpu::BindGroupLayout,
         linear: bool,
@@ -291,7 +484,7 @@ impl UnityRenderer {
 
         let mut plans: Vec<WarmupVariantPlan> = Vec::new();
         let mut seen: HashMap<VariantKey, usize> = HashMap::default();
-        for (src_idx, index, kw_sets) in expanded {
+        for (src_idx, index, kw_sets, _) in expanded {
             let resolved = &sources[*src_idx];
             let Ok(pass) = &resolved.all[*index] else {
                 continue;
@@ -343,39 +536,23 @@ impl UnityRenderer {
             return;
         }
 
-        let build_pso_on_worker =
-            !self.gpu.is_gles && self.shaders.compiled.worker_gpu_create_allowed();
         let max_workers = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4)
             .saturating_sub(2)
             .clamp(2, 4);
-        let worker_count = plans.len().min(max_workers);
-        let next_idx = AtomicUsize::new(0);
-        let device = self.gpu.device.clone();
-        let storage_caps = self.gpu.storage_caps;
-        let pipeline_cache = self.gpu.pipeline_cache.as_deref();
-        let target_format = target.format;
-        let target_depth = target.depth_format;
-        let target_samples = target.samples;
-        let target_extra = target.extra_formats();
-        let target_packed = target.packed_formats();
-        let depth_bias = self.state.depth_bias.map(f32::to_bits);
-        let render_states: Vec<crate::materials::RenderState> = plans
-            .iter()
-            .map(|p| {
-                self.draw_state(p.pass_state, p.stencil_ref, default_winding_turned)
-                    .0
-            })
-            .collect();
 
-        let worker_fn = || {
+        // Stage 1: resolve/compile `Arc<Compiled>` in parallel and compute content hashes so
+        // content-identical programs across shaders are deduplicated BEFORE constructing
+        // `wgpu::ShaderModule`s or linking GLES programs.
+        let stage1_workers = plans.len().min(max_workers);
+        let stage1_next = AtomicUsize::new(0);
+        let resolve_worker = || {
             #[cfg(feature = "runtime-shader-compile")]
             let mut local_compiler: Option<Result<ShaderCompiler, String>> = None;
-            let mut local_native_placeholder: Option<wgpu::ShaderModule> = None;
             let mut out = Vec::new();
             loop {
-                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let idx = stage1_next.fetch_add(1, Ordering::Relaxed);
                 let Some(plan) = plans.get(idx) else {
                     break;
                 };
@@ -417,17 +594,127 @@ impl UnityRenderer {
                         Err("no precompiled variant in bundle".to_string())
                     }
                 };
-                let result: Result<(ProgramGpu, Vec<(PipelineKey, String)>), String> = compiled_res
-                    .and_then(|program| {
-                        let mut gpu = compiled::build_program_gpu(
-                            &device,
-                            storage_caps,
+                let hashed = compiled_res.map(|program| {
+                    let hash = compiled::CompiledPrograms::content_hash(&program);
+                    (program, hash)
+                });
+                out.push((idx, from_bundle, hashed));
+            }
+            out
+        };
+
+        let mut resolved_items = Vec::with_capacity(plans.len());
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(stage1_workers - 1);
+            for _ in 1..stage1_workers {
+                handles.push(s.spawn(&resolve_worker));
+            }
+            resolved_items.extend(resolve_worker());
+            for handle in handles {
+                if let Ok(mut part) = handle.join() {
+                    resolved_items.append(&mut part);
+                }
+            }
+        });
+        resolved_items.sort_unstable_by_key(|(idx, _, _)| *idx);
+
+        struct UniqueGpuBuild {
+            plan_idx: usize,
+            from_bundle: bool,
+            program: Arc<unbound_shaders::Compiled>,
+            render_state: crate::materials::RenderState,
+            followers: Vec<(usize, bool)>,
+        }
+
+        let mut unique_jobs: Vec<UniqueGpuBuild> = Vec::new();
+        let mut unique_by_hash: HashMap<[u64; 3], usize> = HashMap::default();
+        for (idx, from_bundle, res) in resolved_items {
+            match res {
+                Ok((program, content_hash)) => {
+                    if let Some(existing_id) =
+                        self.shaders.compiled.lookup_content_hash(&content_hash)
+                    {
+                        let plan = &plans[idx];
+                        self.shaders.compiled.alias_dedup_variant(
+                            plan.key.clone(),
+                            plan.pruned_key.clone(),
+                            plan.extra_aliases.clone(),
+                            from_bundle,
                             &plan.shader,
+                            existing_id,
+                        );
+                        continue;
+                    }
+                    if let Some(&job_idx) = unique_by_hash.get(&content_hash) {
+                        unique_jobs[job_idx].followers.push((idx, from_bundle));
+                    } else {
+                        let job_idx = unique_jobs.len();
+                        unique_by_hash.insert(content_hash, job_idx);
+                        let plan = &plans[idx];
+                        let render_state = self
+                            .draw_state(plan.pass_state, plan.stencil_ref, default_winding_turned)
+                            .0;
+                        unique_jobs.push(UniqueGpuBuild {
+                            plan_idx: idx,
+                            from_bundle,
                             program,
-                            linear,
-                            layout,
-                            &mut local_native_placeholder,
-                        )?;
+                            render_state,
+                            followers: Vec::new(),
+                        });
+                    }
+                }
+                Err(reason) => {
+                    let plan = &plans[idx];
+                    self.shaders.compiled.install_precompiled_variant(
+                        plan.key.clone(),
+                        plan.pruned_key.clone(),
+                        plan.extra_aliases.clone(),
+                        from_bundle,
+                        &plan.shader,
+                        Err(reason),
+                    );
+                }
+            }
+        }
+        if unique_jobs.is_empty() {
+            return;
+        }
+
+        // Stage 2: build `ProgramGpu` (and on non-GLES, primary PSO) once per unique content hash.
+        let build_pso_on_worker =
+            !self.gpu.is_gles && self.shaders.compiled.worker_gpu_create_allowed();
+        let stage2_workers = unique_jobs.len().min(max_workers).max(1);
+        let stage2_next = AtomicUsize::new(0);
+        let device = self.gpu.device.clone();
+        let storage_caps = self.gpu.storage_caps;
+        let pipeline_cache = self.gpu.pipeline_cache.as_deref();
+        let target_format = target.format;
+        let target_depth = target.depth_format;
+        let target_samples = target.samples;
+        let target_extra = target.extra_formats();
+        let target_packed = target.packed_formats();
+        let depth_bias = self.state.depth_bias.map(f32::to_bits);
+
+        let gpu_worker = || {
+            let mut local_native_placeholder: Option<wgpu::ShaderModule> = None;
+            let mut out = Vec::new();
+            loop {
+                let job_idx = stage2_next.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = unique_jobs.get(job_idx) else {
+                    break;
+                };
+                let plan = &plans[job.plan_idx];
+                let result: Result<(ProgramGpu, Vec<(PipelineKey, String)>), String> =
+                    compiled::build_program_gpu(
+                        &device,
+                        storage_caps,
+                        &plan.shader,
+                        Arc::clone(&job.program),
+                        linear,
+                        layout,
+                        &mut local_native_placeholder,
+                    )
+                    .map(|mut gpu| {
                         let mut failed_psos = Vec::new();
                         if build_pso_on_worker
                             && crate::pipelines::output_mismatch(
@@ -449,7 +736,7 @@ impl UnityRenderer {
                             let topology =
                                 primary_warmup_topology(patch_control_points, geometry_input);
                             let raw_pk = PipelineKey {
-                                state: render_states[idx],
+                                state: job.render_state,
                                 topology,
                                 strip_index: strip_index(topology, false),
                                 format: target_format,
@@ -495,40 +782,82 @@ impl UnityRenderer {
                                 }
                             }
                         }
-                        Ok((gpu, failed_psos))
+                        (gpu, failed_psos)
                     });
-                out.push((idx, from_bundle, result));
+                out.push((job_idx, result));
             }
             out
         };
 
-        let mut outcomes = Vec::with_capacity(plans.len());
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(worker_count - 1);
-            for _ in 1..worker_count {
-                handles.push(s.spawn(&worker_fn));
-            }
-            outcomes.extend(worker_fn());
-            for handle in handles {
-                if let Ok(mut part) = handle.join() {
-                    outcomes.append(&mut part);
+        let mut outcomes = Vec::with_capacity(unique_jobs.len());
+        if stage2_workers <= 1 {
+            outcomes.extend(gpu_worker());
+        } else {
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(stage2_workers - 1);
+                for _ in 1..stage2_workers {
+                    handles.push(s.spawn(&gpu_worker));
                 }
-            }
-        });
-        outcomes.sort_unstable_by_key(|(idx, _, _)| *idx);
+                outcomes.extend(gpu_worker());
+                for handle in handles {
+                    if let Ok(mut part) = handle.join() {
+                        outcomes.append(&mut part);
+                    }
+                }
+            });
+        }
+        outcomes.sort_unstable_by_key(|(job_idx, _)| *job_idx);
         let mut gles_precompile_ids: Vec<u32> = Vec::new();
-        for (idx, from_bundle, result) in outcomes {
-            let plan = &plans[idx];
-            if let Some(id) = self.shaders.compiled.install_precompiled_variant(
-                plan.key.clone(),
-                plan.pruned_key.clone(),
-                plan.extra_aliases.clone(),
-                from_bundle,
-                &plan.shader,
-                result,
-            ) && self.gpu.is_gles
-            {
-                gles_precompile_ids.push(id);
+        for (job_idx, result) in outcomes {
+            let job = &unique_jobs[job_idx];
+            let plan = &plans[job.plan_idx];
+            match result {
+                Ok(ok_res) => {
+                    if let Some(id) = self.shaders.compiled.install_precompiled_variant(
+                        plan.key.clone(),
+                        plan.pruned_key.clone(),
+                        plan.extra_aliases.clone(),
+                        job.from_bundle,
+                        &plan.shader,
+                        Ok(ok_res),
+                    ) {
+                        for &(f_idx, f_from_bundle) in &job.followers {
+                            let f_plan = &plans[f_idx];
+                            self.shaders.compiled.alias_dedup_variant(
+                                f_plan.key.clone(),
+                                f_plan.pruned_key.clone(),
+                                f_plan.extra_aliases.clone(),
+                                f_from_bundle,
+                                &f_plan.shader,
+                                id,
+                            );
+                        }
+                        if self.gpu.is_gles {
+                            gles_precompile_ids.push(id);
+                        }
+                    }
+                }
+                Err(reason) => {
+                    self.shaders.compiled.install_precompiled_variant(
+                        plan.key.clone(),
+                        plan.pruned_key.clone(),
+                        plan.extra_aliases.clone(),
+                        job.from_bundle,
+                        &plan.shader,
+                        Err(reason.clone()),
+                    );
+                    for &(f_idx, f_from_bundle) in &job.followers {
+                        let f_plan = &plans[f_idx];
+                        self.shaders.compiled.install_precompiled_variant(
+                            f_plan.key.clone(),
+                            f_plan.pruned_key.clone(),
+                            f_plan.extra_aliases.clone(),
+                            f_from_bundle,
+                            &f_plan.shader,
+                            Err(reason.clone()),
+                        );
+                    }
+                }
             }
         }
         if self.gpu.is_gles && !gles_precompile_ids.is_empty() {
@@ -1051,6 +1380,270 @@ mod tests {
         assert_eq!(
             renderer.shaders.compiled.prepared_counts("Test/WarmupB"),
             (1, 1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_variants_pass_filter_skips_editor_and_inactive_rp_passes() {
+        // Editor-only passes are always skipped regardless of RP or platform.
+        for dead in ["Meta", "SceneSelectionPass", "ScenePickingPass", "Picking"] {
+            assert!(skip_all_variants_pass(Some(dead), "", "", false));
+            assert!(skip_all_variants_pass(
+                Some(dead),
+                "",
+                "UniversalPipeline",
+                false
+            ));
+            assert!(skip_all_variants_pass(None, dead, "", false));
+        }
+
+        // Built-in RP (""): keeps ForwardBase / ShadowCaster / untagged, skips URP/HDRP passes.
+        assert!(!skip_all_variants_pass(Some("ForwardBase"), "", "", false));
+        assert!(!skip_all_variants_pass(Some("ShadowCaster"), "", "", false));
+        assert!(!skip_all_variants_pass(None, "Main", "", false));
+        assert!(skip_all_variants_pass(
+            Some("UniversalForward"),
+            "",
+            "",
+            false
+        ));
+        assert!(skip_all_variants_pass(
+            Some("UniversalGBuffer"),
+            "",
+            "",
+            false
+        ));
+        assert!(skip_all_variants_pass(
+            Some("SRPDefaultUnlit"),
+            "",
+            "",
+            false
+        ));
+        assert!(skip_all_variants_pass(Some("GBuffer"), "", "", false));
+
+        // URP ("UniversalPipeline"): keeps UniversalForward / ShadowCaster / untagged, skips Built-in.
+        assert!(!skip_all_variants_pass(
+            Some("UniversalForward"),
+            "",
+            "UniversalPipeline",
+            true
+        ));
+        assert!(!skip_all_variants_pass(
+            Some("ShadowCaster"),
+            "",
+            "UniversalPipeline",
+            true
+        ));
+        assert!(!skip_all_variants_pass(
+            None,
+            "UI",
+            "UniversalPipeline",
+            true
+        ));
+        assert!(skip_all_variants_pass(
+            Some("ForwardBase"),
+            "",
+            "UniversalPipeline",
+            false
+        ));
+        assert!(skip_all_variants_pass(
+            Some("ForwardAdd"),
+            "",
+            "UniversalPipeline",
+            false
+        ));
+
+        // Forward-only mobile skips GBuffer/Deferred/MotionVectors while desktop active-RP keeps them.
+        assert!(skip_all_variants_pass(
+            Some("UniversalGBuffer"),
+            "",
+            "UniversalPipeline",
+            true
+        ));
+        assert!(!skip_all_variants_pass(
+            Some("UniversalGBuffer"),
+            "",
+            "UniversalPipeline",
+            false
+        ));
+        assert!(skip_all_variants_pass(Some("Deferred"), "", "", true));
+        assert!(!skip_all_variants_pass(Some("Deferred"), "", "", false));
+        assert!(skip_all_variants_pass(
+            Some("MotionVectors"),
+            "",
+            "UniversalPipeline",
+            true
+        ));
+    }
+
+    #[test]
+    fn shader_warmup_all_variants_deduplicates_identical_programs_and_skips_dead_passes() {
+        let Some((mut renderer, _guard)) = super::super::tests::test_renderer() else {
+            return;
+        };
+        let src_a = r#"Shader "Test/DedupA" {
+            SubShader {
+                Tags { "RenderPipeline" = "UniversalPipeline" }
+                Pass { Tags { "LightMode" = "UniversalForward" } HLSLPROGRAM
+// __UNBOUND_PRECOMPILED__:pk_urp_only
+ENDHLSL }
+            }
+            SubShader {
+                Pass { Name "Forward" Tags { "LightMode" = "ForwardBase" } Cull Back ZWrite Off ZTest Always HLSLPROGRAM
+// __UNBOUND_PRECOMPILED__:pk_shared_a
+ENDHLSL }
+                Pass { Name "Meta" Tags { "LightMode" = "Meta" } HLSLPROGRAM
+// __UNBOUND_PRECOMPILED__:pk_meta_dead
+ENDHLSL }
+                Pass { Name "SceneSelectionPass" Tags { "LightMode" = "SceneSelectionPass" } HLSLPROGRAM
+// __UNBOUND_PRECOMPILED__:pk_sel_dead
+ENDHLSL }
+            }
+        }"#;
+        let src_b = r#"Shader "Test/DedupB" {
+            SubShader {
+                Pass { Name "Forward" Tags { "LightMode" = "ForwardBase" } Cull Back ZWrite Off ZTest Always HLSLPROGRAM
+// __UNBOUND_PRECOMPILED__:pk_shared_b
+ENDHLSL }
+            }
+        }"#;
+        let identical_compiled = make_warmup_compiled("0.25, 0.75, 0.5", Vec::new());
+        let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+            device: "vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Test/DedupA".into(),
+                    guid: None,
+                    virtual_path: "precompiled/DedupA.shader".into(),
+                    stripped_shaderlab: src_a.into(),
+                },
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Test/DedupB".into(),
+                    guid: None,
+                    virtual_path: "precompiled/DedupB.shader".into(),
+                    stripped_shaderlab: src_b.into(),
+                },
+            ],
+            variants: vec![
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/DedupA".into(),
+                    program_key: "pk_urp_only:universalforward".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_warmup_compiled("1.0, 0.0, 0.0", Vec::new()),
+                },
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/DedupA".into(),
+                    program_key: "pk_shared_a:forwardbase".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: identical_compiled.clone(),
+                },
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/DedupA".into(),
+                    program_key: "pk_meta_dead:meta".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_warmup_compiled("0.0, 0.0, 1.0", Vec::new()),
+                },
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/DedupA".into(),
+                    program_key: "pk_sel_dead:sceneselectionpass".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_warmup_compiled("1.0, 1.0, 0.0", Vec::new()),
+                },
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/DedupB".into(),
+                    program_key: "pk_shared_b:forwardbase".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: identical_compiled,
+                },
+            ],
+            compute_kernels: Vec::new(),
+        };
+        let precompiled =
+            Arc::new(unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(bundle));
+        let dir =
+            std::env::temp_dir().join(format!("unbound-warmup-dedup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("DedupA.shader"), src_a).expect("write DedupA");
+        std::fs::write(dir.join("DedupB.shader"), src_b).expect("write DedupB");
+        renderer.shaders.resolver =
+            Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+        // Built-in RP ("") is active by default.
+        renderer.shaders.compiled = compiled::CompiledPrograms::new(None)
+            .with_precompiled(precompiled)
+            .with_worker_gpu_create(!renderer.gpu.is_gles);
+
+        // Batched `all_variants: true` warmup across both shaders (mirroring `PrepareAll()`).
+        let batch_payload = format!(
+            "{WARMUP_BATCH_PREFIX}{}",
+            serde_json::json!([
+                {"shader": "Test/DedupA", "passes": [], "keywords": [], "all_variants": true},
+                {"shader": "Test/DedupB", "passes": [], "keywords": [], "all_variants": true},
+            ])
+        );
+        renderer
+            .shader_warmup(crate::protocol::ShaderWarmupRequest {
+                shader: batch_payload,
+                passes: Vec::new(),
+                keywords: Vec::new(),
+                all_variants: false,
+                stats: false,
+            })
+            .expect("batched all_variants warmup must succeed");
+
+        // Dead Meta / SceneSelectionPass / inactive-RP URP SubShader must be skipped, and the
+        // two content-identical ForwardBase programs across DedupA and DedupB must deduplicate
+        // into exactly 1 built GPU program and 1 primary PSO.
+        let stats = renderer.shaders.compiled.dedup_stats();
+        assert_eq!(
+            stats.program_builds, 1,
+            "content-identical programs across DedupA and DedupB must build only 1 ProgramGpu, got {stats:?}"
+        );
+        assert!(
+            stats.content_dedup_hits >= 1,
+            "expected at least 1 cross-shader content dedup hit, got {stats:?}"
+        );
+        assert_eq!(
+            renderer.shaders.compiled.prepared_counts("Test/DedupA"),
+            (1, 1)
+        );
+        assert_eq!(
+            renderer.shaders.compiled.prepared_counts("Test/DedupB"),
+            (1, 1)
+        );
+
+        // Control: explicit `ShaderVariantCollection.WarmUp()` (`all_variants: false`) requesting
+        // pass 1 (Meta) on DedupA must STILL honor the explicitly requested pass.
+        renderer
+            .shader_warmup(crate::protocol::ShaderWarmupRequest {
+                shader: "Test/DedupA".into(),
+                passes: vec![1],
+                keywords: Vec::new(),
+                all_variants: false,
+                stats: false,
+            })
+            .expect("explicit Meta pass warmup must succeed");
+        assert_eq!(
+            renderer.shaders.compiled.dedup_stats().program_builds,
+            2,
+            "explicit ShaderVariantCollection pass request must still compile its requested pass"
+        );
+        assert_eq!(
+            renderer.shaders.compiled.prepared_counts("Test/DedupA"),
+            (2, 2)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

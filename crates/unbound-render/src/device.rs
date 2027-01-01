@@ -278,7 +278,8 @@ pub fn safe_mobile_features(advertised: wgpu::Features) -> wgpu::Features {
         | wgpu::Features::RG11B10UFLOAT_RENDERABLE
         | wgpu::Features::BGRA8UNORM_STORAGE
         | wgpu::Features::DUAL_SOURCE_BLENDING
-        | wgpu::Features::TEXTURE_BINDING_ARRAY;
+        | wgpu::Features::TEXTURE_BINDING_ARRAY
+        | wgpu::Features::PASSTHROUGH_SHADERS;
     advertised & wanted
 }
 
@@ -918,6 +919,7 @@ mod tests {
             | wgpu::Features::TEXTURE_COMPRESSION_ETC2
             | wgpu::Features::FLOAT32_FILTERABLE
             | wgpu::Features::DEPTH32FLOAT_STENCIL8
+            | wgpu::Features::PASSTHROUGH_SHADERS
             | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
             | wgpu::Features::EXPERIMENTAL_RAY_QUERY
             | wgpu::Features::EXPERIMENTAL_MESH_SHADER;
@@ -926,10 +928,17 @@ mod tests {
         assert!(selected.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2));
         assert!(selected.contains(wgpu::Features::FLOAT32_FILTERABLE));
         assert!(selected.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8));
+        assert!(selected.contains(wgpu::Features::PASSTHROUGH_SHADERS));
         // Desktop-only / experimental features must never be requested on mobile adapters.
         assert!(!selected.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS));
         assert!(!selected.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
         assert!(!selected.contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER));
+        // Control: when the adapter does not advertise PASSTHROUGH_SHADERS, it is omitted.
+        let without_passthrough = advertised.difference(wgpu::Features::PASSTHROUGH_SHADERS);
+        assert!(
+            !safe_mobile_features(without_passthrough)
+                .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+        );
         // Control: empty adapter features stay empty.
         assert_eq!(
             safe_mobile_features(wgpu::Features::empty()),

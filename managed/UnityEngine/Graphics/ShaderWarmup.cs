@@ -30,10 +30,34 @@ namespace Unbound.Runtime
         {
             var shaders = Resources.FindObjectsOfTypeAll<Shader>();
             Flush();
-            // Every source SubShader of a known shader, whatever the pipeline and maximum LOD.
+            // Batch every known loaded shader into a single native warmup RPC so the renderer can
+            // strip dead/inactive-RP passes, deduplicate identical shader programs across shaders,
+            // and parallelize compilation once instead of round-tripping per shader.
+            var batch = new List<BatchRequestItem>(shaders.Length);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var shader in shaders)
-                if (Info(shader).Known) Send(shader.SourceName, Array.Empty<int>(), Array.Empty<string>(), true);
-                else Skip(shader, NoSource);
+            {
+                if (shader == null) continue;
+                if (Info(shader).Known)
+                {
+                    var name = shader.SourceName;
+                    if (seen.Add(name))
+                    {
+                        batch.Add(new BatchRequestItem
+                        {
+                            shader = name,
+                            passes = new List<int>(),
+                            keywords = Array.Empty<string>(),
+                            all_variants = true,
+                        });
+                    }
+                }
+                else
+                {
+                    Skip(shader, NoSource);
+                }
+            }
+            SendBatch(batch);
         }
 
         // The Editor warms every shader, built-in ones whose source Unity does not publish included
