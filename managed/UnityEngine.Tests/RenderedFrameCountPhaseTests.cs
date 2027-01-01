@@ -47,6 +47,7 @@ namespace UnityEngine.Tests
                     if (!m_Engine.ContainsKey(key)) engine.Remove(key);
                 foreach (var pair in m_Engine)
                     if (!engine.TryGetValue(pair.Key, out var list) || !ReferenceEquals(list, pair.Value)) engine[pair.Key] = pair.Value;
+                PlayerLoopDriver.InvalidateCompiledPlan();
                 Time.s_RenderedFrameCount = m_Rendered;
                 Time.s_FrameCount = m_Frame;
                 OnDemandRendering.renderFrameInterval = m_Interval;

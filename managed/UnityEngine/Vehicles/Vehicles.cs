@@ -32,6 +32,7 @@ namespace Unbound.Runtime
             internal int LiveIndex = -1;
             internal bool PendingVelocityReset;
             internal long WheelsVersion = -1;
+            internal int RigidbodiesVersion = -1;
             internal float Threshold = 5f;
             internal int Below = 5, Above = 1;
             // The mass and center of mass the sprung masses were shared for.
@@ -46,12 +47,29 @@ namespace Unbound.Runtime
         }
 
         internal static long s_ConfigureCallCount;
+        internal static long s_FindRigidbodyFullWalks;
+
+        sealed class SpaceBodyCache
+        {
+            internal long WheelVersion = -1;
+            internal int RigidbodiesVersion = -1;
+            internal readonly Dictionary<WheelCollider, Rigidbody> ByWheel = new Dictionary<WheelCollider, Rigidbody>();
+            internal readonly List<Rigidbody> UniqueBodies = new List<Rigidbody>();
+            internal bool UniqueBodiesValid;
+        }
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_version")]
+        static extern ref int RigidbodyListVersion(List<Rigidbody> list);
 
         static readonly ConditionalWeakTable<Rigidbody, Vehicle> s_Vehicles = new ConditionalWeakTable<Rigidbody, Vehicle>();
+        static readonly ConditionalWeakTable<W.Space, SpaceBodyCache> s_SpaceCaches = new ConditionalWeakTable<W.Space, SpaceBodyCache>();
         static readonly List<Rigidbody> s_Bodies = new List<Rigidbody>();
         static readonly List<Rigidbody> s_LiveVehicles = new List<Rigidbody>();
         static readonly List<ulong> s_PendingDestroyVehicles = new List<ulong>();
         static readonly List<WheelCollider> s_ActiveScratch = new List<WheelCollider>(8);
+        static readonly HashSet<Rigidbody> s_BodySetScratch = new HashSet<Rigidbody>();
+        static W.Space s_LastCacheSpace;
+        static SpaceBodyCache s_LastSpaceCache;
 
         [StructLayout(LayoutKind.Sequential)]
         unsafe struct WheelDef
@@ -213,9 +231,63 @@ namespace Unbound.Runtime
             maxDroop = travel * target;
         }
 
-        static Rigidbody BodyOf(WheelCollider w) => w.m_Registered ? W.FindRigidbody(w) : null;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static SpaceBodyCache GetSpaceCache(W.Space space)
+        {
+            if (ReferenceEquals(space, s_LastCacheSpace) && s_LastSpaceCache != null)
+                return s_LastSpaceCache;
+            if (!s_SpaceCaches.TryGetValue(space, out var cache))
+            {
+                cache = new SpaceBodyCache();
+                s_SpaceCaches.Add(space, cache);
+            }
+            s_LastCacheSpace = space;
+            s_LastSpaceCache = cache;
+            return cache;
+        }
 
-        static Vehicle VehicleOf(Rigidbody rb) => s_Vehicles.GetValue(rb, _ => new Vehicle());
+        static SpaceBodyCache EnsureSpaceCacheCurrent(W.Space space, out long wheelVer, out int rbVer)
+        {
+            var cache = GetSpaceCache(space);
+            wheelVer = W.WheelTopologyVersion;
+            rbVer = RigidbodyListVersion(space.Rigidbodies);
+            if (cache.WheelVersion != wheelVer || cache.RigidbodiesVersion != rbVer)
+            {
+                cache.ByWheel.Clear();
+                cache.UniqueBodies.Clear();
+                cache.UniqueBodiesValid = false;
+                cache.WheelVersion = wheelVer;
+                cache.RigidbodiesVersion = rbVer;
+            }
+            return cache;
+        }
+
+        /// <summary>Resolves the owning <see cref="Rigidbody"/> for <paramref name="w"/> using a
+        /// per-space cache invalidated whenever wheel/parent topology (<see cref="W.WheelTopologyVersion"/>)
+        /// or registered rigidbody membership (<c>Space.Rigidbodies</c>) changes.</summary>
+        internal static Rigidbody FindRigidbodyCached(WheelCollider w)
+        {
+            if (w == null || w.m_Destroyed) return null;
+            var space = w.m_Space ?? W.CurrentSpace;
+            var cache = EnsureSpaceCacheCurrent(space, out _, out _);
+            if (cache.ByWheel.TryGetValue(w, out var cached)
+                && (cached == null || (!cached.m_Destroyed && cached.m_Registered)))
+                return cached;
+            s_FindRigidbodyFullWalks++;
+            var resolved = W.FindRigidbody(w);
+            cache.ByWheel[w] = resolved;
+            return resolved;
+        }
+
+        static Rigidbody BodyOf(WheelCollider w) => w.m_Registered ? FindRigidbodyCached(w) : null;
+
+        static Vehicle VehicleOf(Rigidbody rb)
+        {
+            if (s_Vehicles.TryGetValue(rb, out var v)) return v;
+            v = new Vehicle();
+            s_Vehicles.Add(rb, v);
+            return v;
+        }
 
         /// <summary>Collects currently registered wheels owned directly by <paramref name="rb"/>
         /// (excluding wheels under nested child Rigidbodies) in hierarchy order without allocating.</summary>
@@ -227,7 +299,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < into.Count; i++)
             {
                 var c = into[i];
-                if (c != null && !c.m_Destroyed && c.m_Registered && ReferenceEquals(W.FindRigidbody(c), rb))
+                if (c != null && !c.m_Destroyed && c.m_Registered && ReferenceEquals(FindRigidbodyCached(c), rb))
                     into[write++] = c;
             }
             if (write < into.Count) into.RemoveRange(write, into.Count - write);
@@ -247,7 +319,7 @@ namespace Unbound.Runtime
                     wheels[i] = null;
                     continue;
                 }
-                if (c.m_Registered && ReferenceEquals(W.FindRigidbody(c), rb)) count++;
+                if (c.m_Registered && ReferenceEquals(FindRigidbodyCached(c), rb)) count++;
             }
             return count;
         }
@@ -310,6 +382,7 @@ namespace Unbound.Runtime
             v.Native = 0;
             v.Body = 0;
             v.WheelsVersion = -1;
+            v.RigidbodiesVersion = -1;
             v.Configured = false;
         }
 
@@ -319,7 +392,7 @@ namespace Unbound.Runtime
         /// sprung masses across the active wheels (measured on Unity 6000.0.71f1).</summary>
         internal static void OnWheelEnabled(WheelCollider w)
         {
-            var rb = W.FindRigidbody(w);
+            var rb = FindRigidbodyCached(w);
             if (rb == null) return;
             var v = VehicleOf(rb);
             int ownedActive = CountOwnedActiveWheels(rb, v.Wheels);
@@ -357,6 +430,7 @@ namespace Unbound.Runtime
                 DestroyNative(v, rb);
                 v.Wheels = Array.Empty<WheelCollider>();
                 v.WheelsVersion = -1;
+                v.RigidbodiesVersion = -1;
             }
         }
 
@@ -368,6 +442,7 @@ namespace Unbound.Runtime
             v.Wheels = active;
             v.ActiveCount = active.Length;
             v.WheelsVersion = W.WheelTopologyVersion;
+            v.RigidbodiesVersion = RigidbodyListVersion((rb.m_Space ?? W.CurrentSpace).Rigidbodies);
             for (int i = 0; i < active.Length; i++)
             {
                 var c = active[i];
@@ -516,18 +591,39 @@ namespace Unbound.Runtime
             DrainPendingDestroy();
             s_Bodies.Clear();
             var wheels = W.WheelColliders;
-            int count = wheels.Count;
-            for (int i = 0; i < count; i++)
+            if (wheels.Count == 0 && s_LiveVehicles.Count == 0) return;
+            var currentSpace = W.CurrentSpace;
+            var cache = EnsureSpaceCacheCurrent(currentSpace, out long wheelVer, out int rbVer);
+            if (!cache.UniqueBodiesValid)
             {
-                var w = wheels[i];
-                var rb = W.FindRigidbody(w);
-                if (rb == null || rb.m_Body == 0 || s_Bodies.Contains(rb)) continue;
-                s_Bodies.Add(rb);
+                cache.UniqueBodies.Clear();
+                s_BodySetScratch.Clear();
+                int count = wheels.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    var w = wheels[i];
+                    if (w == null || w.m_Destroyed) continue;
+                    if (!cache.ByWheel.TryGetValue(w, out var rb) || (rb != null && (rb.m_Destroyed || !rb.m_Registered)))
+                    {
+                        s_FindRigidbodyFullWalks++;
+                        rb = W.FindRigidbody(w);
+                        cache.ByWheel[w] = rb;
+                    }
+                    if (rb != null && s_BodySetScratch.Add(rb))
+                        cache.UniqueBodies.Add(rb);
+                }
+                s_BodySetScratch.Clear();
+                cache.UniqueBodiesValid = true;
+            }
+            var uniqueBodies = cache.UniqueBodies;
+            for (int i = 0; i < uniqueBodies.Count; i++)
+            {
+                var rb = uniqueBodies[i];
+                if (rb != null && !rb.m_Destroyed && rb.m_Registered && rb.m_Body != 0)
+                    s_Bodies.Add(rb);
             }
             if (s_LiveVehicles.Count > 0)
             {
-                var currentSpace = W.CurrentSpace;
-                long wheelVer = W.WheelTopologyVersion;
                 for (int i = s_LiveVehicles.Count - 1; i >= 0; i--)
                 {
                     var rb = s_LiveVehicles[i];
@@ -542,9 +638,12 @@ namespace Unbound.Runtime
                         v.Wheels = Array.Empty<WheelCollider>();
                         v.ActiveCount = 0;
                         v.WheelsVersion = -1;
+                        v.RigidbodiesVersion = -1;
                         continue;
                     }
-                    if (ReferenceEquals(rb.m_Space, currentSpace) && v.WheelsVersion != wheelVer && !s_Bodies.Contains(rb))
+                    if (ReferenceEquals(rb.m_Space, currentSpace)
+                        && (v.WheelsVersion != wheelVer || v.RigidbodiesVersion != rbVer)
+                        && !s_Bodies.Contains(rb))
                     {
                         // All active wheels were reparented away from this body: tear down the
                         // orphaned native vehicle so it stops casting rays or applying forces.
@@ -552,6 +651,7 @@ namespace Unbound.Runtime
                         v.Wheels = Array.Empty<WheelCollider>();
                         v.ActiveCount = 0;
                         v.WheelsVersion = wheelVer;
+                        v.RigidbodiesVersion = rbVer;
                     }
                 }
             }
@@ -572,9 +672,10 @@ namespace Unbound.Runtime
                 rb.ClearVelocityForVehicleReset();
             }
             long wheelVer = W.WheelTopologyVersion;
+            int rbVer = RigidbodyListVersion((rb.m_Space ?? W.CurrentSpace).Rigidbodies);
             WheelCollider[] wheels = v.Wheels;
             bool needNative = v.Native == 0 || v.Body != rb.m_Body;
-            if (needNative || v.WheelsVersion != wheelVer)
+            if (needNative || v.WheelsVersion != wheelVer || v.RigidbodiesVersion != rbVer)
             {
                 // Detect active wheels added/reparented before rb existed or while detached from v.Wheels.
                 CollectActiveWheels(rb, s_ActiveScratch);
@@ -591,7 +692,7 @@ namespace Unbound.Runtime
                         wheels[i] = null;
                         continue;
                     }
-                    if (existing.m_Registered && !ReferenceEquals(W.FindRigidbody(existing), rb))
+                    if (existing.m_Registered && !ReferenceEquals(FindRigidbodyCached(existing), rb))
                         topologyChanged = true;
                 }
                 if (topologyChanged)
@@ -615,6 +716,7 @@ namespace Unbound.Runtime
                     v.ActiveCount = activeCount;
                 }
                 v.WheelsVersion = wheelVer;
+                v.RigidbodiesVersion = rbVer;
             }
             if (needNative)
             {
@@ -768,6 +870,10 @@ namespace Unbound.Runtime
             s_Bodies.Clear();
             s_LiveVehicles.Clear();
             s_ActiveScratch.Clear();
+            s_BodySetScratch.Clear();
+            s_SpaceCaches.Clear();
+            s_LastCacheSpace = null;
+            s_LastSpaceCache = null;
             for (int i = 0; i < s_PendingDestroyVehicles.Count; i++)
                 ua3_vehicle_destroy(s_PendingDestroyVehicles[i]);
             s_PendingDestroyVehicles.Clear();
@@ -784,6 +890,7 @@ namespace Unbound.Runtime
                 v.LiveIndex = -1;
                 v.PendingVelocityReset = false;
                 v.WheelsVersion = -1;
+                v.RigidbodiesVersion = -1;
                 v.Configured = false;
                 v.LastDefs = Array.Empty<WheelDef>();
             }

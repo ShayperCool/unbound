@@ -166,6 +166,9 @@ namespace Unbound.Runtime.Profiling
 
         static readonly List<Stat> s_Stats = new List<Stat>();
         static readonly Dictionary<string, Stat> s_StatsByName = new Dictionary<string, Stat>();
+        static readonly List<Stat> s_CounterStats = new List<Stat>();
+        static volatile int s_CounterStatCount;
+        static Stat s_GcAllocInFrameStat;
 
         static Stat NewStat(string name, ushort category, MarkerFlags flags)
         {
@@ -288,6 +291,8 @@ namespace Unbound.Runtime.Profiling
                     stat.ValueSize = Math.Max(dataSize, 8);
                     stat.Value = (byte*)NativeMemory.AllocZeroed((nuint)stat.ValueSize);
                     stat.CounterOptions = options;
+                    s_CounterStats.Add(stat);
+                    s_CounterStatCount = s_CounterStats.Count;
                 }
                 counterPtr = stat.Handle;
                 return stat.Value;
@@ -391,6 +396,7 @@ namespace Unbound.Runtime.Profiling
             public string PendingName;
             public ushort PendingCategory;
             public bool Running;
+            public bool TracksGcAlloc;
             public bool Sum;
             public bool Wrap;
             public bool CurrentThreadOnly;
@@ -464,14 +470,54 @@ namespace Unbound.Runtime.Profiling
 
         static readonly Dictionary<ulong, Recorder> s_Recorders = new Dictionary<ulong, Recorder>();
         static ulong s_NextRecorder;
+        static int s_RunningRecorderCount;
+        static int s_GcAllocRecorderCount;
+        static bool s_GcAllocBaselineValid;
+
+        internal static int ActiveRecorderCount => Volatile.Read(ref s_RunningRecorderCount);
+
+        static void BaselineGcAlloc()
+        {
+            if (Volatile.Read(ref s_GcAllocBaselineValid)) return;
+            Volatile.Write(ref s_AllocatedAtFrameStart, GC.GetTotalAllocatedBytes());
+            Volatile.Write(ref s_GcAllocBaselineValid, true);
+        }
+
+        internal static void SetRecorderRunning(Recorder recorder, bool running)
+        {
+            bool changed;
+            bool tracksGcAlloc;
+            lock (recorder)
+            {
+                changed = recorder.Running != running;
+                if (changed) recorder.Running = running;
+                tracksGcAlloc = recorder.TracksGcAlloc;
+            }
+            if (!changed) return;
+            if (running)
+            {
+                if (Interlocked.Increment(ref s_RunningRecorderCount) == 1)
+                    Volatile.Write(ref s_FrameStart, Stopwatch.GetTimestamp());
+                if (tracksGcAlloc && Interlocked.Increment(ref s_GcAllocRecorderCount) == 1)
+                    BaselineGcAlloc();
+            }
+            else
+            {
+                Interlocked.Decrement(ref s_RunningRecorderCount);
+                if (tracksGcAlloc)
+                    Interlocked.Decrement(ref s_GcAllocRecorderCount);
+            }
+        }
 
         internal static ulong CreateRecorder(ulong statHandle, ushort pendingCategory, string pendingName, int capacity, ProfilerRecorderOptions options)
         {
             lock (s_Lock)
             {
+                bool startNow = (options & ProfilerRecorderOptions.StartImmediately) != 0;
                 var recorder = new Recorder
                 {
                     Handle = ++s_NextRecorder,
+                    Running = startNow,
                     Sum = (options & ProfilerRecorderOptions.SumAllSamplesInFrame) != 0,
                     Wrap = (options & ProfilerRecorderOptions.WrapAroundWhenCapacityReached) != 0,
                     CurrentThreadOnly = (options & ProfilerRecorderOptions.CollectOnlyOnCurrentThread) != 0,
@@ -483,7 +529,11 @@ namespace Unbound.Runtime.Profiling
                 s_Recorders[recorder.Handle] = recorder;
                 var stat = StatOf(statHandle) ?? (pendingName != null && s_StatsByName.TryGetValue(pendingName, out var named) ? named : null);
                 if (stat != null) Attach(recorder, stat);
-                if ((options & ProfilerRecorderOptions.StartImmediately) != 0) recorder.Running = true;
+                if (startNow)
+                {
+                    if (Interlocked.Increment(ref s_RunningRecorderCount) == 1)
+                        Volatile.Write(ref s_FrameStart, Stopwatch.GetTimestamp());
+                }
                 if (stat?.Name == "GC.Alloc") WarnGcAlloc();
                 return recorder.Handle;
             }
@@ -492,6 +542,20 @@ namespace Unbound.Runtime.Profiling
         static void Attach(Recorder recorder, Stat stat)
         {
             recorder.Stat = stat;
+            if (ReferenceEquals(stat, s_GcAllocInFrameStat))
+            {
+                bool shouldInc = false;
+                lock (recorder)
+                {
+                    if (!recorder.TracksGcAlloc)
+                    {
+                        recorder.TracksGcAlloc = true;
+                        shouldInc = recorder.Running;
+                    }
+                }
+                if (shouldInc && Interlocked.Increment(ref s_GcAllocRecorderCount) == 1)
+                    BaselineGcAlloc();
+            }
             var recorders = new List<Recorder>(stat.Recorders) { recorder };
             stat.Recorders = recorders.ToArray();
         }
@@ -511,13 +575,18 @@ namespace Unbound.Runtime.Profiling
 
         internal static void ReleaseRecorder(ulong handle)
         {
+            Recorder recorder;
             lock (s_Lock)
             {
-                if (!s_Recorders.Remove(handle, out var recorder) || recorder.Stat == null) return;
-                var recorders = new List<Recorder>(recorder.Stat.Recorders);
-                recorders.Remove(recorder);
-                recorder.Stat.Recorders = recorders.ToArray();
+                if (!s_Recorders.Remove(handle, out recorder)) return;
+                if (recorder.Stat != null)
+                {
+                    var recorders = new List<Recorder>(recorder.Stat.Recorders);
+                    recorders.Remove(recorder);
+                    recorder.Stat.Recorders = recorders.ToArray();
+                }
             }
+            SetRecorderRunning(recorder, false);
         }
 
         /// <summary>A recorder's current value: a counter's value, or what its marker summed so far
@@ -572,9 +641,179 @@ namespace Unbound.Runtime.Profiling
 
         static long s_FrameStart = Stopwatch.GetTimestamp();
         static long s_LastFrameNanoseconds;
-        static long s_AllocatedAtFrameStart = GC.GetTotalAllocatedBytes();
+        static long s_AllocatedAtFrameStart;
         static long s_AllocatedInLastFrame;
         static Recorder[] s_EndFrameScratch = Array.Empty<Recorder>();
+
+        // ------------------------------------------------------------------ OS memory sampling
+
+        static readonly object s_OsMemoryLock = new object();
+        static readonly long s_OsMemoryTtlTicks = Math.Max(1L, Stopwatch.Frequency / 4); // 250 ms
+        static long s_CachedWorkingSetBytes;
+        static long s_CachedReservedMemoryBytes;
+        static long s_OsMemorySampleTicks;
+        static int s_OsMemorySampleFrame = -1;
+        static bool s_OsMemorySampleValid;
+        static long s_OsMemoryReadCount;
+        static Process s_CachedCurrentProcess;
+
+        internal static long OsMemoryReadCount => Volatile.Read(ref s_OsMemoryReadCount);
+
+        internal static void InvalidateOsMemoryCache()
+        {
+            lock (s_OsMemoryLock)
+            {
+                Volatile.Write(ref s_OsMemorySampleValid, false);
+                Volatile.Write(ref s_OsMemorySampleFrame, -1);
+                Volatile.Write(ref s_OsMemorySampleTicks, 0);
+            }
+        }
+
+        [DllImport("libc", EntryPoint = "open")]
+        static extern int PosixOpen(byte* pathname, int flags);
+
+        [DllImport("libc", EntryPoint = "read")]
+        static extern nint PosixRead(int fd, byte* buf, nuint count);
+
+        [DllImport("libc", EntryPoint = "close")]
+        static extern int PosixClose(int fd);
+
+        static bool TryReadUInt64Ascii(ReadOnlySpan<byte> bytes, ref int index, out ulong value)
+        {
+            value = 0;
+            while (index < bytes.Length && (bytes[index] == (byte)' ' || bytes[index] == (byte)'\t'))
+                index++;
+            int start = index;
+            while (index < bytes.Length)
+            {
+                uint digit = (uint)(bytes[index] - (byte)'0');
+                if (digit > 9u) break;
+                if (value > (ulong.MaxValue - digit) / 10UL)
+                    value = ulong.MaxValue;
+                else
+                    value = value * 10UL + digit;
+                index++;
+            }
+            return index > start;
+        }
+
+        internal static bool TryParseProcStatm(ReadOnlySpan<byte> bytes, long pageSize, out long workingSetBytes, out long reservedBytes)
+        {
+            workingSetBytes = 0;
+            reservedBytes = 0;
+            if (pageSize <= 0 || bytes.IsEmpty) return false;
+            int idx = 0;
+            if (!TryReadUInt64Ascii(bytes, ref idx, out ulong totalPages)) return false;
+            if (!TryReadUInt64Ascii(bytes, ref idx, out ulong residentPages)) return false;
+            ulong page = (ulong)pageSize;
+            ulong maxPages = (ulong)long.MaxValue / page;
+            reservedBytes = totalPages >= maxPages ? long.MaxValue : (long)(totalPages * page);
+            workingSetBytes = residentPages >= maxPages ? long.MaxValue : (long)(residentPages * page);
+            return true;
+        }
+
+        static bool TryReadProcSelfStatm(out long workingSetBytes, out long reservedBytes)
+        {
+            workingSetBytes = 0;
+            reservedBytes = 0;
+            if (!(OperatingSystem.IsLinux() || OperatingSystem.IsAndroid()))
+                return false;
+            try
+            {
+                ReadOnlySpan<byte> path = "/proc/self/statm\0"u8;
+                int fd;
+                fixed (byte* pPath = path)
+                    fd = PosixOpen(pPath, 0);
+                if (fd < 0) return false;
+                try
+                {
+                    byte* buf = stackalloc byte[128];
+                    nint n = PosixRead(fd, buf, 128);
+                    if (n <= 0) return false;
+                    return TryParseProcStatm(new ReadOnlySpan<byte>(buf, (int)n), Environment.SystemPageSize, out workingSetBytes, out reservedBytes);
+                }
+                finally
+                {
+                    PosixClose(fd);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        static void ReadOsMemoryUncached(out long workingSetBytes, out long reservedBytes)
+        {
+            if (TryReadProcSelfStatm(out workingSetBytes, out reservedBytes))
+                return;
+            workingSetBytes = Environment.WorkingSet;
+            if (OperatingSystem.IsIOS())
+            {
+                reservedBytes = Math.Max(GC.GetGCMemoryInfo().TotalCommittedBytes, GC.GetTotalMemory(false));
+                return;
+            }
+            try
+            {
+                var proc = s_CachedCurrentProcess ??= Process.GetCurrentProcess();
+                proc.Refresh();
+                reservedBytes = proc.VirtualMemorySize64;
+            }
+            catch (Exception e) when (e is PlatformNotSupportedException || e is InvalidOperationException)
+            {
+                reservedBytes = Math.Max(GC.GetGCMemoryInfo().TotalCommittedBytes, GC.GetTotalMemory(false));
+            }
+        }
+
+        /// <summary>Returns a deduplicated and throttled snapshot of process working set and
+        /// virtual/reserved memory bytes: cached per-frame and within a 250 ms TTL so multiple
+        /// stats ("System Used Memory", "Total Used Memory", "Total Reserved Memory") share a
+        /// single zero-alloc <c>/proc/self/statm</c> read on Linux/Android.</summary>
+        internal static void GetOsMemoryBytes(out long workingSetBytes, out long reservedBytes)
+        {
+            int frame = Time.frameCount;
+            if (Volatile.Read(ref s_OsMemorySampleValid))
+            {
+                long nowFast = Stopwatch.GetTimestamp();
+                if (Volatile.Read(ref s_OsMemorySampleFrame) == frame
+                    || (nowFast - Volatile.Read(ref s_OsMemorySampleTicks)) < s_OsMemoryTtlTicks)
+                {
+                    workingSetBytes = Volatile.Read(ref s_CachedWorkingSetBytes);
+                    reservedBytes = Volatile.Read(ref s_CachedReservedMemoryBytes);
+                    return;
+                }
+            }
+            lock (s_OsMemoryLock)
+            {
+                long now = Stopwatch.GetTimestamp();
+                if (s_OsMemorySampleValid
+                    && (s_OsMemorySampleFrame == frame || (now - s_OsMemorySampleTicks) < s_OsMemoryTtlTicks))
+                {
+                    workingSetBytes = s_CachedWorkingSetBytes;
+                    reservedBytes = s_CachedReservedMemoryBytes;
+                    return;
+                }
+                ReadOsMemoryUncached(out workingSetBytes, out reservedBytes);
+                Volatile.Write(ref s_CachedWorkingSetBytes, workingSetBytes);
+                Volatile.Write(ref s_CachedReservedMemoryBytes, reservedBytes);
+                Volatile.Write(ref s_OsMemorySampleFrame, frame);
+                Volatile.Write(ref s_OsMemorySampleTicks, now);
+                Volatile.Write(ref s_OsMemorySampleValid, true);
+                Interlocked.Increment(ref s_OsMemoryReadCount);
+            }
+        }
+
+        internal static long SampleWorkingSetBytes()
+        {
+            GetOsMemoryBytes(out long workingSet, out _);
+            return workingSet;
+        }
+
+        internal static long SampleReservedMemoryBytes()
+        {
+            GetOsMemoryBytes(out _, out long reserved);
+            return reserved;
+        }
 
         // Zero-alloc per-phase CPU timing buckets for the Editor Profiler window.
         // Inactive (false) whenever the Profiler window is closed so normal frames pay zero Stopwatch cost.
@@ -600,7 +839,10 @@ namespace Unbound.Runtime.Profiling
             get => s_DetailedTimingEnabled;
             set
             {
+                bool prev = s_DetailedTimingEnabled;
                 s_DetailedTimingEnabled = value;
+                if (value && !prev)
+                    BaselineGcAlloc();
                 if (!value)
                 {
                     Array.Clear(s_CurrentBucketTicks, 0, s_CurrentBucketTicks.Length);
@@ -654,27 +896,28 @@ namespace Unbound.Runtime.Profiling
                 AddEngineDoubleStat("GPU Frame Time", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.TimeNanoseconds, BuiltinCounterFlags, () => FrameTimings.LatestGpuFrameTimeNs);
                 AddEngineStat("GC Reserved Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => GC.GetGCMemoryInfo().TotalCommittedBytes);
                 AddEngineStat("GC Used Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => GC.GetTotalMemory(false));
-                AddEngineStat("GC Allocated In Frame", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => s_AllocatedInLastFrame);
-                AddEngineStat("System Used Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => Environment.WorkingSet);
-                AddEngineStat("Total Used Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => Environment.WorkingSet);
+                s_GcAllocInFrameStat = AddEngineStat("GC Allocated In Frame", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => s_AllocatedInLastFrame);
+                AddEngineStat("System Used Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, SampleWorkingSetBytes);
+                AddEngineStat("Total Used Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, SampleWorkingSetBytes);
                 AddEngineStat("Draw Calls Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastDraws, ProfilerMarkerDataType.Int32, BuiltinCounterFlags);
                 AddEngineStat("Batches Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastDraws, ProfilerMarkerDataType.Int32, BuiltinCounterFlags);
                 AddEngineStat("SetPass Calls Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastSetPasses, ProfilerMarkerDataType.Int32, BuiltinCounterFlags);
                 AddEngineStat("Triangles Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastTriangles, ProfilerMarkerDataType.Int64, BuiltinCounterFlags);
                 AddEngineStat("Vertices Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastVertices, ProfilerMarkerDataType.Int64, BuiltinCounterFlags);
-                AddEngineStat("Total Reserved Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => UnityEngine.Profiling.Profiler.SafeTotalReservedMemoryBytes());
+                AddEngineStat("Total Reserved Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, SampleReservedMemoryBytes);
                 var gcAlloc = NewStat("GC.Alloc", ProfilerUnsafeUtility.CategoryAllocation, MarkerFlags.Default);
                 gcAlloc.Unit = ProfilerMarkerDataUnit.TimeNanoseconds;
             }
         }
 
-        static void AddEngineStat(string name, ushort category, ProfilerMarkerDataUnit unit, Func<long> sampler,
+        static Stat AddEngineStat(string name, ushort category, ProfilerMarkerDataUnit unit, Func<long> sampler,
             ProfilerMarkerDataType dataType = ProfilerMarkerDataType.Int64, MarkerFlags? flags = null)
         {
             var stat = NewStat(name, category, flags ?? (unit == ProfilerMarkerDataUnit.Bytes ? MarkerFlags.Counter : MarkerFlags.Default));
             stat.DataType = dataType;
             stat.Unit = unit;
             stat.Sampler = sampler;
+            return stat;
         }
 
         static void AddEngineDoubleStat(string name, ushort category, ProfilerMarkerDataUnit unit, MarkerFlags flags, Func<double> sampler)
@@ -689,13 +932,45 @@ namespace Unbound.Runtime.Profiling
         internal static void EndFrame()
         {
             RenderStats.EndFrame();
-            long now = Stopwatch.GetTimestamp();
-            s_LastFrameNanoseconds = (now - s_FrameStart) * 1_000_000_000L / Stopwatch.Frequency;
-            s_FrameStart = now;
-            long allocated = GC.GetTotalAllocatedBytes();
-            s_AllocatedInLastFrame = allocated - s_AllocatedAtFrameStart;
-            s_AllocatedAtFrameStart = allocated;
-            if (DetailedTimingActive)
+            bool detailedTiming = DetailedTimingActive;
+            int runningRecorders = Volatile.Read(ref s_RunningRecorderCount);
+            int counterStats = Volatile.Read(ref s_CounterStatCount);
+            if (runningRecorders == 0 && counterStats == 0 && !detailedTiming)
+            {
+                if (Volatile.Read(ref s_GcAllocBaselineValid))
+                    Volatile.Write(ref s_GcAllocBaselineValid, false);
+                return;
+            }
+
+            if (runningRecorders > 0)
+            {
+                long now = Stopwatch.GetTimestamp();
+                long frameStart = Volatile.Read(ref s_FrameStart);
+                s_LastFrameNanoseconds = (now - frameStart) * 1_000_000_000L / Stopwatch.Frequency;
+                Volatile.Write(ref s_FrameStart, now);
+            }
+
+            bool trackGcAlloc = detailedTiming || Volatile.Read(ref s_GcAllocRecorderCount) > 0;
+            if (trackGcAlloc)
+            {
+                long allocated = GC.GetTotalAllocatedBytes();
+                if (Volatile.Read(ref s_GcAllocBaselineValid))
+                {
+                    s_AllocatedInLastFrame = allocated - Volatile.Read(ref s_AllocatedAtFrameStart);
+                }
+                else
+                {
+                    s_AllocatedInLastFrame = 0;
+                    Volatile.Write(ref s_GcAllocBaselineValid, true);
+                }
+                Volatile.Write(ref s_AllocatedAtFrameStart, allocated);
+            }
+            else if (Volatile.Read(ref s_GcAllocBaselineValid))
+            {
+                Volatile.Write(ref s_GcAllocBaselineValid, false);
+            }
+
+            if (detailedTiming)
             {
                 double ticksToMs = 1000.0 / Stopwatch.Frequency;
                 LastScriptsMs = (float)(s_CurrentBucketTicks[BucketScripts] * ticksToMs);
@@ -710,51 +985,60 @@ namespace Unbound.Runtime.Profiling
                 LastRenderingMs += LastParticlesMs + LastSkinningMs;
                 Array.Clear(s_CurrentBucketTicks, 0, s_CurrentBucketTicks.Length);
             }
-            var recorders = Interlocked.Exchange(ref s_EndFrameScratch, null) ?? Array.Empty<Recorder>();
-            int count = 0;
-            try
+
+            if (runningRecorders > 0)
+            {
+                var recorders = Interlocked.Exchange(ref s_EndFrameScratch, null) ?? Array.Empty<Recorder>();
+                int count = 0;
+                try
+                {
+                    lock (s_Lock)
+                    {
+                        count = s_Recorders.Count;
+                        if (recorders.Length < count)
+                            recorders = new Recorder[Math.Max(count, Math.Max(8, recorders.Length * 2))];
+                        if (count > 0) s_Recorders.Values.CopyTo(recorders, 0);
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        var recorder = recorders[i];
+                        var stat = recorder.Stat;
+                        if (!recorder.Running || stat == null) continue;
+                        lock (recorder)
+                        {
+                            if (stat.DoubleSampler != null) recorder.PushDouble(stat.DoubleSampler(), 1);
+                            else if (stat.Sampler != null) recorder.Push(stat.Sampler(), 1);
+                            else if (stat.IsCounter)
+                            {
+                                if (stat.DataType == ProfilerMarkerDataType.Float || stat.DataType == ProfilerMarkerDataType.Double)
+                                    recorder.PushDouble(ReadCounterAsDouble(stat), 1);
+                                else
+                                    recorder.Push(ReadValue(stat), 1);
+                            }
+                            else if (recorder.Sum) recorder.Push(recorder.FrameValue, recorder.FrameCount);
+                            recorder.FrameValue = 0;
+                            recorder.FrameCount = 0;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (count > 0) Array.Clear(recorders, 0, count);
+                    Volatile.Write(ref s_EndFrameScratch, recorders);
+                }
+            }
+
+            if (counterStats > 0)
             {
                 lock (s_Lock)
                 {
-                    count = s_Recorders.Count;
-                    if (recorders.Length < count)
-                        recorders = new Recorder[Math.Max(count, Math.Max(8, recorders.Length * 2))];
-                    if (count > 0) s_Recorders.Values.CopyTo(recorders, 0);
-                }
-                for (int i = 0; i < count; i++)
-                {
-                    var recorder = recorders[i];
-                    var stat = recorder.Stat;
-                    if (!recorder.Running || stat == null) continue;
-                    lock (recorder)
+                    for (int i = 0; i < s_CounterStats.Count; i++)
                     {
-                        if (stat.DoubleSampler != null) recorder.PushDouble(stat.DoubleSampler(), 1);
-                        else if (stat.Sampler != null) recorder.Push(stat.Sampler(), 1);
-                        else if (stat.IsCounter)
-                        {
-                            if (stat.DataType == ProfilerMarkerDataType.Float || stat.DataType == ProfilerMarkerDataType.Double)
-                                recorder.PushDouble(ReadCounterAsDouble(stat), 1);
-                            else
-                                recorder.Push(ReadValue(stat), 1);
-                        }
-                        else if (recorder.Sum) recorder.Push(recorder.FrameValue, recorder.FrameCount);
-                        recorder.FrameValue = 0;
-                        recorder.FrameCount = 0;
+                        var stat = s_CounterStats[i];
+                        if ((stat.CounterOptions & ProfilerCounterOptions.ResetToZeroOnFlush) != 0)
+                            NativeMemory.Clear(stat.Value, (nuint)stat.ValueSize);
+                        stat.Flushed = false;
                     }
-                }
-            }
-            finally
-            {
-                if (count > 0) Array.Clear(recorders, 0, count);
-                Volatile.Write(ref s_EndFrameScratch, recorders);
-            }
-            lock (s_Lock)
-            {
-                foreach (var stat in s_Stats)
-                {
-                    if (!stat.IsCounter) continue;
-                    if ((stat.CounterOptions & ProfilerCounterOptions.ResetToZeroOnFlush) != 0) NativeMemory.Clear(stat.Value, (nuint)stat.ValueSize);
-                    stat.Flushed = false;
                 }
             }
         }

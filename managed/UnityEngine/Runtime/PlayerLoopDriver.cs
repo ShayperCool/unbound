@@ -153,9 +153,15 @@ namespace Unbound.Runtime
         static int s_LoopVersion;
         static int s_EngineVersion;
         static int s_EngineKeyVersion;
+        static int s_EngineCallbacksVersion;
+
+        internal static void InvalidateCompiledPlan() => s_EngineCallbacksVersion++;
         static bool s_HasDestroyDeliveryPointsValid;
         static bool s_HasDestroyDeliveryPoints;
         static PlayerLoopSystem[] s_HasDestroyDeliveryPointsSubSystems;
+
+        [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "_version")]
+        static extern ref int EngineDictionaryVersion(Dictionary<Type, List<Action>> dict);
 
         readonly struct CompiledNode
         {
@@ -194,9 +200,10 @@ namespace Unbound.Runtime
         static CompiledPhase[] s_CompiledPhases;
         static PlayerLoopSystem[] s_PlanSubSystems;
         static int s_PlanLoopVersion = -1;
-        static int s_PlanEngineVersion = -1;
-        static int s_PlanEngineKeyVersion = -1;
-        static int s_PlanEngineCount = -1;
+        static int s_PlanEngineCallbacksVersion = -1;
+        static int s_PlanEngineDictVersion = -1;
+        static int s_PlanEngineDictCount = -1;
+        internal static long s_PlanCompileCount;
 
         internal static bool IsMainThread
         {
@@ -268,6 +275,10 @@ namespace Unbound.Runtime
             s_HasDestroyDeliveryPointsSubSystems = null;
             s_CompiledPhases = null;
             s_PlanSubSystems = null;
+            s_PlanLoopVersion = -1;
+            s_PlanEngineCallbacksVersion = -1;
+            s_PlanEngineDictVersion = -1;
+            s_PlanEngineDictCount = -1;
             s_ReportedVSyncCount = int.MinValue;
             s_ReportedTargetFrameRate = int.MinValue;
             s_SkipRenderThisFrame = false;
@@ -481,6 +492,7 @@ namespace Unbound.Runtime
             next.Add(action);
             s_Engine[system] = next;
             s_EngineVersion++;
+            s_EngineCallbacksVersion++;
             if (!existed) s_EngineKeyVersion++;
         }
 
@@ -498,6 +510,7 @@ namespace Unbound.Runtime
             if (existed) next.AddRange(list);
             s_Engine[system] = next;
             s_EngineVersion++;
+            s_EngineCallbacksVersion++;
             if (!existed) s_EngineKeyVersion++;
         }
 
@@ -1269,13 +1282,15 @@ namespace Unbound.Runtime
         {
             engineVersion = s_EngineVersion;
             keyVersion = s_EngineKeyVersion;
+            int engineCallbacksVersion = s_EngineCallbacksVersion;
+            int engineDictVersion = EngineDictionaryVersion(s_Engine);
+            int engineDictCount = s_Engine.Count;
             if (s_CompiledPhases != null
                 && s_PlanLoopVersion == s_LoopVersion
                 && ReferenceEquals(s_PlanSubSystems, loop.subSystemList)
-                && s_PlanEngineVersion == engineVersion
-                && s_PlanEngineKeyVersion == keyVersion
-                && s_PlanEngineCount == s_Engine.Count
-                && PlanMatchesEngine(s_CompiledPhases))
+                && s_PlanEngineCallbacksVersion == engineCallbacksVersion
+                && s_PlanEngineDictVersion == engineDictVersion
+                && s_PlanEngineDictCount == engineDictCount)
                 return s_CompiledPhases;
 
             var subs = loop.subSystemList;
@@ -1296,32 +1311,11 @@ namespace Unbound.Runtime
             s_CompiledPhases = phases;
             s_PlanSubSystems = subs;
             s_PlanLoopVersion = s_LoopVersion;
-            s_PlanEngineVersion = engineVersion;
-            s_PlanEngineKeyVersion = keyVersion;
-            s_PlanEngineCount = s_Engine.Count;
+            s_PlanEngineCallbacksVersion = engineCallbacksVersion;
+            s_PlanEngineDictVersion = engineDictVersion;
+            s_PlanEngineDictCount = engineDictCount;
+            s_PlanCompileCount++;
             return phases;
-        }
-
-        // Detects direct reflection restores of s_Engine that preserve Count and versions.
-        static bool PlanMatchesEngine(CompiledPhase[] phases)
-        {
-            for (int i = 0; i < phases.Length; i++)
-            {
-                var nodes = phases[i].Nodes;
-                for (int j = 0; j < nodes.Length; j++)
-                {
-                    ref readonly var node = ref nodes[j];
-                    if (node.Actions == null)
-                    {
-                        if (node.Type != null && s_Engine.ContainsKey(node.Type))
-                            return false;
-                        continue;
-                    }
-                    if (!s_Engine.TryGetValue(node.Type, out var current) || !ReferenceEquals(current, node.Actions))
-                        return false;
-                }
-            }
-            return true;
         }
 
         static void CollectCompiledNodes(PlayerLoopSystem system, List<CompiledNode> activeInto, List<PlayerLoopSystem> flatInto)

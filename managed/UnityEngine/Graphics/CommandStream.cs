@@ -390,6 +390,9 @@ namespace Unbound.Runtime
         /// <summary>Mask stripping reserved element flags (e.g. depth element) from a texture handle,
         /// matching <c>render_protocol::handle::RESERVED</c>.</summary>
         const ulong TextureHandleMask = ~(3UL << 62);
+        /// <summary>Base handle for native dynamic 2D sprite batch meshes, matching
+        /// <c>unbound_world::sprite_batch::SPRITE_BATCH_HANDLE_BASE</c>.</summary>
+        internal const ulong SpriteBatchHandleBase = 1UL << 62;
 
         /// <summary>Resource handles referenced by buffered commands since the last <see cref="Flush"/>,
         /// allowing out-of-band resource mutations on unrelated handles to skip splitting the stream.</summary>
@@ -403,10 +406,25 @@ namespace Unbound.Runtime
         static bool s_PendingPlugin;
         static int s_PendingEndFrames;
         static bool s_HasExternalTextures;
+        static bool s_SpriteBatchTouchedThisFrame;
         static long s_FlushCount;
 
         internal static long FlushCount => s_FlushCount;
+        internal static bool SpriteBatchTouchedThisFrame => s_SpriteBatchTouchedThisFrame;
+        internal static void MarkSpriteBatchTouched() => s_SpriteBatchTouchedThisFrame = true;
         internal static void MarkExternalTextureCreated() => s_HasExternalTextures = true;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void TrackPendingMesh(ulong mesh)
+        {
+            if (mesh != s_LastPendingMesh)
+            {
+                if (mesh >= SpriteBatchHandleBase)
+                    s_SpriteBatchTouchedThisFrame = true;
+                s_PendingMeshes.Add(mesh);
+                s_LastPendingMesh = mesh;
+            }
+        }
         internal static void ResetExternalTexturesForTests() => s_HasExternalTextures = false;
 
         static void TrackTexture(ulong handle)
@@ -883,7 +901,11 @@ namespace Unbound.Runtime
             s_PendingEndFrames++;
             U8(EndFrameOp);
             Flush();
-            Native.SpriteBatchEndFrame();
+            if (s_SpriteBatchTouchedThisFrame)
+            {
+                s_SpriteBatchTouchedThisFrame = false;
+                Native.SpriteBatchEndFrame();
+            }
             FrameTimings.MarkGpuFrameSubmitted();
         }
 
@@ -1944,11 +1966,7 @@ namespace Unbound.Runtime
             }
             if (OnScreen) ScreenWrites++;
             Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
-            if (mesh != s_LastPendingMesh)
-            {
-                s_PendingMeshes.Add(mesh);
-                s_LastPendingMesh = mesh;
-            }
+            TrackPendingMesh(mesh);
             if (material != s_LastPendingMaterial)
             {
                 s_PendingMaterials.Add(material);
@@ -2064,11 +2082,7 @@ namespace Unbound.Runtime
             }
             if (OnScreen) ScreenWrites++;
             Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
-            if (mesh != s_LastPendingMesh)
-            {
-                s_PendingMeshes.Add(mesh);
-                s_LastPendingMesh = mesh;
-            }
+            TrackPendingMesh(mesh);
             if (material != s_LastPendingMaterial)
             {
                 s_PendingMaterials.Add(material);
@@ -2275,11 +2289,7 @@ namespace Unbound.Runtime
         {
             s_LastDrawProps = null;
             if (OnScreen) ScreenWrites++;
-            if (mesh != s_LastPendingMesh)
-            {
-                s_PendingMeshes.Add(mesh);
-                s_LastPendingMesh = mesh;
-            }
+            TrackPendingMesh(mesh);
             if (material != s_LastPendingMaterial)
             {
                 s_PendingMaterials.Add(material);
@@ -2327,12 +2337,7 @@ namespace Unbound.Runtime
             if (OnScreen && drawCommands > 0) ScreenWrites += drawCommands;
             for (int i = 0; i < usedMeshesCountSafe(usedMeshes, usedMeshCount); i++)
             {
-                ulong mesh = usedMeshes[i];
-                if (mesh != s_LastPendingMesh)
-                {
-                    s_PendingMeshes.Add(mesh);
-                    s_LastPendingMesh = mesh;
-                }
+                TrackPendingMesh(usedMeshes[i]);
             }
             for (int i = 0; i < usedMaterialsCountSafe(usedMaterials, usedMatCount); i++)
             {
@@ -2408,6 +2413,7 @@ namespace Unbound.Runtime
             s_EmittedPropSets.Clear();
             s_Properties.Clear();
             s_SharedArrays.Clear();
+            s_SpriteBatchTouchedThisFrame = false;
         }
 
         /// <summary>An array value as floats: its components per element and its data.</summary>
