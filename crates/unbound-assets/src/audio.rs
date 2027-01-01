@@ -246,7 +246,8 @@ impl Importer for AudioImporter {
     // 9: `platformSettingOverrides` resolves Unity 6000.0 canonical platform names (e.g. `iPhone`
     //    for `iOS`, `Nintendo Switch` for `Switch`, `Windows Store Apps` for `WSA`).
     // 10: write compact `AudioCacheHeader` in UAI2 cache entries for zero-PCM metadata reads.
-    const VERSION: u32 = 10;
+    // 11: the clip name and decoder hint depend on the source filename.
+    const VERSION: u32 = 11;
 
     fn cache_header(&self, output: &ImportedAudio) -> Option<Vec<u8>> {
         postcard::to_allocvec(&AudioCacheHeader::from_imported(output)).ok()
@@ -334,15 +335,20 @@ impl Importer for AudioImporter {
     }
 
     fn source_key(&self, source: &Path) -> Result<String> {
-        let is_tracker = source
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(crate::tracker::TrackerFormat::from_extension)
-            .is_some();
-        if is_tracker && self.output_sample_rate != 0 && self.output_sample_rate != 48_000 {
-            return Ok(format!("rate={}", self.output_sample_rate));
+        // Use the same lossy stem and UTF-8 extension as import, independent of the directory.
+        let mut key = asset_name(source);
+        if let Some(ext) = source.extension().and_then(|e| e.to_str()) {
+            key.push('\0');
+            key.push_str(ext);
+            if crate::tracker::TrackerFormat::from_extension(ext).is_some()
+                && self.output_sample_rate != 0
+                && self.output_sample_rate != 48_000
+            {
+                use std::fmt::Write;
+                write!(key, "\0rate={}", self.output_sample_rate).unwrap();
+            }
         }
-        Ok(String::new())
+        Ok(key)
     }
 }
 
@@ -1053,6 +1059,71 @@ AudioImporter:
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_mono_diff < 1e-6, "mono stream diff {max_mono_diff}");
+    }
+
+    #[test]
+    fn audio_cache_tracks_renames_but_reuses_moved_clips() {
+        use crate::{AssetCache, Outcome};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("unbound-audio-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let moved = dir.join("moved");
+        fs::create_dir_all(&moved).unwrap();
+        fs::write(dir.join("A.wav"), wav(1, 44_100, &[1234, -4321])).unwrap();
+        fs::write(
+            dir.join("A.wav.meta"),
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nAudioImporter:\n  serializedVersion: 8\n",
+        ).unwrap();
+        let importer = AudioImporter::default();
+        let import = |cache: &str, directory: &Path, name: &str| {
+            AssetCache::new(dir.join(cache))
+                .get_or_import_traced(
+                    &importer,
+                    &directory.join(format!("{name}.wav")),
+                    &directory.join(format!("{name}.wav.meta")),
+                )
+                .unwrap()
+        };
+        assert_eq!(import("warm", &dir, "A").0.name, "A");
+        let name = "B.音 + 1";
+        for suffix in [".wav", ".wav.meta"] {
+            fs::rename(
+                dir.join(format!("A{suffix}")),
+                dir.join(format!("{name}{suffix}")),
+            )
+            .unwrap();
+        }
+        let (warm, outcome) = import("warm", &dir, name);
+        let (clean, _) = import("clean", &dir, name);
+        assert_eq!(warm.name, name);
+        assert_eq!(warm, clean);
+        assert_eq!(outcome, Outcome::Imported);
+        for suffix in [".wav", ".wav.meta"] {
+            let file = format!("{name}{suffix}");
+            fs::rename(dir.join(&file), moved.join(&file)).unwrap();
+        }
+        assert_eq!(import("warm", &moved, name), (clean, Outcome::Hit));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audio_source_key_includes_clip_name_and_decoder_extension() {
+        let importer = AudioImporter::default();
+        let key = |file: &str| importer.source_key(Path::new(file)).unwrap();
+        for ext in EXTENSIONS {
+            assert_ne!(key(&format!("one.{ext}")), key(&format!("two.{ext}")));
+        }
+        assert_ne!(key("one.wav"), key("one.ogg"));
+        assert_ne!(key("one.wav"), key("one.mod"));
+        assert_ne!(key("one.mod"), key("one.xm"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let file = Path::new(std::ffi::OsStr::from_bytes(b"one\xff.wav"));
+            assert_eq!(importer.source_key(file).unwrap(), key("one\u{fffd}.wav"));
+            assert_ne!(importer.source_key(file).unwrap(), key("two\u{fffd}.wav"));
+        }
     }
 
     #[test]
