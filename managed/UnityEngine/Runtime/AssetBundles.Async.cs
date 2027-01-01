@@ -57,6 +57,8 @@ namespace UnityEngine
             HashSet<long> m_Seen;
             string m_Key, m_ReloadKey;
             List<YDocument> m_Documents, m_Reload;
+            ulong m_NativeId;
+            List<string> m_Audio;
             NameMatches m_Matches;
             int m_Next;
 
@@ -67,6 +69,7 @@ namespace UnityEngine
             protected override bool NeedsWorker()
             {
                 if (m_Owner.m_AssetFile == null) return false;
+                m_NativeId = m_Owner.m_NativeId;
                 var guid = m_Owner.AssetGuid;
                 if (m_Kind != RequestKind.All && m_Next == 0) m_Matches = m_Owner.Lookup(m_Name);
                 int count = m_Kind == RequestKind.All ? m_Owner.m_Container.Count : m_Matches.Count;
@@ -98,7 +101,7 @@ namespace UnityEngine
 
             protected override void Prepare()
             {
-                // Only an immutable native key crosses the thread boundary. A speculative
+                // Only immutable native keys cross the thread boundary. A speculative
                 // closure does not consume any IDs if a sync load wins or Play is stopped.
                 try
                 {
@@ -106,12 +109,37 @@ namespace UnityEngine
                     if (m_Key != null && !Cancelled) m_Documents = Native.LoadDocuments(m_Key);
                 }
                 catch (InvalidOperationException) { } // hosts without selective loading use LoadSubset's fallback
+                if (Native.HasCall && Native.CallOverride == null)
+                {
+                    PrepareAudio(m_Reload);
+                    PrepareAudio(m_Documents);
+                }
+            }
+
+            void PrepareAudio(List<YDocument> documents)
+            {
+                if (documents == null) return;
+                foreach (var doc in documents)
+                {
+                    if (Cancelled) return;
+                    if (doc.ClassId != 83 || AudioClip.BundleStreamKey(doc.Body, m_NativeId) is not { } key) continue;
+                    Native.Call("bundle-audio-prepare", key);
+                    (m_Audio ??= new()).Add(key);
+                }
+            }
+
+            protected override void Release()
+            {
+                if (m_Audio == null) return;
+                foreach (var key in m_Audio) Native.Call("bundle-audio-release", key);
+                m_Audio.Clear();
             }
 
             protected override bool Integrate(AsyncOperationState state)
             {
                 if (m_Owner.m_NativeId == 0) return true;
                 if (m_Ids != null) BundleFiles.LoadSubset(m_Owner.AssetGuid, m_Ids, m_Documents, m_Reload);
+                Release();
                 if (Cancelled || state.Generation?.Retired == true) return true;
                 if (m_Kind == RequestKind.All && m_Owner.m_AssetFile != null && m_Next < m_Owner.m_Container.Count)
                     return false;

@@ -349,6 +349,14 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             }
             Ok(crate::stage_profile::format_rpc_counters())
         }
+        "bundle-audio-prepare" => {
+            prepare_bundle_audio(request);
+            Ok(String::new())
+        }
+        "bundle-audio-release" => {
+            release_bundle_audio(request);
+            Ok(String::new())
+        }
         "bundle-open" => open_bundle(request),
         "bundle-cache-form" => bundle_cache_form(request),
         "bundle-close" => {

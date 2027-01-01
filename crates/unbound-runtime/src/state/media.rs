@@ -306,39 +306,104 @@ pub(super) fn split_bundle_audio_key(key: &str) -> (&str, bool) {
     }
 }
 
-/// Probes an AssetBundle FSB5 clip's metadata and retains only its compact compressed FSB5 slice
-/// so unplayed bundle clips hold 0 decoded PCM bytes, `UnloadAudioData()` releases decoded PCM,
-/// and `AssetBundle.Unload(false)` still allows later playback, `GetData`, and `AudioSettings.Reset`.
+#[derive(Clone)]
+struct BundleAudio {
+    bytes: Arc<[u8]>,
+    subsound: usize,
+    info: crate::audio::protocol::AudioClipInfo,
+}
+
+fn probe_bundle_audio(bytes: Arc<[u8]>, subsound: usize) -> Result<BundleAudio> {
+    let sound = unbound_assets::fsb5::probe(&bytes, subsound)?;
+    let info = crate::audio::protocol::AudioClipInfo {
+        frames: sound.frames as i32,
+        channels: sound.channels as i32,
+        frequency: sound.rate as i32,
+        ..Default::default()
+    };
+    Ok(BundleAudio {
+        bytes,
+        subsound,
+        info,
+    })
+}
+
+// Shared only while a bounded request batch holds its lease. IDs are unique across
+// opens, so a cancelled worker and a new Play session cannot alias a stream.
+// A forced getter may overlap a speculative read of the same stream.
+struct AudioLease {
+    readers: usize,
+    source: Result<BundleAudio, String>,
+}
+static PREPARED_AUDIO: std::sync::LazyLock<Mutex<HashMap<String, AudioLease>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(super) fn prepare_bundle_audio(key: &str) {
+    if let Some(lease) = PREPARED_AUDIO.lock_or_recover().get_mut(key) {
+        lease.readers += 1;
+        return;
+    }
+    // Never hold the cache lock while the archive reads and decompresses a bank.
+    let source = crate::bundles::audio_bytes(key)
+        .and_then(|(bytes, index)| probe_bundle_audio(bytes, index))
+        .map_err(|error| format!("{error:#}"));
+    PREPARED_AUDIO
+        .lock_or_recover()
+        .entry(key.to_owned())
+        .and_modify(|lease| lease.readers += 1)
+        .or_insert(AudioLease { readers: 1, source });
+}
+
+pub(super) fn release_bundle_audio(key: &str) {
+    let mut prepared = PREPARED_AUDIO.lock_or_recover();
+    if let Some(lease) = prepared.get_mut(key) {
+        lease.readers -= 1;
+        if lease.readers == 0 {
+            prepared.remove(key);
+        }
+    }
+}
+
+/// Transfer only the compact FSB5 slice into the mixer. PCM remains lazy even
+/// after an asynchronous import, and remains available across Unload(false).
 pub(super) fn import_bundle_audio_into(
     s: &RuntimeState,
     handle: u64,
     guid: &str,
 ) -> Result<crate::audio::protocol::AudioClipInfo> {
     let (key, ambisonic) = split_bundle_audio_key(guid);
-    let (fsb_bytes, subsound) = match crate::bundles::audio_bytes(key) {
-        Ok(source) => source,
-        Err(err) => s
-            .bundle_audio_sources
-            .lock_or_recover()
-            .get(&handle)
-            .cloned()
-            .ok_or(err)?,
+    let prepared = PREPARED_AUDIO
+        .lock_or_recover()
+        .get(key)
+        .map(|lease| lease.source.clone());
+    let BundleAudio {
+        bytes,
+        subsound,
+        mut info,
+    } = match prepared {
+        Some(result) => result.map_err(anyhow::Error::msg)?,
+        None => {
+            let (bytes, index) = match crate::bundles::audio_bytes(key) {
+                Ok(source) => source,
+                Err(err) => s
+                    .bundle_audio_sources
+                    .lock_or_recover()
+                    .get(&handle)
+                    .cloned()
+                    .ok_or(err)?,
+            };
+            probe_bundle_audio(bytes, index)?
+        }
     };
-    let (frames, channels, rate) = {
-        let sound = unbound_assets::fsb5::probe(&fsb_bytes, subsound)?;
-        (sound.frames, sound.channels, sound.rate)
-    };
-    let info = crate::audio::protocol::AudioClipInfo {
-        frames: frames as i32,
-        channels: channels as i32,
-        frequency: rate as i32,
-        ambisonic: ambisonic as i32,
-        ..Default::default()
-    };
+    info.ambisonic = ambisonic as i32;
     s.bundle_audio_sources
         .lock_or_recover()
-        .insert(handle, (fsb_bytes, subsound));
-    let mut clip = crate::audio::Clip::unloaded(channels.max(1), rate.max(1), frames);
+        .insert(handle, (bytes, subsound));
+    let mut clip = crate::audio::Clip::unloaded(
+        info.channels.max(1) as usize,
+        info.frequency.max(1) as u32,
+        info.frames as usize,
+    );
     clip.ambisonic = ambisonic;
     s.audio.add_backed_clip(handle, clip, guid.to_string());
     Ok(info)

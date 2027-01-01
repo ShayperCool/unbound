@@ -714,6 +714,14 @@ namespace UnityEngine
         /// <summary>Marks a bundle clip's key as ambisonic for the native importer.</summary>
         internal const string AmbisonicKeySuffix = "#ambisonic";
 
+        internal static string BundleStreamKey(YNode body, ulong bundle)
+        {
+            var resource = body.Get("m_Resource");
+            var stream = resource?.Str("m_Source") ?? "";
+            return bundle == 0 || stream.Length == 0 ? null
+                : $"bundle:{bundle}/{stream.Substring(stream.LastIndexOf('/') + 1)}:{resource.Long("m_Offset")}:{resource.Long("m_Size")}:{body.Int("m_SubsoundIndex")}";
+        }
+
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             m_IsAsset = true;
@@ -725,15 +733,13 @@ namespace UnityEngine
             m_LoadInBackground = body.Bool("m_LoadInBackground");
             m_Ambisonic = body.Bool("m_Ambisonic");
             m_CompressionFormat = body.Int("m_CompressionFormat");
-            var resource = body.Get("m_Resource");
-            var stream = resource?.Str("m_Source") ?? "";
             ulong bundle = resolver is LoadedFile file ? BundleFiles.NativeId(file.Guid) : 0;
-            if (bundle == 0 || stream.Length == 0)
+            var key = BundleStreamKey(body, bundle);
+            if (key == null)
             {
                 Debug.LogError($"Unbound: audio clip '{m_Name}' has no audio data Unbound can read (only AssetBundles' clips keep theirs in the clip).", this);
                 return;
             }
-            var key = $"bundle:{bundle}/{stream.Substring(stream.LastIndexOf('/') + 1)}:{resource.Long("m_Offset")}:{resource.Long("m_Size")}:{body.Int("m_SubsoundIndex")}";
             // The mixer decodes an ambisonic clip through the selected ambisonic decoder.
             if (m_Ambisonic) key += AmbisonicKeySuffix;
             m_ImportedFrom = key;

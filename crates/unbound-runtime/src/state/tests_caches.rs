@@ -1491,8 +1491,25 @@ fn bundle_audio_clips_hydrate_lazily_and_survive_bundle_close() {
         "compact FSB5 retention ({total_compressed_bytes} B) should be smaller than eager PCM ({total_eager_pcm_bytes} B)"
     );
 
-    // 2. Simulate AssetBundle.Unload(false) by closing the native archive.
+    // Prepare twice (an overlapping forced getter), cancel one and close the archive.
+    // A brand new handle can now import only if the worker actually read the stream.
+    let key = &expected[0].2;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| super::media::prepare_bundle_audio(key))
+            .join()
+            .unwrap();
+    });
+    super::media::prepare_bundle_audio(key);
+    super::media::release_bundle_audio(key);
     crate::bundles::close(bundle_id);
+    let info = super::media::import_bundle_audio_into(&state, 800_000, key).unwrap();
+    assert_eq!(info.frequency as u32, expected[0].3.rate);
+    assert_eq!(state.audio.clip_memory().1, 0);
+    state.release_bundle_audio_source(800_000);
+    state.audio.release_clip(800_000);
+    super::media::release_bundle_audio(key);
+    assert!(super::media::import_bundle_audio_into(&state, 800_001, key).is_err());
 
     // 3. Positive control: every clip still hydrates identically after AssetBundle.Unload(false),
     //    frees PCM back to 0 on UnloadAudioData, re-hydrates cleanly, and survives AudioSettings.Reset.
