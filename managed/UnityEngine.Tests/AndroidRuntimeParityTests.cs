@@ -913,12 +913,21 @@ public static class HashShimProbe
                 // 3) Single scene transition + Resources.UnloadUnusedAssets must keep preloaded assets
                 //    and their transitive references loaded with serialized/SerializeReference fields intact.
                 EditorSession.IsPlaying = true;
+                SceneManagerInternal.ResetPending();
+                SceneManagerInternal.ClearLoadedForSetup();
                 ProjectInfo.BuildScenes.Clear();
                 ProjectInfo.BuildScenes.Add(("Assets/Scenes/PreloadedSurvival.unity", sceneGuid));
                 SceneLoader.DocumentReader = key => string.Equals(key, "Assets/Scenes/PreloadedSurvival.unity", StringComparison.OrdinalIgnoreCase)
                     ? new List<YDocument>()
                     : prevDocReader?.Invoke(key);
                 SceneManager.LoadScene("Assets/Scenes/PreloadedSurvival.unity", LoadSceneMode.Single);
+                Time.BeginFrame(1.0 / 60.0);
+                SceneManagerInternal.PreparePending();
+                SceneManagerInternal.ProcessPending();
+                Time.BeginFrame(1.0 / 60.0);
+                SceneManagerInternal.PreparePending();
+                SceneManagerInternal.ProcessPending();
+                Assert.Equal("Assets/Scenes/PreloadedSurvival.unity", SceneManager.GetActiveScene().path);
 
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
@@ -940,7 +949,9 @@ public static class HashShimProbe
             }
             finally
             {
-                if (PreloadedAssets.Loaded != null)
+                SceneManagerInternal.ResetPending();
+                SceneManagerInternal.ClearLoadedForSetup();
+                if (PreloadedAssets.Loaded != null && !ReferenceEquals(PreloadedAssets.Loaded, prevLoaded))
                 {
                     foreach (var o in PreloadedAssets.Loaded)
                     {
@@ -949,7 +960,7 @@ public static class HashShimProbe
                         if (o != null) UnityEngine.Object.DestroyImmediate(o);
                     }
                 }
-                if (PreloadedAssets.ConfigLoaded != null)
+                if (PreloadedAssets.ConfigLoaded != null && !ReferenceEquals(PreloadedAssets.ConfigLoaded, prevConfigLoaded))
                 {
                     foreach (var o in PreloadedAssets.ConfigLoaded)
                         if (o != null) UnityEngine.Object.DestroyImmediate(o);
