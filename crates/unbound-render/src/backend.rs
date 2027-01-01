@@ -350,6 +350,8 @@ fn upload_staging_bytes(upload: &Upload) -> usize {
     }
 }
 
+type MaterialStreamMasks = Arc<std::sync::RwLock<FxHashMap<u64, u8>>>;
+
 /// What the render thread drives: the renderer (a stand-in in tests).
 trait Rendering: Send + 'static {
     fn apply(&mut self, upload: Upload);
@@ -382,9 +384,7 @@ trait Rendering: Send + 'static {
     fn readback_hub(&self) -> Option<Arc<AsyncReadbackHub>> {
         None
     }
-    fn material_stream_masks(
-        &self,
-    ) -> Option<Arc<std::sync::RwLock<rustc_hash::FxHashMap<u64, u8>>>> {
+    fn material_stream_masks(&self) -> Option<MaterialStreamMasks> {
         None
     }
     fn enqueue_async_readback(&mut self, _request: AsyncReadbackRequest) {}
@@ -442,9 +442,7 @@ impl Rendering for UnityRenderer {
         Some(UnityRenderer::readback_hub(self))
     }
 
-    fn material_stream_masks(
-        &self,
-    ) -> Option<Arc<std::sync::RwLock<rustc_hash::FxHashMap<u64, u8>>>> {
+    fn material_stream_masks(&self) -> Option<MaterialStreamMasks> {
         Some(UnityRenderer::material_stream_masks(self))
     }
 
@@ -1414,10 +1412,9 @@ struct Backend<R: Rendering> {
     fence_completed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     /// Asynchronous GPU readback coordinator shared with `UnityRenderer`.
     readback_hub: std::sync::OnceLock<Arc<AsyncReadbackHub>>,
-    /// Observed per-material vertex stream masks shared with `UnityRenderer` so particle mesh
-    /// packing can omit unused `NormalTangent` streams on unlit materials.
-    material_stream_masks:
-        std::sync::OnceLock<Arc<std::sync::RwLock<rustc_hash::FxHashMap<u64, u8>>>>,
+    /// Each installed renderer has its own program generation. Replace the map
+    /// on device recreation so even late writes by an old renderer are isolated.
+    material_stream_masks: std::sync::RwLock<Option<MaterialStreamMasks>>,
     /// When true (headless runs without swapchain/VSync pacing), `poll_async_readbacks` flushes
     /// queued readbacks and waits for mapped staging copies so frame-to-frame readback timing is
     /// deterministic. Interactive windowed runs leave this false for non-blocking polling.
@@ -1429,6 +1426,19 @@ struct Backend<R: Rendering> {
 }
 
 impl<R: Rendering> Backend<R> {
+    fn material_needs_normal_tangent(&self, handle: u64) -> bool {
+        if handle == 0 {
+            return true;
+        }
+        let Ok(current) = self.material_stream_masks.read() else {
+            return true;
+        };
+        current
+            .as_ref()
+            .and_then(|masks| masks.read().ok()?.get(&handle).copied())
+            .is_none_or(|mask| (mask & crate::resources::VERTEX_STREAM_NT) != 0)
+    }
+
     #[inline]
     fn invalidate_particle_index_cache(&self, handle: u64) {
         if handle != 0
@@ -1460,7 +1470,7 @@ impl<R: Rendering> Default for Backend<R> {
             vulkan_timing: std::sync::OnceLock::new(),
             fence_completed: std::sync::OnceLock::new(),
             readback_hub: std::sync::OnceLock::new(),
-            material_stream_masks: std::sync::OnceLock::new(),
+            material_stream_masks: Default::default(),
             deterministic_readback_poll: std::sync::atomic::AtomicBool::new(false),
             particle_gpu_index_cache: Mutex::new(
                 unbound_world::particle_mesh::ParticleGpuIndexCache::default(),
@@ -1637,10 +1647,11 @@ impl<R: Rendering> Backend<R> {
         if let Some(hub) = renderer.readback_hub() {
             let _ = self.readback_hub.set(hub);
         }
-        if let Some(masks) = renderer.material_stream_masks() {
-            let _ = self.material_stream_masks.set(masks);
-        }
         let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
+        *self
+            .material_stream_masks
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = renderer.material_stream_masks();
         let staging_flusher = self
             .staging_flusher
             .lock()
@@ -2177,17 +2188,7 @@ impl RenderBackend for GpuBackend {
     }
 
     fn material_needs_normal_tangent(&self, handle: u64) -> bool {
-        if handle == 0 {
-            return true;
-        }
-        let Some(masks) = self.0.material_stream_masks.get() else {
-            return true;
-        };
-        masks
-            .read()
-            .ok()
-            .and_then(|map| map.get(&handle).copied())
-            .is_none_or(|mask| (mask & crate::resources::VERTEX_STREAM_NT) != 0)
+        self.0.material_needs_normal_tangent(handle)
     }
 
     fn upload_mesh_prepacked(&self, handle: u64, mesh: owned::PrepackedMesh) {
@@ -2764,6 +2765,39 @@ SubShader {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn reinstall_reads_only_the_new_renderers_stream_masks() {
+        struct Publisher(MaterialStreamMasks);
+        impl Rendering for Publisher {
+            fn apply(&mut self, _: Upload) {}
+            fn execute(&mut self, _: CommandBatch) {}
+            fn shader_warmup(&mut self, _: ShaderWarmupRequest) -> Result<String, String> {
+                unreachable!()
+            }
+            fn material_stream_masks(&self) -> Option<MaterialStreamMasks> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        // Android can replace a device while keeping its direct-mode backend.
+        let backend = Backend::default();
+        backend.go_direct();
+        let old = MaterialStreamMasks::default();
+        let new = MaterialStreamMasks::default();
+        backend.install(Publisher(old.clone()));
+        old.write().unwrap().insert(7, 0);
+        assert!(!backend.material_needs_normal_tangent(7));
+        backend.install(Publisher(new.clone()));
+        assert!(backend.material_needs_normal_tangent(7));
+        new.write()
+            .unwrap()
+            .insert(7, crate::resources::VERTEX_STREAM_NT);
+        assert!(backend.material_needs_normal_tangent(7));
+        new.write().unwrap().insert(7, 0);
+        old.write().unwrap().clear();
+        assert!(!backend.material_needs_normal_tangent(7));
     }
 
     /// A stand-in renderer: what ran, in order, and on which thread; `ColorSpace(99)` panics.
