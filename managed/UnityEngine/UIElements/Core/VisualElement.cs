@@ -494,6 +494,8 @@ namespace UnityEngine.UIElements
             {
                 yogaNode.Config = UaLayout.DefaultConfig;
             }
+            // A handler can stop propagation or schedule the first item during detach.
+            uaScheduledItems?.SetScheduler((elementPanel as Panel)?.uaScheduler);
             styleInitialized = false;
             uaStyleDirty = true;
             uaStyleCascadeDirty = true;
@@ -1150,7 +1152,7 @@ namespace UnityEngine.UIElements
         IVisualElementScheduledItem IVisualElementScheduler.Execute(Action updateEvent) =>
             new UaScheduledItem(this, _ => updateEvent());
 
-        internal List<UaScheduledItem> uaScheduledItems;
+        internal UaElementSchedule uaScheduledItems;
     }
 
     public partial struct VisualElementStyleSheetSet : IEquatable<VisualElementStyleSheetSet>

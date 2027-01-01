@@ -1002,6 +1002,33 @@ namespace Unbound.UIElements
     using UnityEngine;
     using UnityEngine.UIElements;
 
+    /// <summary>One pair of panel callbacks per element. Only active items follow it between panels.</summary>
+    internal sealed class UaElementSchedule
+    {
+        readonly LinkedList<UaScheduledItem> m_Active = new();
+        UaScheduler m_Scheduler;
+
+        internal UaElementSchedule(VisualElement element)
+        {
+            m_Scheduler = (element.panel as Panel)?.uaScheduler;
+            element.RegisterCallback<AttachToPanelEvent>(_ => SetScheduler((element.panel as Panel)?.uaScheduler));
+            element.RegisterCallback<DetachFromPanelEvent>(_ => SetScheduler(null));
+        }
+
+        internal void SetScheduler(UaScheduler scheduler)
+        {
+            if (scheduler == m_Scheduler) return;
+            m_Scheduler = scheduler;
+            foreach (var item in m_Active) item.Schedule(scheduler);
+        }
+
+        internal void Activate(LinkedListNode<UaScheduledItem> node)
+        {
+            m_Active.AddLast(node);
+            node.Value.Schedule(m_Scheduler);
+        }
+    }
+
     /// <summary>A scheduled callback of an element: runs while the element is on a panel, after its
     /// delay, then every interval (once without one), until its stop condition or duration ends.</summary>
     internal sealed class UaScheduledItem : IVisualElementScheduledItem
@@ -1013,51 +1040,53 @@ namespace Unbound.UIElements
         internal long endTimeMs = -1;
         internal long lastMs;
         internal Func<bool> until;
-        internal bool active;
+        bool m_Repeating, m_HasRun;
+        readonly LinkedListNode<UaScheduledItem> m_ElementNode;
+        internal readonly LinkedListNode<UaScheduledItem> PanelNode;
 
         public VisualElement element { get; }
-        public bool isActive => active;
+        public bool isActive => m_ElementNode.List != null;
 
         internal UaScheduledItem(VisualElement element, Action<TimerState> callback)
         {
             this.element = element;
             m_Callback = callback;
-            element.RegisterCallback<AttachToPanelEvent>(_ => { if (active) Schedule(); });
-            element.RegisterCallback<DetachFromPanelEvent>(_ => Unschedule());
+            m_ElementNode = new(this);
+            PanelNode = new(this);
+            element.uaScheduledItems ??= new UaElementSchedule(element);
             Resume();
         }
 
-        UaScheduler Scheduler => (element.panel as Panel)?.uaScheduler;
-
-        void Schedule()
+        internal void Schedule(UaScheduler scheduler)
         {
-            startMs = Panel.TimeSinceStartupMs();
-            lastMs = startMs;
-            Scheduler?.Add(this);
+            PanelNode.List?.Remove(PanelNode);
+            if (scheduler == null) return;
+            ResetStart();
+            scheduler.Add(PanelNode);
         }
 
-        void Unschedule() => Scheduler?.Remove(this);
+        void ResetStart()
+        {
+            lastMs = startMs = Panel.TimeSinceStartupMs();
+            m_HasRun = false;
+        }
 
         public void Resume()
         {
-            if (active) return;
-            active = true;
-            if (element.panel != null) Schedule();
+            if (!isActive) element.uaScheduledItems.Activate(m_ElementNode);
         }
 
         public void Pause()
         {
-            if (!active) return;
-            active = false;
-            Unschedule();
+            m_ElementNode.List?.Remove(m_ElementNode);
+            Schedule(null);
         }
 
         public void ExecuteLater(long delayMs)
         {
-            if (!active) Resume();
+            Resume();
             this.delayMs = delayMs;
-            startMs = Panel.TimeSinceStartupMs();
-            lastMs = startMs;
+            ResetStart();
         }
 
         public IVisualElementScheduledItem StartingIn(long delayMs)
@@ -1068,12 +1097,14 @@ namespace Unbound.UIElements
 
         public IVisualElementScheduledItem Every(long intervalMs)
         {
+            m_Repeating = true;
             this.intervalMs = intervalMs;
             return this;
         }
 
         public IVisualElementScheduledItem Until(Func<bool> stopCondition)
         {
+            m_Repeating = true;
             until = stopCondition;
             return this;
         }
@@ -1084,66 +1115,47 @@ namespace Unbound.UIElements
             return this;
         }
 
-        /// <summary>Runs the item if it is due; whether it stays scheduled.</summary>
-        internal bool Tick(long now)
+        internal void Tick(long now)
         {
-            if (until != null && until())
-            {
-                active = false;
-                return false;
-            }
             if (endTimeMs >= 0 && now - startMs > delayMs + endTimeMs)
             {
-                active = false;
-                return false;
+                Pause();
+                return;
             }
-            if (now - startMs < delayMs) return true;
-            if (intervalMs > 0 && lastMs != startMs && now - lastMs < intervalMs) return true;
+            if (now - lastMs < (m_HasRun ? intervalMs : delayMs)) return;
             var state = new TimerState { start = lastMs, now = now };
             lastMs = now;
+            m_HasRun = true;
             m_Callback(state);
-            if (intervalMs <= 0 && endTimeMs < 0 && until == null)
-            {
-                active = false;
-                return false;
-            }
-            return active;
+            if (isActive && ((!m_Repeating && endTimeMs < 0) || until?.Invoke() == true)) Pause();
         }
     }
 
     internal sealed class UaScheduler
     {
-        readonly List<UaScheduledItem> m_Items = new List<UaScheduledItem>();
+        readonly LinkedList<UaScheduledItem> m_Items = new();
         readonly List<UaScheduledItem> m_Scratch = new List<UaScheduledItem>();
         bool m_Updating;
 
-        internal void Add(UaScheduledItem item)
+        internal void Add(LinkedListNode<UaScheduledItem> node)
         {
-            if (!m_Items.Contains(item)) m_Items.Add(item);
+            m_Items.AddLast(node);
+            m_Scratch.EnsureCapacity(m_Items.Count);
         }
-
-        internal void Remove(UaScheduledItem item) => m_Items.Remove(item);
 
         internal void UpdateScheduledEvents()
         {
-            if (m_Items.Count == 0) return;
-            long now = Panel.TimeSinceStartupMs();
-            if (m_Updating)
-            {
-                var snapshot = m_Items.ToArray();
-                for (int i = 0; i < snapshot.Length; i++)
-                    if (!snapshot[i].Tick(now)) m_Items.Remove(snapshot[i]);
-                return;
-            }
+            if (m_Updating || m_Items.Count == 0) return;
             m_Updating = true;
-            m_Scratch.Clear();
-            m_Scratch.AddRange(m_Items);
             try
             {
+                // Snapshot membership once, then recheck ownership at delivery. Pause followed
+                // by Resume can still run in this pass. New work waits (uitkanimclock).
+                foreach (var item in m_Items) m_Scratch.Add(item);
                 for (int i = 0; i < m_Scratch.Count; i++)
                 {
                     var item = m_Scratch[i];
-                    if (!item.Tick(now)) m_Items.Remove(item);
+                    if (item.PanelNode.List == m_Items) item.Tick(Panel.TimeSinceStartupMs());
                 }
             }
             finally
