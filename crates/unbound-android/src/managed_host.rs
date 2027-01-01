@@ -981,9 +981,10 @@ fn invoke_android_mallopt(option: std::ffi::c_int, value: std::ffi::c_int) -> bo
     unsafe { mallopt(option, value) != 0 }
 }
 
-/// Tunes the Android Bionic Scudo/jemalloc allocator at process startup (`M_DECAY_TIME = 1`)
-/// so transient native boot and scene-load spikes decay back to the OS promptly instead of
-/// remaining pinned in allocator page caches.
+/// Configures the Android Bionic Scudo/jemalloc allocator at process startup (`M_DECAY_TIME = 1`,
+/// the discrete delayed OS-release policy flag rather than immediate `0` or disabled `-1`), paired
+/// with explicit `M_PURGE` calls in [`purge_native_allocator`] on cache-trim / memory-pressure
+/// boundaries so transient native spikes are returned to the OS without stalling hot allocations.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn configure_native_allocator() {
     #[cfg(target_os = "android")]
@@ -4697,13 +4698,19 @@ fn resolve_gc_conserve_memory(override_val: Option<&str>) -> (u8, bool) {
 /// Precedence:
 /// 1. `UNBOUND_GC_HEAP_HARD_LIMIT_MB` (`1..=16384` MiB, or `"0"`/`"off"`/`"none"`/`"false"` to disable)
 /// 2. `UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT` (`1..=99` %, or `"0"`/`"off"`/`"none"`/`"false"` to disable)
-/// 3. Default: `System.GC.HeapHardLimit = min(15% RAM, 320 MiB)` when `system_memory_mb > 0`,
+/// 3. If `DOTNET_GCHeapHardLimitPercent` / `COMPlus_GCHeapHardLimitPercent` is set in the process
+///    environment (`dotnet_percent_env_set = true`), emit `System.GC.HeapHardLimitPercent = 15`
+///    instead of `System.GC.HeapHardLimit` so CoreCLR honors the explicit env percentage natively
+///    (in CoreCLR, `System.GC.HeapHardLimit` takes semantic precedence over
+///    `DOTNET_GCHeapHardLimitPercent`).
+/// 4. Default: `System.GC.HeapHardLimit = min(15% RAM, 320 MiB)` when `system_memory_mb > 0`,
 ///    else `System.GC.HeapHardLimitPercent = 15`.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn resolve_gc_heap_hard_limit(
     system_memory_mb: i32,
     mb_override: Option<&str>,
     percent_override: Option<&str>,
+    dotnet_percent_env_set: bool,
 ) -> (Option<(&'static str, String)>, bool, bool) {
     let mut invalid_mb = false;
     let mut invalid_pct = false;
@@ -4746,6 +4753,17 @@ fn resolve_gc_heap_hard_limit(
         }
     }
 
+    if dotnet_percent_env_set {
+        return (
+            Some((
+                "System.GC.HeapHardLimitPercent",
+                DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT.to_string(),
+            )),
+            invalid_mb,
+            invalid_pct,
+        );
+    }
+
     let default_prop = match compute_default_mobile_gc_heap_hard_limit_bytes(system_memory_mb) {
         Some(bytes) => ("System.GC.HeapHardLimit", bytes.to_string()),
         None => (
@@ -4759,9 +4777,10 @@ fn resolve_gc_heap_hard_limit(
 /// Builds the `(key, value)` runtime host configuration properties passed to `coreclr_initialize`
 /// on Android (`System.GC.HeapHardLimit`, `System.GC.HeapHardLimitPercent`, and
 /// `System.GC.ConserveMemory` use decimal notation per CoreCLR `configProperties` rules, while
-/// `DOTNET_GCHeapHardLimit`, `DOTNET_GCHeapHardLimitPercent`, and `DOTNET_GCConserveMemory`
-/// still take precedence natively if set).
+/// `DOTNET_GCHeapHardLimit`, `DOTNET_GCHeapHardLimitPercent` (when `dotnet_percent_env_set` is
+/// passed as true), and `DOTNET_GCConserveMemory` take precedence natively if set).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 fn build_coreclr_host_properties(
     tpa_str: String,
     managed_dir_str: &str,
@@ -4769,6 +4788,7 @@ fn build_coreclr_host_properties(
     system_memory_mb: i32,
     heap_hard_limit_mb_override: Option<&str>,
     heap_hard_limit_percent_override: Option<&str>,
+    dotnet_percent_env_set: bool,
     conserve_memory_override: Option<&str>,
 ) -> (Vec<(&'static str, String)>, bool, bool, bool) {
     let (heap_limit_prop, invalid_heap_mb_override, invalid_heap_pct_override) =
@@ -4776,6 +4796,7 @@ fn build_coreclr_host_properties(
             system_memory_mb,
             heap_hard_limit_mb_override,
             heap_hard_limit_percent_override,
+            dotnet_percent_env_set,
         );
     let (conserve_memory, invalid_conserve_override) =
         resolve_gc_conserve_memory(conserve_memory_override);
@@ -5465,6 +5486,12 @@ mod android_coreclr {
         let system_memory_mb = super::query_system_memory_mb();
         let heap_limit_mb_env = std::env::var("UNBOUND_GC_HEAP_HARD_LIMIT_MB").ok();
         let heap_limit_pct_env = std::env::var("UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT").ok();
+        let dotnet_pct_env_set = [
+            "DOTNET_GCHeapHardLimitPercent",
+            "COMPlus_GCHeapHardLimitPercent",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
         let conserve_mem_env = std::env::var("UNBOUND_GC_CONSERVE_MEMORY").ok();
         let (host_props, invalid_heap_mb, invalid_heap_pct, invalid_conserve_mem) =
             build_coreclr_host_properties(
@@ -5474,11 +5501,12 @@ mod android_coreclr {
                 system_memory_mb,
                 heap_limit_mb_env.as_deref(),
                 heap_limit_pct_env.as_deref(),
+                dotnet_pct_env_set,
                 conserve_mem_env.as_deref(),
             );
         if invalid_heap_mb {
             crate::android_log_warn(&format!(
-                "Unbound: ignoring invalid UNBOUND_GC_HEAP_HARD_LIMIT_MB={:?}; using default min({}% RAM, {} MiB)",
+                "Unbound: ignoring invalid UNBOUND_GC_HEAP_HARD_LIMIT_MB={:?}; falling back to percent override or default min({}% RAM, {} MiB)",
                 heap_limit_mb_env.as_deref().unwrap_or(""),
                 DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT,
                 DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_MAX_MB
@@ -8249,6 +8277,7 @@ no colon here
                 4096,
                 None,
                 None,
+                false,
                 None,
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8278,6 +8307,26 @@ no colon here
             None
         );
 
+        // When `DOTNET_GCHeapHardLimitPercent` / `COMPlus_GCHeapHardLimitPercent` is set in env
+        // and no UNBOUND_* override is set, emit `System.GC.HeapHardLimitPercent` (not
+        // `System.GC.HeapHardLimit`) so CoreCLR honors the env var natively.
+        let (dotnet_pct, invalid_mb, invalid_pct, invalid_conserve) = build_coreclr_host_properties(
+            "tpa".into(),
+            "/managed",
+            "/native".into(),
+            4096,
+            None,
+            None,
+            true,
+            None,
+        );
+        assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
+        assert_eq!(find_prop(&dotnet_pct, "System.GC.HeapHardLimit"), None);
+        assert_eq!(
+            find_prop(&dotnet_pct, "System.GC.HeapHardLimitPercent").as_deref(),
+            Some("15")
+        );
+
         // 2 GiB device: 15% of 2048 MiB (< 320 MiB cap).
         let (defaults_2g, invalid_mb, invalid_pct, invalid_conserve) =
             build_coreclr_host_properties(
@@ -8287,6 +8336,7 @@ no colon here
                 2048,
                 None,
                 None,
+                false,
                 None,
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8305,6 +8355,7 @@ no colon here
                 8192,
                 None,
                 None,
+                false,
                 None,
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8322,6 +8373,7 @@ no colon here
                 0,
                 None,
                 None,
+                false,
                 None,
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8342,6 +8394,7 @@ no colon here
             4096,
             Some(" 512 "),
             Some("40"),
+            false,
             Some(" 5 "),
         );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8367,6 +8420,7 @@ no colon here
             4096,
             None,
             Some(" 40 "),
+            false,
             Some(" 5 "),
         );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8385,6 +8439,7 @@ no colon here
                 4096,
                 None,
                 None,
+                false,
                 Some(valid),
             );
             assert!(!invalid_c);
@@ -8401,6 +8456,7 @@ no colon here
                 4096,
                 None,
                 None,
+                false,
                 Some(bad),
             );
             assert!(
@@ -8424,6 +8480,7 @@ no colon here
                     4096,
                     Some(disable),
                     None,
+                    false,
                     None,
                 );
             assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8445,6 +8502,7 @@ no colon here
                     4096,
                     None,
                     Some(disable),
+                    false,
                     None,
                 );
             assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8466,6 +8524,7 @@ no colon here
                     4096,
                     Some(bad),
                     None,
+                    false,
                     None,
                 );
             assert!(invalid_mb, "invalid MB value `{bad}` must flag warning");
@@ -8487,6 +8546,7 @@ no colon here
                     4096,
                     None,
                     Some(bad),
+                    false,
                     None,
                 );
             assert!(!invalid_mb);
@@ -8570,6 +8630,7 @@ no colon here
                 4096,
                 None,
                 None,
+                false,
                 None,
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8624,6 +8685,7 @@ no colon here
                 4096,
                 Some("256"),
                 None,
+                false,
                 Some("3"),
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8647,6 +8709,7 @@ no colon here
                 4096,
                 Some("off"),
                 None,
+                false,
                 Some("0"),
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
