@@ -9,6 +9,10 @@
 {"case":"update.t1166","t":1166,"scale":0.97399,"running":true,"opacity":0.17}
 {"case":"update.t1200","t":1200,"scale":1,"running":false,"opacity":0}
 {"case":"update.t1233","t":1233,"scale":1,"running":false,"opacity":0}
+{"case":"scheduler.t2000","paused":0,"resumed":1,"delayed":0,"nested":0,"moved":0,"self":1,"repeated":1,"until":1,"active":"False,False,True,True"}
+{"case":"scheduler.t2001","paused":0,"resumed":1,"delayed":0,"nested":1,"moved":1,"self":1,"repeated":2,"until":2,"active":"False,False,False,False"}
+{"case":"scheduler.t2010","paused":1,"resumed":2,"delayed":1,"nested":1,"moved":1,"self":1,"repeated":2,"until":2,"active":"False,False,False,False"}
+{"case":"scheduler.t2020","paused":1,"resumed":2,"delayed":1,"nested":1,"moved":1,"self":1,"repeated":2,"until":2,"active":"False,False,False,False"}
 {"case":"clock.captureFramerateFast","gameAtLeast195":true,"panelTracksWall":true,"scaleMatchesPanel":true,"scaleNotComplete":true}
 {"case":"clock.captureFramerateSlow","gameBelowDuration":true,"panelAtLeastDuration":true,"panelTracksWall":true,"scaleDone":true,"cssDone":true}
 {"case":"clock.timeScaleScaled","gameBelowDuration":true,"panelAtLeastDuration":true,"panelTracksWall":true,"scaleDone":true,"cssDone":true}

@@ -22,3 +22,18 @@ python3 tests/projects/uitkanimclock/run.py check
 - `update.*`: deterministic millisecond clock stepped solely via `Panel.UpdateAnimations()`,
   confirming it advances both `ValueAnimation<T>.Scale(1f, 200)` (after `display: None -> Flex`
   and `transform.scale = 0.1`) and CSS `opacity` transitions together.
+
+## Scheduling during a panel update
+
+The Unity 6000.0 [scheduler API](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/UIElements.IVisualElementScheduledItem.html)
+limits execution to attached elements and describes Pause, Resume and ExecuteLater. The
+[panel event manual](https://docs.unity3d.com/6000.0/Documentation/Manual/UIE-Panel-Events.html)
+places detach before removal and attach after insertion.
+
+The scheduler rows record individual observations in 6000.0.71f1 with a stepped panel clock.
+An earlier callback pauses one sibling, pauses then resumes another, delays a third and detaches
+a child. Only the resumed sibling runs in that pass. New work and the reattached child run on
+the next update. The delayed sibling waits 10 ms. A one-shot that calls ExecuteLater on itself
+finishes, and an externally retained one-shot can be resumed after completion. The active flags
+track the paused, self-delaying, repeating and detached items respectively. These observations
+do not establish a general ordering guarantee for unrelated callbacks.

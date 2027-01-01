@@ -83,6 +83,62 @@ public class UitkAnimClockProbe : MonoBehaviour
     {
         RecordClockDelegateAndFallback();
         RecordDeterministicUpdateAnimations();
+        RecordScheduler();
+    }
+
+    void RecordScheduler()
+    {
+        var saved = s_TimeSinceStartupProp.GetValue(null);
+        var root = m_Doc.rootVisualElement;
+        var panel = root.panel;
+        var update = panel.GetType().GetMethod("Update", F);
+        var group = new VisualElement();
+        var child = new VisualElement();
+        group.Add(child);
+        root.Add(group);
+        try
+        {
+            s_Clock = 2000;
+            s_TimeSinceStartupProp.SetValue(null, Delegate.CreateDelegate(s_TimeSinceStartupProp.PropertyType, typeof(UitkAnimClockProbe).GetMethod("Clock", F)));
+
+            int paused = 0, resumed = 0, delayed = 0, nested = 0, moved = 0, self = 0, repeated = 0, until = 0;
+            IVisualElementScheduledItem pause = null, resume = null, later = null, again = null, repeat = null;
+            group.schedule.Execute(() =>
+            {
+                pause.Pause();
+                resume.Pause();
+                resume.Resume();
+                later.ExecuteLater(10);
+                group.schedule.Execute(() => nested++);
+                child.RemoveFromHierarchy();
+            });
+            pause = group.schedule.Execute(() => paused++);
+            resume = group.schedule.Execute(() => resumed++);
+            later = group.schedule.Execute(() => delayed++);
+            again = group.schedule.Execute(() => { self++; again.ExecuteLater(10); });
+            repeat = group.schedule.Execute(() => { repeated++; if (repeated == 2) repeat.Pause(); }).Every(0);
+            group.schedule.Execute(() => until++).Until(() => until == 2);
+            var detached = child.schedule.Execute(() => moved++);
+
+            void Step(long t)
+            {
+                s_Clock = t;
+                update.Invoke(panel, null);
+                AddRow($"{{\"case\":\"scheduler.t{t}\",\"paused\":{paused},\"resumed\":{resumed},\"delayed\":{delayed},\"nested\":{nested},\"moved\":{moved},\"self\":{self},\"repeated\":{repeated},\"until\":{until},\"active\":\"{pause.isActive},{again.isActive},{repeat.isActive},{detached.isActive}\"}}");
+            }
+            Step(2000);
+            group.Add(child);
+            Step(2001);
+            pause.Resume();
+            resume.Resume();
+            Step(2010);
+            Step(2020);
+        }
+        finally
+        {
+            group.RemoveFromHierarchy();
+            s_TimeSinceStartupProp.SetValue(null, saved);
+        }
     }
 
     void RecordClockDelegateAndFallback()
