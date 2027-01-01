@@ -1,4 +1,4 @@
-use super::{EditorApp, SAVE_PREFAB_QUIT_LABEL, SAVE_SCENES_QUIT_LABEL};
+use super::EditorApp;
 use crate::{
     bridge::{NativeGuiCommand, NativeGuiRequest, NativeGuiResponse, RefreshFlags},
     imgui_stream::GuiStreamSnapshot,
@@ -526,24 +526,42 @@ impl EditorApp {
                 self.state.occlusion_state.show_portals = show_port;
                 self.state.occlusion_state.object_filter = filter;
             }
+            NativeGuiResponse::Documents { queued, result } => {
+                if matches!(queued.command, NativeGuiCommand::EditorExit { .. }) {
+                    self.state.exit_in_flight = false;
+                }
+                // A partially completed save must also refresh the visible dirty flags.
+                self.state.hierarchy_dirty = true;
+                self.state.assets_dirty = true;
+                self.state.inspector_dirty |= queued.refresh.inspector;
+                match result {
+                    Err(msg) => self.state.toast(format!("{}: {msg}", queued.label)),
+                    Ok(docs) if !docs.is_empty() => {
+                        self.state.document_prompt =
+                            Some(crate::state::DocumentPrompt { queued, docs });
+                    }
+                    Ok(_) => match queued.command {
+                        NativeGuiCommand::EditorExit { reopen_launcher } => {
+                            self.state.reopen_launcher_requested = reopen_launcher;
+                            self.state.quit_requested = true;
+                        }
+                        NativeGuiCommand::SceneSave { .. } => self.state.toast("Scene saved"),
+                        NativeGuiCommand::SceneSaveAll => self.state.toast("All scenes saved"),
+                        _ => {}
+                    },
+                }
+            }
             NativeGuiResponse::CommandApplied {
                 label,
                 refresh,
                 error,
             } => {
-                let is_quit_save =
-                    label == SAVE_PREFAB_QUIT_LABEL || label == SAVE_SCENES_QUIT_LABEL;
                 if let Some(msg) = error {
                     self.state.toast(format!("{label}: {msg}"));
-                    if is_quit_save && self.state.pending_quit_save_remaining > 0 {
-                        self.state.pending_quit_save_failed = true;
-                        self.state.pending_quit_save_remaining =
-                            self.state.pending_quit_save_remaining.saturating_sub(1);
-                        if self.state.pending_quit_save_remaining == 0 {
-                            self.state.pending_quit_save_failed = false;
-                        }
-                    }
                 } else {
+                    if label == "Save Prefab" {
+                        self.state.toast("Prefab saved");
+                    }
                     if refresh.hierarchy {
                         self.state.hierarchy_dirty = true;
                     }
@@ -575,16 +593,6 @@ impl EditorApp {
                         self.state.project_thumbnails.invalidate_path(&sel);
                         self.state.project_sub_assets.remove(&sel);
                         self.state.project_sub_assets_in_flight.remove(&sel);
-                    }
-                    if is_quit_save && self.state.pending_quit_save_remaining > 0 {
-                        self.state.pending_quit_save_remaining =
-                            self.state.pending_quit_save_remaining.saturating_sub(1);
-                        if self.state.pending_quit_save_remaining == 0 {
-                            if !self.state.pending_quit_save_failed {
-                                self.state.quit_requested = true;
-                            }
-                            self.state.pending_quit_save_failed = false;
-                        }
                     }
                 }
             }

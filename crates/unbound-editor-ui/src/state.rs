@@ -480,6 +480,7 @@ impl GameObjectNode {
 
 #[derive(Clone, Debug, Default)]
 pub struct SceneTree {
+    pub handle: i32,
     pub name: String,
     pub path: String,
     pub is_loaded: bool,
@@ -1607,7 +1608,8 @@ pub struct EditorState {
     pub status_toast: Option<(String, Instant)>,
     pub status_bg_progress: StatusBackgroundProgress,
     pub status_progress_popup_open: bool,
-    pub save_scene_as_modal: Option<String>,
+    pub document_prompt: Option<DocumentPrompt>,
+    pub exit_in_flight: bool,
     pub open_scene_modal_open: bool,
     pub open_scene_modal_search: String,
     pub save_layout_modal: Option<String>,
@@ -1619,14 +1621,33 @@ pub struct EditorState {
     pub pending_save_layout: bool,
     pub pending_reset_layout: bool,
     pub pending_dock_all_windows: bool,
-    pub pending_quit_confirm: bool,
-    pub pending_quit_save_remaining: u32,
-    pub pending_quit_save_failed: bool,
     pub reopen_launcher_requested: bool,
     pub quit_requested: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct DocumentPrompt {
+    pub queued: Box<crate::bridge::QueuedGuiCommand>,
+    pub docs: Vec<unbound_runtime::editor_gui_ffi::PendingDocument>,
+}
+
 impl EditorState {
+    pub(crate) fn request_exit(
+        &mut self,
+        bridge: &crate::bridge::EditorBridge,
+        reopen_launcher: bool,
+    ) {
+        if self.exit_in_flight || self.document_prompt.is_some() || self.quit_requested {
+            return;
+        }
+        self.exit_in_flight = true;
+        bridge.send_command(
+            crate::bridge::NativeGuiCommand::EditorExit { reopen_launcher },
+            "Exit Editor",
+            crate::bridge::RefreshFlags::NONE,
+        );
+    }
+
     pub fn new(initial_theme: ThemePreset) -> Self {
         let mut expanded_folders = HashSet::new();
         expanded_folders.insert("Assets".into());
@@ -1950,7 +1971,8 @@ impl EditorState {
             status_toast: None,
             status_bg_progress: StatusBackgroundProgress::default(),
             status_progress_popup_open: false,
-            save_scene_as_modal: None,
+            document_prompt: None,
+            exit_in_flight: false,
             open_scene_modal_open: false,
             open_scene_modal_search: String::new(),
             save_layout_modal: None,
@@ -1962,9 +1984,6 @@ impl EditorState {
             pending_save_layout: false,
             pending_reset_layout: false,
             pending_dock_all_windows: false,
-            pending_quit_confirm: false,
-            pending_quit_save_remaining: 0,
-            pending_quit_save_failed: false,
             reopen_launcher_requested: false,
             quit_requested: false,
         }

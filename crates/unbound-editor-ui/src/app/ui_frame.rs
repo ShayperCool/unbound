@@ -1,8 +1,8 @@
 use super::{
     EditorApp,
     modals::{
-        show_background_tasks_popup, show_open_scene_modal, show_prefab_unsaved_exit_modal,
-        show_quit_unsaved_confirm_modal, show_save_layout_modal, show_save_scene_as_modal,
+        show_background_tasks_popup, show_document_prompt, show_open_scene_modal,
+        show_prefab_unsaved_exit_modal, show_save_layout_modal,
     },
     tab_viewer::EditorTabViewer,
 };
@@ -53,8 +53,8 @@ impl EditorApp {
             || self.state.object_picker.is_some()
             || self.state.pending_children_confirm.is_some()
             || self.state.pending_prefab_stage_exit.is_some()
-            || self.state.pending_quit_confirm
-            || self.state.save_scene_as_modal.is_some()
+            || self.state.exit_in_flight
+            || self.state.document_prompt.is_some()
             || self.state.open_scene_modal_open
             || self.state.save_layout_modal.is_some()
             || self.state.status_progress_popup_open
@@ -171,8 +171,7 @@ impl EditorApp {
             );
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
             show_prefab_unsaved_exit_modal(&egui_ctx, &mut self.state, &self.bridge);
-            show_quit_unsaved_confirm_modal(&egui_ctx, &mut self.state, &self.bridge);
-            show_save_scene_as_modal(&egui_ctx, &mut self.state, &self.bridge);
+            show_document_prompt(&egui_ctx, &mut self.state, &self.bridge);
             show_open_scene_modal(&egui_ctx, &mut self.state, &self.bridge);
             show_save_layout_modal(&egui_ctx, &mut self.state);
             show_background_tasks_popup(&egui_ctx, &mut self.state);
@@ -273,8 +272,8 @@ impl EditorApp {
             || self.state.object_picker.is_some()
             || self.state.pending_children_confirm.is_some()
             || self.state.pending_prefab_stage_exit.is_some()
-            || self.state.pending_quit_confirm
-            || self.state.save_scene_as_modal.is_some()
+            || self.state.exit_in_flight
+            || self.state.document_prompt.is_some()
             || self.state.open_scene_modal_open
             || self.state.save_layout_modal.is_some()
             || self.state.project_create_modal.is_some()

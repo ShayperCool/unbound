@@ -424,7 +424,13 @@ pub(super) fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, V
                 .write_opt_str(path.as_deref());
             (GuiOpCode::SceneSave, w.finish())
         }
-        NativeGuiCommand::SceneSaveAll => (GuiOpCode::SceneSaveAll, Vec::new()),
+        NativeGuiCommand::SceneSaveAll => (GuiOpCode::SceneSaveAll, BinOpWriter::new().finish()),
+        NativeGuiCommand::EditorExit { .. } => (GuiOpCode::EditorExit, BinOpWriter::new().finish()),
+        NativeGuiCommand::SceneSaveAs => {
+            let mut w = BinOpWriter::new();
+            w.write_opt_str(None);
+            (GuiOpCode::SceneSaveAs, w.finish())
+        }
         NativeGuiCommand::GameObjectCreate {
             name,
             primitive,

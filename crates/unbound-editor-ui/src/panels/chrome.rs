@@ -89,7 +89,7 @@ pub fn show_menu_bar(
                         }
                         ui.separator();
                         if ui.button("Quit Unbound").clicked() {
-                            state.quit_requested = true;
+                            state.request_exit(bridge, false);
                             ui.close();
                         }
                     });
@@ -136,8 +136,7 @@ pub fn show_menu_bar(
                         ui.close();
                     }
                     if ui.button("Open Project / Hub...").clicked() {
-                        state.reopen_launcher_requested = true;
-                        state.quit_requested = true;
+                        state.request_exit(bridge, true);
                         ui.close();
                     }
                     ui.separator();
@@ -147,8 +146,7 @@ pub fn show_menu_bar(
                     }
                     if menu_item_shortcut(ui, "Save As...", hint(ShortcutAction::SaveSceneAs), true)
                     {
-                        state.save_scene_as_modal =
-                            Some(crate::app::default_save_scene_path(state));
+                        crate::app::request_save_as(bridge);
                         ui.close();
                     }
                     if ui.button("Save All").clicked() {
@@ -157,7 +155,6 @@ pub fn show_menu_bar(
                             "Save All Scenes",
                             RefreshFlags::new(true, false, false),
                         );
-                        state.toast("All scenes saved");
                         ui.close();
                     }
                     ui.separator();
@@ -174,7 +171,7 @@ pub fn show_menu_bar(
                     );
                     ui.separator();
                     if ui.button("Exit").clicked() {
-                        state.quit_requested = true;
+                        state.request_exit(bridge, false);
                         ui.close();
                     }
                 });

@@ -14,7 +14,46 @@ impl EditSession {
     /// Executes one strongly typed Editor GUI authoring command directly over CoreCLR binary FFI
     /// (`EditorGuiNativeBridge.ExecuteGuiOp`) — zero JSON serialization and zero `McpCommand`
     /// dispatch, sharing the single Undo/Redo stack and dirty tracking with external MCP.
-    pub(super) fn exec_native_gui_command(&mut self, queued: QueuedGuiCommand) {
+    pub(super) fn exec_native_gui_command(&mut self, mut queued: QueuedGuiCommand) {
+        if matches!(
+            queued.command,
+            NativeGuiCommand::SceneNew { .. }
+                | NativeGuiCommand::SceneOpen { .. }
+                | NativeGuiCommand::SceneClose { .. }
+                | NativeGuiCommand::SceneSave { .. }
+                | NativeGuiCommand::SceneSaveAll
+                | NativeGuiCommand::SceneSaveAs
+                | NativeGuiCommand::EditorExit { .. }
+        ) {
+            let (op, mut payload) = encode_native_gui_command(&queued.command);
+            if let Some(decision) = queued.decision.take() {
+                decision.append_to(&mut payload);
+            }
+            let result = self
+                .game
+                .editor_gui_ffi()
+                .and_then(|ffi| ffi.execute_document_op(op, &payload))
+                .map_err(|e| format!("{e:#}"));
+            if result.as_ref().is_ok_and(Vec::is_empty)
+                && matches!(
+                    queued.command,
+                    NativeGuiCommand::SceneNew { .. } | NativeGuiCommand::SceneOpen { .. }
+                )
+            {
+                self.gui_undo_group_open = false;
+            }
+            // Even an unsuccessful batch may have completed some writes.
+            self.sync_status_from_managed();
+            if let Some(bridge) = self.gui_bridge.as_ref() {
+                bridge.bump_mutation_revision();
+                bridge.bump_asset_revision();
+                bridge.push_native_response(NativeGuiResponse::Documents {
+                    queued: Box::new(queued),
+                    result,
+                });
+            }
+            return;
+        }
         let QueuedGuiCommand {
             command,
             label,
@@ -81,9 +120,7 @@ impl EditSession {
             NativeGuiCommand::UndoBeginGroup { .. } => self.gui_undo_group_open = true,
             NativeGuiCommand::UndoEndGroup { .. }
             | NativeGuiCommand::PlayEnter { .. }
-            | NativeGuiCommand::PlayStop
-            | NativeGuiCommand::SceneNew { .. }
-            | NativeGuiCommand::SceneOpen { .. } => self.gui_undo_group_open = false,
+            | NativeGuiCommand::PlayStop => self.gui_undo_group_open = false,
             _ => {}
         }
 
@@ -119,12 +156,7 @@ impl EditSession {
                 | NativeGuiCommand::PlayStop
                 | NativeGuiCommand::PlayPause
                 | NativeGuiCommand::PlayResume
-                | NativeGuiCommand::SceneNew { .. }
-                | NativeGuiCommand::SceneOpen { .. }
-                | NativeGuiCommand::SceneClose { .. }
                 | NativeGuiCommand::SceneSetActive { .. }
-                | NativeGuiCommand::SceneSave { .. }
-                | NativeGuiCommand::SceneSaveAll
                 | NativeGuiCommand::EditorSelectionSet { .. }
                 | NativeGuiCommand::Undo { .. }
                 | NativeGuiCommand::Redo { .. }

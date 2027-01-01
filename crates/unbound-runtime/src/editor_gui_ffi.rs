@@ -102,6 +102,8 @@ pub enum GuiOpCode {
     SceneSetActive = 43,
     SceneSave = 44,
     SceneSaveAll = 45,
+    EditorExit = 46,
+    SceneSaveAs = 47,
 
     // GameObjects / Transform / Components / Properties / UI (50..69)
     GameObjectCreate = 50,
@@ -673,6 +675,71 @@ pub enum NativeOpResponse {
     Err { code: String, message: String },
 }
 
+/// A document awaiting a save path or an explicit decision. The identity, revision
+/// and original path must still match when the command is resubmitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDocument {
+    pub handle: i32,
+    pub revision: i32,
+    pub path: String,
+    pub destination: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocumentDecision {
+    Save(Vec<PendingDocument>),
+    Discard(Vec<PendingDocument>),
+}
+
+impl DocumentDecision {
+    pub fn append_to(&self, payload: &mut Vec<u8>) {
+        let (tag, docs) = match self {
+            Self::Save(docs) => (1, docs),
+            Self::Discard(docs) => (2, docs),
+        };
+        payload.push(tag);
+        payload.extend_from_slice(&(docs.len() as u32).to_le_bytes());
+        for doc in docs {
+            payload.extend_from_slice(&doc.handle.to_le_bytes());
+            payload.extend_from_slice(&doc.revision.to_le_bytes());
+            write_bin_str(payload, &doc.path);
+            write_bin_str(payload, &doc.destination);
+        }
+    }
+}
+
+/// Empty means complete. A missing or malformed acknowledgement must never permit exit.
+fn decode_document_response(bytes: &[u8]) -> Result<Vec<PendingDocument>> {
+    let mut r = BinReader::new(bytes);
+    if r.read_u32()? != MAGIC_OP_RESP {
+        bail!("invalid document response");
+    }
+    let mut docs = Vec::new();
+    match r.read_u8()? {
+        0 if r.read_u8()? == 0 => {}
+        1 => bail!("[{}] {}", r.read_str()?, r.read_str()?),
+        2 => {
+            let count = r.read_u32()?;
+            if count == 0 {
+                bail!("empty document prompt");
+            }
+            for _ in 0..count {
+                docs.push(PendingDocument {
+                    handle: r.read_i32()?,
+                    revision: r.read_i32()?,
+                    path: r.read_str()?,
+                    destination: r.read_str()?,
+                });
+            }
+        }
+        _ => bail!("unexpected document response"),
+    }
+    if r.pos != bytes.len() {
+        bail!("trailing bytes in document response");
+    }
+    Ok(docs)
+}
+
 /// Single breadcrumb in the stage navigation trail (`MainStage > Prefab > Nested`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeStageBreadcrumb {
@@ -851,6 +918,7 @@ pub struct NativeGameObjectNode {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeSceneTree {
+    pub handle: i32,
     pub name: String,
     pub path: String,
     pub is_loaded: bool,
@@ -1386,6 +1454,23 @@ impl EditorGuiFfi {
     }
 
     pub fn execute_op(&self, op: GuiOpCode, req_bytes: &[u8]) -> Result<NativeOpResponse> {
+        self.execute_binary(op, req_bytes, decode_op_response)
+    }
+
+    pub fn execute_document_op(
+        &self,
+        op: GuiOpCode,
+        req_bytes: &[u8],
+    ) -> Result<Vec<PendingDocument>> {
+        self.execute_binary(op, req_bytes, decode_document_response)
+    }
+
+    fn execute_binary<T>(
+        &self,
+        op: GuiOpCode,
+        req_bytes: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
         let mut ptr = std::ptr::null_mut();
         let mut len = 0i32;
         let req_ptr = if req_bytes.is_empty() {
@@ -1408,7 +1493,7 @@ impl EditorGuiFfi {
             }
             bail!("EditorGuiNativeBridge.ExecuteGuiOp({op:?}) returned {rc}");
         }
-        self.take_buffer(ptr, len, decode_op_response)
+        self.take_buffer(ptr, len, decode)
     }
 
     /// Reads the Editor `[MenuItem]` catalog with parsed binary shortcut chords (`UBR1\0` + `UBM1`,
@@ -1654,6 +1739,7 @@ pub fn decode_hierarchy(bytes: &[u8]) -> Result<Vec<NativeSceneTree>> {
             roots.push(decode_go_node(&mut r, session_gen, &strings, "", 0, is_v2)?);
         }
         scenes.push(NativeSceneTree {
+            handle: 0,
             name,
             path,
             is_loaded: (s_flags & 1) != 0,
@@ -1664,6 +1750,12 @@ pub fn decode_hierarchy(bytes: &[u8]) -> Result<Vec<NativeSceneTree>> {
             picking_enabled,
             roots,
         });
+    }
+    // Older hierarchy payloads end at the last root.
+    if r.pos < bytes.len() {
+        for scene in &mut scenes {
+            scene.handle = r.read_i32()?;
+        }
     }
     Ok(scenes)
 }
@@ -3226,5 +3318,31 @@ mod tests {
             err.to_string().contains("vertex count"),
             "unexpected error: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod document_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn document_prompt_round_trip_and_invalid_acknowledgements() {
+        let doc = PendingDocument {
+            handle: 14,
+            revision: 32,
+            path: String::new(),
+            destination: "Assets/Scene 2.unity".into(),
+        };
+        let mut bytes = MAGIC_OP_RESP.to_le_bytes().to_vec();
+        DocumentDecision::Discard(vec![doc.clone()]).append_to(&mut bytes);
+        assert_eq!(decode_document_response(&bytes).unwrap(), [doc]);
+        for n in 0..bytes.len() {
+            assert!(decode_document_response(&bytes[..n]).is_err());
+        }
+        bytes.truncate(4);
+        bytes.extend([0, 0]);
+        assert!(decode_document_response(&bytes).unwrap().is_empty());
+        bytes.push(1);
+        assert!(decode_document_response(&bytes).is_err());
     }
 }

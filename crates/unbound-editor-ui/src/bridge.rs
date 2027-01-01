@@ -328,6 +328,10 @@ pub enum NativeGuiCommand {
         path: Option<String>,
     },
     SceneSaveAll,
+    SceneSaveAs,
+    EditorExit {
+        reopen_launcher: bool,
+    },
 
     // GameObjects / Transform / Components / Properties / UI
     GameObjectCreate {
@@ -694,6 +698,8 @@ impl NativeGuiCommand {
             Self::SceneSetActive { .. } => "scene_set_active",
             Self::SceneSave { .. } => "scene_save",
             Self::SceneSaveAll => "scene_save_all",
+            Self::SceneSaveAs => "scene_save_as",
+            Self::EditorExit { .. } => "editor_exit",
             Self::GameObjectCreate { .. } => "gameobject_create",
             Self::GameObjectDuplicate { .. } => "gameobject_duplicate",
             Self::GameObjectDelete { .. } => "gameobject_delete",
@@ -768,6 +774,7 @@ impl NativeGuiCommand {
 /// One queued typed GUI command executed on the main thread by `EditSession` over binary FFI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueuedGuiCommand {
+    pub decision: Option<unbound_runtime::editor_gui_ffi::DocumentDecision>,
     pub command: NativeGuiCommand,
     pub label: String,
     pub refresh: RefreshFlags,
@@ -780,6 +787,10 @@ pub struct QueuedGuiCommand {
 /// Strongly typed native-FFI response returned directly to `EditorApp` (zero JSON / zero `ToolOutput`).
 #[derive(Clone, Debug)]
 pub enum NativeGuiResponse {
+    Documents {
+        queued: Box<QueuedGuiCommand>,
+        result: Result<Vec<unbound_runtime::editor_gui_ffi::PendingDocument>, String>,
+    },
     Hierarchy {
         scenes: Vec<SceneTree>,
         elapsed: Duration,
@@ -1086,12 +1097,20 @@ impl EditorBridge {
             .unwrap_or_else(|e| e.into_inner());
         let selection_seq = self.next_selection_seq(&command);
         q.push_back(QueuedGuiCommand {
+            decision: None,
             command,
             label: label.into(),
             refresh,
             coalesce_key: None,
             selection_seq,
         });
+    }
+
+    pub(crate) fn confirm_documents(&self, queued: QueuedGuiCommand) {
+        self.pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(queued);
     }
 
     /// Enqueues a coalesced typed GUI command, replacing any un-popped command with the same
@@ -1128,6 +1147,7 @@ impl EditorBridge {
             }
         }
         q.push_back(QueuedGuiCommand {
+            decision: None,
             command,
             label: label.into(),
             refresh,

@@ -147,15 +147,9 @@ impl EditorOverlay for EditorApp {
     }
 
     fn on_main_close_requested(&mut self) -> bool {
-        if self.state.pending_quit_save_remaining > 0 {
-            false
-        } else if self.has_unsaved_changes() {
-            self.state.pending_quit_confirm = true;
-            self.play_ui_cache_dirty = true;
-            false
-        } else {
-            true
-        }
+        self.state.request_exit(&self.bridge, false);
+        self.play_ui_cache_dirty = true;
+        false
     }
 
     fn update_monitors(&mut self, monitors: &[MonitorWorkArea]) {
@@ -533,14 +527,13 @@ impl EditorOverlay for EditorApp {
             || self.state.pending_save_layout
             || self.state.pending_reset_layout
             || self.state.pending_dock_all_windows
-            || self.state.pending_quit_confirm
-            || self.state.pending_quit_save_remaining > 0
+            || self.state.exit_in_flight
             || self.state.quick_search_open
             || self.state.add_component_open
             || self.state.object_picker.is_some()
             || self.state.pending_children_confirm.is_some()
             || self.state.pending_prefab_stage_exit.is_some()
-            || self.state.save_scene_as_modal.is_some()
+            || self.state.document_prompt.is_some()
             || self.state.open_scene_modal_open
             || self.state.save_layout_modal.is_some()
             || self.state.project_create_modal.is_some();

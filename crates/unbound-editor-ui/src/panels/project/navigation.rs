@@ -114,7 +114,7 @@ pub(super) fn project_arrow_nav_allowed(state: &EditorState, renaming: bool) -> 
         || state.object_picker.is_some()
         || state.pending_children_confirm.is_some()
         || state.pending_prefab_stage_exit.is_some()
-        || state.save_scene_as_modal.is_some()
+        || state.document_prompt.is_some()
         || state.open_scene_modal_open
         || state.save_layout_modal.is_some();
     let game_owns_input = state.status.is_playing && state.game_viewport_focused;

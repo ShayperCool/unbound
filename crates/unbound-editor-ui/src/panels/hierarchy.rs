@@ -345,7 +345,6 @@ enum HierarchyAction {
     },
     SaveScene {
         scene_ref: String,
-        has_path: bool,
     },
     SetActiveScene(String),
     CloseScene {
@@ -731,7 +730,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     || state.object_picker.is_some()
                     || state.pending_children_confirm.is_some()
                     || state.pending_prefab_stage_exit.is_some()
-                    || state.save_scene_as_modal.is_some()
+                    || state.document_prompt.is_some()
                     || state.open_scene_modal_open
                     || state.save_layout_modal.is_some();
                 let game_owns_input = state.status.is_playing && state.game_viewport_focused;
@@ -857,7 +856,6 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                     if ui.button("Save Scene").clicked() {
                                         ctx_tree.actions.push(HierarchyAction::SaveScene {
                                             scene_ref: sref.clone(),
-                                            has_path: !scene.path.is_empty(),
                                         });
                                         ui.close();
                                     }
@@ -2746,32 +2744,15 @@ fn apply_action(
                 RefreshFlags::new(true, true, false),
             );
         }
-        HierarchyAction::SaveScene {
-            scene_ref,
-            has_path,
-        } => {
-            if has_path {
-                bridge.send_command(
-                    NativeGuiCommand::SceneSave {
-                        scene: Some(scene_ref),
-                        path: None,
-                    },
-                    "Save Scene",
-                    RefreshFlags::new(true, false, false),
-                );
-                state.toast("Scene saved");
-            } else {
-                let fallback = format!("Assets/{}.unity", sanitize_filename(&scene_ref));
-                bridge.send_command(
-                    NativeGuiCommand::SceneSave {
-                        scene: Some(scene_ref),
-                        path: Some(fallback.clone()),
-                    },
-                    "Save Scene",
-                    RefreshFlags::new(true, false, true),
-                );
-                state.toast(format!("Saved scene to {fallback}"));
-            }
+        HierarchyAction::SaveScene { scene_ref } => {
+            bridge.send_command(
+                NativeGuiCommand::SceneSave {
+                    scene: Some(scene_ref),
+                    path: None,
+                },
+                "Save Scene",
+                RefreshFlags::new(true, false, true),
+            );
         }
         HierarchyAction::SetActiveScene(scene_ref) => {
             bridge.send_command(
@@ -2830,7 +2811,9 @@ fn dim_color(c: Color32) -> Color32 {
 }
 
 fn scene_ref(scene: &SceneTree) -> String {
-    if !scene.path.is_empty() {
+    if scene.handle != 0 {
+        format!("scene:{}", scene.handle)
+    } else if !scene.path.is_empty() {
         scene.path.clone()
     } else {
         scene.name.clone()
@@ -3037,6 +3020,32 @@ mod tests {
             children,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn document_prompt_hierarchy_save_uses_handle_without_guessing_a_path() {
+        let scene = SceneTree {
+            handle: 48,
+            ..Default::default()
+        };
+        let bridge = EditorBridge::new(Default::default());
+        let mut state = EditorState::new(crate::ThemePreset::Noir);
+        apply_action(
+            HierarchyAction::SaveScene {
+                scene_ref: scene_ref(&scene),
+            },
+            &mut state,
+            &bridge,
+            &[],
+        );
+        assert_eq!(
+            bridge.pop_native_command().unwrap().command,
+            NativeGuiCommand::SceneSave {
+                scene: Some("scene:48".into()),
+                path: None,
+            }
+        );
+        assert!(state.status_toast.is_none());
     }
 
     #[test]

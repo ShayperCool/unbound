@@ -3482,14 +3482,29 @@ fn secondary_close_docks_core_tabs_and_main_close_respects_unsaved_changes() {
         "closing secondary CustomWindow must send CustomWindowClose"
     );
 
-    // Closing main window with clean scene proceeds immediately.
-    assert!(app.on_main_close_requested());
-    assert!(!app.state.pending_quit_confirm);
+    // A clean hierarchy can hide dirty documents. Only a successful session check may exit.
+    assert!(!app.on_main_close_requested());
+    assert!(!app.state.quit_requested);
+    let queued = bridge.pop_native_command().unwrap();
+    assert!(matches!(
+        queued.command,
+        NativeGuiCommand::EditorExit { .. }
+    ));
+    app.apply_native_response(NativeGuiResponse::Documents {
+        queued: Box::new(queued),
+        result: Ok(vec![]),
+    });
+    assert!(app.state.quit_requested);
+    app.state.quit_requested = false;
 
-    // Closing main window with a dirty scene intercepts close and opens the Unsaved Changes modal.
     app.state.scenes[0].is_dirty = true;
     assert!(!app.on_main_close_requested());
-    assert!(app.state.pending_quit_confirm);
+    let queued = bridge.pop_native_command().unwrap();
+    app.apply_native_response(NativeGuiResponse::Documents {
+        queued: Box::new(queued),
+        result: Ok(vec![pending_document(42, "Assets/Scenes/DemoScene.unity")]),
+    });
+    assert!(app.state.document_prompt.is_some());
     let modal_out = stable_frame(&mut app);
     let modal_texts = collect_shape_texts(&modal_out);
     assert!(
@@ -3611,46 +3626,125 @@ fn multi_window_review_regressions_maximize_open_fail_blit_step_and_save_quit() 
         "minimizing secondary Scene window (0x0) must clear stale hover and rect"
     );
 
-    // 6. P2-5: Save & Quit waits for CommandApplied and only quits when save succeeds.
-    app.state.quit_requested = false;
-    app.state.pending_quit_save_remaining = 1;
-    app.state.pending_quit_save_failed = false;
-    assert!(
-        !app.on_main_close_requested(),
-        "in-flight Save & Quit must intercept duplicate close requests"
-    );
-    app.apply_native_response(crate::bridge::NativeGuiResponse::CommandApplied {
-        label: SAVE_SCENES_QUIT_LABEL.into(),
-        refresh: crate::bridge::RefreshFlags::NONE,
-        error: Some("disk full".into()),
-    });
-    assert!(
-        !app.state.quit_requested,
-        "failed Save & Quit must keep the Editor open"
-    );
-    assert_eq!(app.state.pending_quit_save_remaining, 0);
+    // A single session acknowledgement covers every stage and scene in the batch.
+    let bridge = app.bridge.clone();
+    while bridge.pop_native_command().is_some() {}
+    for fail in [true, false] {
+        assert!(!app.on_main_close_requested());
+        let queued = bridge.pop_native_command().unwrap();
+        let docs = vec![
+            pending_document(11, "Assets/Hidden.prefab"),
+            pending_document(14, "Assets/Main.unity"),
+        ];
+        app.apply_native_response(NativeGuiResponse::Documents {
+            queued: Box::new(queued),
+            result: Ok(docs.clone()),
+        });
+        assert!(!app.state.quit_requested);
+        modals::submit_documents(&mut app.state, &bridge, true);
+        assert!(
+            !app.on_main_close_requested(),
+            "duplicate close during save"
+        );
+        let queued = bridge.pop_native_command().unwrap();
+        assert!(bridge.pop_native_command().is_none());
+        assert_eq!(
+            queued.decision,
+            Some(unbound_runtime::editor_gui_ffi::DocumentDecision::Save(
+                docs
+            ))
+        );
+        assert!(
+            !app.state.quit_requested,
+            "must wait for the complete batch"
+        );
+        app.apply_native_response(NativeGuiResponse::Documents {
+            queued: Box::new(queued),
+            result: if fail {
+                Err("disk full".into())
+            } else {
+                Ok(vec![])
+            },
+        });
+        assert_eq!(app.state.quit_requested, !fail);
+        assert!(!app.state.exit_in_flight);
+    }
+}
 
-    // Successful Save & Quit sets quit_requested = true after all pending saves complete.
-    app.state.pending_quit_save_remaining = 2;
-    app.state.pending_quit_save_failed = false;
-    app.apply_native_response(crate::bridge::NativeGuiResponse::CommandApplied {
-        label: SAVE_PREFAB_QUIT_LABEL.into(),
-        refresh: crate::bridge::RefreshFlags::NONE,
-        error: None,
+fn pending_document(handle: i32, path: &str) -> unbound_runtime::editor_gui_ffi::PendingDocument {
+    unbound_runtime::editor_gui_ffi::PendingDocument {
+        handle,
+        revision: 5,
+        path: path.into(),
+        destination: if path.is_empty() {
+            "Assets/NewScene.unity".into()
+        } else {
+            path.into()
+        },
+    }
+}
+
+#[test]
+fn document_prompt_preserves_source_and_waits_for_save_acknowledgement() {
+    let mut app = fixture();
+    let bridge = app.bridge.clone();
+    while bridge.pop_native_command().is_some() {}
+    app.state.status_toast = None;
+    request_save_as(&bridge);
+    let queued = bridge.pop_native_command().unwrap();
+    app.apply_native_response(NativeGuiResponse::Documents {
+        queued: Box::new(queued),
+        result: Ok(vec![pending_document(42, "")]),
     });
+    let modal = stable_frame(&mut app);
     assert!(
-        !app.state.quit_requested,
-        "must wait for second save command"
+        collect_shape_texts(&modal)
+            .iter()
+            .any(|text| text == "Save Scene As")
     );
-    app.apply_native_response(crate::bridge::NativeGuiResponse::CommandApplied {
-        label: SAVE_SCENES_QUIT_LABEL.into(),
-        refresh: crate::bridge::RefreshFlags::NONE,
-        error: None,
+    assert!(app.state.status_toast.is_none());
+    app.state.document_prompt.as_mut().unwrap().docs[0].destination = "Choice".into();
+    modals::submit_documents(&mut app.state, &bridge, true);
+    let queued = bridge.pop_native_command().unwrap();
+    assert_eq!(
+        queued.command,
+        NativeGuiCommand::SceneSave {
+            scene: Some("scene:42".into()),
+            path: Some("Assets/Choice.unity".into())
+        }
+    );
+    assert!(app.state.status_toast.is_none());
+    app.apply_native_response(NativeGuiResponse::Documents {
+        queued: Box::new(queued),
+        result: Ok(vec![]),
     });
-    assert!(
-        app.state.quit_requested,
-        "successful Save & Quit must set quit_requested once all saves complete"
-    );
+    assert_eq!(app.state.status_toast.unwrap().0, "Scene saved");
+}
+
+#[test]
+fn document_prompt_cancel_from_hub_preserves_session() {
+    let mut app = fixture();
+    let bridge = app.bridge.clone();
+    while bridge.pop_native_command().is_some() {}
+    app.state.request_exit(&bridge, true);
+    let queued = bridge.pop_native_command().unwrap();
+    app.apply_native_response(NativeGuiResponse::Documents {
+        queued: Box::new(queued),
+        result: Ok(vec![pending_document(11, "Assets/Hidden.prefab")]),
+    });
+    let _ = stable_frame(&mut app);
+    let mut input = egui::RawInput::default();
+    input.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = app.ui_frame(input);
+    assert!(app.state.document_prompt.is_none());
+    assert!(!app.state.quit_requested && !app.state.reopen_launcher_requested);
+    assert!(bridge.pop_native_command().is_none());
 }
 
 fn seed_core_windows(app: &mut EditorApp) {

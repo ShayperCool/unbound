@@ -475,10 +475,10 @@ impl EditorApp {
         let modal_blocking = self.state.quick_search_open
             || self.state.add_component_open
             || self.state.object_picker.is_some()
-            || self.state.save_scene_as_modal.is_some()
+            || self.state.document_prompt.is_some()
             || self.state.open_scene_modal_open
             || self.state.save_layout_modal.is_some()
-            || self.state.pending_quit_confirm
+            || self.state.exit_in_flight
             || self.prewarm_modal.should_display();
 
         let scene_dragging = self.state.active_viewport_kind == ActiveViewportKind::Scene

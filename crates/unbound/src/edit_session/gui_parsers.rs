@@ -741,6 +741,7 @@ pub(super) fn convert_native_scene(
     s: unbound_runtime::editor_gui_ffi::NativeSceneTree,
 ) -> SceneTree {
     SceneTree {
+        handle: s.handle,
         name: s.name,
         path: s.path,
         is_loaded: s.is_loaded,

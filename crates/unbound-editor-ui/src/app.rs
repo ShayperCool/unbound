@@ -10,9 +10,8 @@ mod tab_viewer;
 mod ui_frame;
 
 pub(crate) use actions::{
-    default_save_scene_path, request_prefab_stage_exit, trigger_align_with_view,
-    trigger_deselect_all, trigger_move_to_view, trigger_save_active_stage,
-    trigger_select_all_hierarchy,
+    request_prefab_stage_exit, request_save_as, trigger_align_with_view, trigger_deselect_all,
+    trigger_move_to_view, trigger_save_active_stage, trigger_select_all_hierarchy,
 };
 pub(crate) use render::{
     can_populate_play_ui_cache, can_reuse_play_ui_cache, compute_viewport_routing_rect,
@@ -52,9 +51,6 @@ use std::{
     time::{Duration, Instant},
 };
 use unbound_app::overlay::MonitorWorkArea;
-
-const SAVE_PREFAB_QUIT_LABEL: &str = "Save Prefab Stage (Quit)";
-const SAVE_SCENES_QUIT_LABEL: &str = "Save All Scenes (Quit)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlayUiCacheKey {
@@ -393,11 +389,6 @@ impl EditorApp {
             self.layout.dock_all_secondary_windows();
             self.state.toast("Docked all pop-out windows");
         }
-    }
-
-    fn has_unsaved_changes(&self) -> bool {
-        self.state.scenes.iter().any(|s| s.is_dirty)
-            || (self.state.status.prefab_stage_dirty && !self.state.status.prefab_stage_read_only)
     }
 }
 

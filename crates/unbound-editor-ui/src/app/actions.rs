@@ -199,7 +199,7 @@ impl EditorApp {
                     trigger_save_active_stage(&mut self.state, &self.bridge);
                 }
                 ShortcutAction::SaveSceneAs => {
-                    self.state.save_scene_as_modal = Some(default_save_scene_path(&self.state));
+                    request_save_as(&self.bridge);
                 }
                 ShortcutAction::NewScene => {
                     self.bridge.send_command(
@@ -251,7 +251,7 @@ impl EditorApp {
                         || self.state.object_picker.is_some()
                         || self.state.pending_children_confirm.is_some()
                         || self.state.pending_prefab_stage_exit.is_some()
-                        || self.state.save_scene_as_modal.is_some()
+                        || self.state.document_prompt.is_some()
                         || self.state.open_scene_modal_open
                         || self.state.save_layout_modal.is_some()
                         || self.state.status_progress_popup_open
@@ -611,7 +611,6 @@ pub(crate) fn trigger_save_active_stage(state: &mut EditorState, bridge: &Editor
                 "Save Prefab",
                 RefreshFlags::new(true, true, true),
             );
-            state.toast("Prefab saved");
         }
     } else {
         bridge.send_command(
@@ -619,31 +618,15 @@ pub(crate) fn trigger_save_active_stage(state: &mut EditorState, bridge: &Editor
             "Save Scene",
             RefreshFlags::new(true, false, false),
         );
-        state.toast("Scene saved");
     }
 }
 
-pub(crate) fn default_save_scene_path(state: &EditorState) -> String {
-    if let Some(active) = state
-        .scenes
-        .iter()
-        .find(|s| s.is_active && !s.path.is_empty())
-    {
-        active.path.clone()
-    } else if let Some(first) = state.scenes.first() {
-        if !first.path.is_empty() {
-            first.path.clone()
-        } else {
-            let name = if first.name.is_empty() {
-                "NewScene"
-            } else {
-                first.name.as_str()
-            };
-            format!("Assets/Scenes/{name}.unity")
-        }
-    } else {
-        "Assets/Scenes/NewScene.unity".into()
-    }
+pub(crate) fn request_save_as(bridge: &EditorBridge) {
+    bridge.send_command(
+        NativeGuiCommand::SceneSaveAs,
+        "Save Scene As",
+        RefreshFlags::new(true, false, true),
+    );
 }
 
 pub(crate) fn trigger_align_with_view(state: &mut EditorState, bridge: &EditorBridge) {
