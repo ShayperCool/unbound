@@ -1176,23 +1176,39 @@ impl UnityRenderer {
     /// Drains queued GLES uploads so bulk startup/scene texture loads release CPU pixel buffers
     /// promptly without waiting for `EndFrame`. On Android/wasm32 GLES when no render pass is
     /// pending, also commits `wgpu_core`'s `PendingWrites` staging buffers via an empty queue
-    /// submit inside the pinned EGL context so load bursts do not spike transient CPU RAM.
+    /// submit inside the pinned EGL context; on Android (`GlFenceBehavior::Normal`), waits on
+    /// the submission fence at this coarser `UPLOAD_STAGING_FLUSH_BYTES` boundary so
+    /// `LifetimeTracker::active` staging buffers are actually reclaimed to bound Peak PSS.
     pub(crate) fn flush_upload_staging(&mut self) {
         let should_flush_idle =
             cfg!(any(target_arch = "wasm32", target_os = "android")) && self.gpu.is_gles;
-        if self.batch.pending_gles_uploads.is_empty() {
-            if should_flush_idle && !self.has_pending_work() {
-                let device = self.gpu.device.clone();
-                crate::gl_interop::deferring_forgets(|| {
-                    device.with_gles_context_pinned(|| {
-                        self.gpu.queue.submit(std::iter::empty());
-                    })
-                });
-            }
+        let wait_for_reclaim = cfg!(target_os = "android") && self.gpu.is_gles;
+        if self.batch.pending_gles_uploads.is_empty() && !should_flush_idle {
             return;
         }
         let perf_t0 = crate::stage_profile::is_enabled().then(Instant::now);
-        self.drain_pending_gles_uploads_with_policy(should_flush_idle, should_flush_idle);
+        if self.batch.pending_gles_uploads.is_empty() {
+            if !self.has_pending_work() {
+                let device = self.gpu.device.clone();
+                crate::gl_interop::deferring_forgets(|| {
+                    device.with_gles_context_pinned(|| {
+                        let idx = self.gpu.queue.submit(std::iter::empty());
+                        if wait_for_reclaim {
+                            let _ = self.gpu.device.poll(wgpu::PollType::Wait {
+                                submission_index: Some(idx),
+                                timeout: None,
+                            });
+                        }
+                    })
+                });
+            }
+        } else {
+            self.drain_pending_gles_uploads_with_policy(
+                should_flush_idle,
+                should_flush_idle,
+                wait_for_reclaim,
+            );
+        }
         if let Some(t0) = perf_t0 {
             self.frame.perf.upload_us += t0.elapsed().as_micros() as u64;
         }
@@ -1384,6 +1400,7 @@ impl UnityRenderer {
         self.drain_pending_gles_uploads_in_pin_with_policy(
             false,
             false,
+            false,
             Self::GLES_IDLE_PENDING_WRITES_FLUSH_BYTES,
         );
     }
@@ -1392,10 +1409,13 @@ impl UnityRenderer {
     /// optionally flushing `wgpu_core`'s `PendingWrites` staging memory via
     /// `queue.submit(std::iter::empty())` during idle bulk load bursts (`!self.has_pending_work()`)
     /// so Android/wasm32 scene loads do not spike CPU RAM before the first `EndFrame`.
+    /// When `wait_for_reclaim` is true and at least one idle submit occurs, waits on the final
+    /// submission fence so `LifetimeTracker::active` staging buffers are reclaimed immediately.
     pub(super) fn drain_pending_gles_uploads_in_pin_with_policy(
         &mut self,
         allow_idle_flush: bool,
         flush_remainder: bool,
+        wait_for_reclaim: bool,
         flush_threshold: usize,
     ) -> usize {
         if self.batch.pending_gles_uploads.is_empty() {
@@ -1405,6 +1425,7 @@ impl UnityRenderer {
         self.batch.pending_gles_upload_bytes = 0;
         let mut idle_staged_bytes: usize = 0;
         let mut idle_flushes: usize = 0;
+        let mut last_submit: Option<wgpu::SubmissionIndex> = None;
         for upload in queued.drain(..) {
             let staged = if allow_idle_flush {
                 Self::upload_pending_writes_bytes(&upload)
@@ -1423,7 +1444,7 @@ impl UnityRenderer {
                 ) {
                     idle_staged_bytes = 0;
                     idle_flushes += 1;
-                    self.gpu.queue.submit(std::iter::empty());
+                    last_submit = Some(self.gpu.queue.submit(std::iter::empty()));
                 }
             }
         }
@@ -1438,7 +1459,14 @@ impl UnityRenderer {
             )
         {
             idle_flushes += 1;
-            self.gpu.queue.submit(std::iter::empty());
+            last_submit = Some(self.gpu.queue.submit(std::iter::empty()));
+        }
+        if wait_for_reclaim && !self.has_pending_work() {
+            let idx = last_submit.unwrap_or_else(|| self.gpu.queue.submit(std::iter::empty()));
+            let _ = self.gpu.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(idx),
+                timeout: None,
+            });
         }
         if self.batch.pending_gles_uploads.is_empty() {
             if queued.capacity() > Self::MAX_PENDING_GLES_UPLOADS {
@@ -1455,6 +1483,7 @@ impl UnityRenderer {
         &mut self,
         allow_idle_flush: bool,
         flush_remainder: bool,
+        wait_for_reclaim: bool,
     ) {
         if self.batch.pending_gles_uploads.is_empty() {
             return;
@@ -1467,6 +1496,7 @@ impl UnityRenderer {
                     self.drain_pending_gles_uploads_in_pin_with_policy(
                         allow_idle_flush,
                         flush_remainder,
+                        wait_for_reclaim,
                         threshold,
                     );
                 })
@@ -1475,6 +1505,7 @@ impl UnityRenderer {
             self.drain_pending_gles_uploads_in_pin_with_policy(
                 allow_idle_flush,
                 flush_remainder,
+                wait_for_reclaim,
                 threshold,
             );
         }
@@ -1488,7 +1519,7 @@ impl UnityRenderer {
             return;
         }
         let perf_t0 = crate::stage_profile::is_enabled().then(Instant::now);
-        self.drain_pending_gles_uploads_with_policy(false, false);
+        self.drain_pending_gles_uploads_with_policy(false, false, false);
         if let Some(t0) = perf_t0 {
             self.frame.perf.upload_us += t0.elapsed().as_micros() as u64;
         }
@@ -1558,9 +1589,13 @@ impl UnityRenderer {
                 || self.batch.pending_gles_upload_bytes >= Self::MAX_PENDING_GLES_UPLOAD_BYTES
             {
                 // Flush `wgpu_core` GLES `PendingWrites` incrementally on Android/wasm32 during
-                // idle load bursts (`!has_pending_work()`) inside this same pinned EGL scope.
+                // idle load bursts (`!has_pending_work()`) once staged bytes reach the threshold.
+                // `flush_remainder = false` keeps count-triggered steady-state drains (e.g., many
+                // material updates plus one tiny texture) from issuing spurious empty submits;
+                // `flush_upload_staging()` commits any remainder and waits for reclaim at the
+                // coarser `UPLOAD_STAGING_FLUSH_BYTES` boundary.
                 let flush_idle = cfg!(any(target_arch = "wasm32", target_os = "android"));
-                self.drain_pending_gles_uploads_with_policy(flush_idle, flush_idle);
+                self.drain_pending_gles_uploads_with_policy(flush_idle, false, false);
             }
         } else {
             self.apply_inner(upload);
@@ -3683,14 +3718,30 @@ mod android_gles_upload_tests {
             .push(make_tex(9003, [200, 150, 50, 255]));
         renderer.batch.pending_gles_upload_bytes = 3 * 64 * 64 * 4;
 
-        let flushes = renderer.drain_pending_gles_uploads_in_pin_with_policy(true, true, 32 * 1024);
+        let flushes =
+            renderer.drain_pending_gles_uploads_in_pin_with_policy(true, true, true, 32 * 1024);
         assert_eq!(
             flushes, 2,
             "3x16 KiB idle uploads at 32 KiB threshold must flush once at 32 KiB and once for the 16 KiB remainder"
         );
         assert!(renderer.batch.pending_gles_uploads.is_empty());
 
-        // Control: when `allow_idle_flush` is false (steady-state `execute()` drain), 0 idle
+        // Control 1: count-triggered `apply()` drain (`flush_remainder = false`) below the byte
+        // threshold must NOT emit a spurious empty submit (e.g., 255 material updates + 1 small
+        // 16 KiB texture on a steady-state frame).
+        renderer
+            .batch
+            .pending_gles_uploads
+            .push(make_tex(9006, [77, 88, 99, 255]));
+        renderer.batch.pending_gles_upload_bytes = 64 * 64 * 4;
+        let sub_threshold_flushes =
+            renderer.drain_pending_gles_uploads_in_pin_with_policy(true, false, false, 32 * 1024);
+        assert_eq!(
+            sub_threshold_flushes, 0,
+            "sub-threshold drain with flush_remainder=false must not issue a spurious empty submit"
+        );
+
+        // Control 2: when `allow_idle_flush` is false (steady-state `execute()` drain), 0 idle
         // flushes occur even above threshold.
         renderer
             .batch
@@ -3702,13 +3753,13 @@ mod android_gles_upload_tests {
             .push(make_tex(9005, [44, 55, 66, 255]));
         renderer.batch.pending_gles_upload_bytes = 2 * 64 * 64 * 4;
         let no_flushes =
-            renderer.drain_pending_gles_uploads_in_pin_with_policy(false, false, 32 * 1024);
+            renderer.drain_pending_gles_uploads_in_pin_with_policy(false, false, false, 32 * 1024);
         assert_eq!(
             no_flushes, 0,
             "steady-state execute() drain must never trigger idle PendingWrites submits"
         );
 
-        // Verify uploaded texels survived the incremental flush intact via GPU readback.
+        // Verify uploaded texels survived the incremental flush + reclaim wait intact via GPU readback.
         let read_opts = crate::protocol::TextureReadOptions::default();
         let px_a = renderer
             .read_texture(9001, 0, 0, [0, 0, 4, 4], read_opts)
@@ -3716,7 +3767,11 @@ mod android_gles_upload_tests {
         let px_c = renderer
             .read_texture(9003, 0, 0, [0, 0, 4, 4], read_opts)
             .expect("readback texture 9003");
+        let px_sub = renderer
+            .read_texture(9006, 0, 0, [0, 0, 4, 4], read_opts)
+            .expect("readback texture 9006");
         assert_eq!(&px_a[..4], &[10, 20, 30, 255]);
         assert_eq!(&px_c[..4], &[200, 150, 50, 255]);
+        assert_eq!(&px_sub[..4], &[77, 88, 99, 255]);
     }
 }

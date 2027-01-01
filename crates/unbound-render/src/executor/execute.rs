@@ -2447,7 +2447,8 @@ impl UnityRenderer {
                         std::thread::yield_now();
                     }
                 } else {
-                    let _ = device.with_gles_context_pinned(|| run_burst(None));
+                    let completed = device.with_gles_context_pinned(|| run_burst(None));
+                    debug_assert!(completed, "unbounded GLES burst must complete in one pin");
                 }
             });
         } else {

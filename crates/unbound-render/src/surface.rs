@@ -894,11 +894,11 @@ mod tests {
     }
 
     /// Headless GPU pixel-readback parity test: verifies that `blit.wgsl` + `present_mode_uniform`
-    /// produce identical display bytes (tile/block max diff == 0, with alpha forced to 255) for:
-    /// - Gamma (`color_space = 0`) presented onto `Rgba8Unorm` vs `Rgba8UnormSrgb`
-    /// - Linear (`color_space = 1`) presented onto `Rgba8Unorm` (shader Linear->sRGB) vs
-    ///   `Rgba8UnormSrgb` (hardware sRGB write)
-    /// across an 8x8 multi-quadrant/gradient/alpha-edge pattern on GL (when available) or Primary.
+    /// produce exact display bytes (2x2 tile/block max diff == 0, alpha == 255) for pass-through
+    /// paths (`Gamma -> Rgba8Unorm`, `Linear Rgba8UnormSrgb -> Rgba8UnormSrgb`) and agree within
+    /// 1 LSB (GPU transcendental `pow()` rounding) for shader Linear->sRGB transfer onto
+    /// `Rgba8Unorm` vs hardware sRGB write on `Rgba8UnormSrgb`, across an 8x8 multi-quadrant /
+    /// gradient / alpha-edge pattern on GL (when available) or Primary.
     #[test]
     fn present_blit_linear_and_gamma_rgba8unorm_vs_srgb_tile_parity() {
         let _gpu_lock = crate::gpu_test_lock();
