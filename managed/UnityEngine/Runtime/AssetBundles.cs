@@ -2080,6 +2080,22 @@ namespace Unbound.Runtime
         {
             var guid = "bundle:" + file;
             if (!s_Files.TryGetValue(guid, out var entry)) return;
+            if (!destroyObjects && entry.Loaded != null)
+            {
+                // Rehydrate any surviving dehydrated bundle meshes while this bundle is still open
+                // so post-Unload(false) MeshCollider / ParticleSystem / StaticBatching / CloneObject
+                // reads never lose their source geometry.
+                foreach (var obj in entry.Loaded.Objects.Values)
+                {
+                    if (obj is UnityEngine.Mesh mesh
+                        && !mesh.m_Destroyed
+                        && mesh.m_DeferredModel
+                        && string.Equals(mesh.m_SerializedGuid, guid, StringComparison.Ordinal))
+                    {
+                        mesh.EnsureModelLoaded();
+                    }
+                }
+            }
             s_Files.Remove(guid);
             s_Documents.Remove((entry.Bundle, file));
             List<(string File, long Id)> scriptKeys = null;

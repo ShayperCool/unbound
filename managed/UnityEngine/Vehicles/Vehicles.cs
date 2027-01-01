@@ -106,7 +106,7 @@ namespace Unbound.Runtime
         /// to <paramref name="rbTransform"/> whenever <paramref name="rbTransform"/>'s ancestors have
         /// unit scale. Avoiding the world-space round-trip makes the result invariant to the body's
         /// world position and rotation so unchanged moving vehicles skip <c>ua3_vehicle_configure</c>.</summary>
-        static bool TryLocalChain(Transform wheelTransform, Transform rbTransform, Vector3 center, out Vector3 localTop, out float scaleY)
+        internal static bool TryLocalChain(Transform wheelTransform, Transform rbTransform, Vector3 center, out Vector3 localTop, out float scaleY)
         {
             localTop = default;
             scaleY = 0f;
@@ -134,7 +134,8 @@ namespace Unbound.Runtime
                 else
                 {
                     var m = Matrix4x4.Scale(rs) * Matrix4x4.TRS(Vector3.zero, wr, ws);
-                    scaleY = Mathf.Abs((Matrix4x4.Rotate(Quaternion.Inverse(wr)) * m).m11);
+                    var reflected = Transform.ReflectRotation(wr, rs);
+                    scaleY = Mathf.Abs((Matrix4x4.Rotate(Quaternion.Inverse(reflected)) * m).m11);
                 }
                 return true;
             }
@@ -172,14 +173,15 @@ namespace Unbound.Runtime
             }
             else
             {
-                var mat = Matrix4x4.identity;
-                var rot = Quaternion.identity;
-                for (var t = wheelTransform; !ReferenceEquals(t, rbTransform); t = t.m_Parent)
+                var mat = Matrix4x4.TRS(Vector3.zero, wheelTransform.localRotation, wheelTransform.localScale);
+                var rot = wheelTransform.localRotation;
+                for (var t = wheelTransform.m_Parent; !ReferenceEquals(t, rbTransform); t = t.m_Parent)
                 {
                     mat = Matrix4x4.TRS(Vector3.zero, t.localRotation, t.localScale) * mat;
-                    rot = t.localRotation * rot;
+                    rot = t.localRotation * Transform.ReflectRotation(rot, t.localScale);
                 }
                 mat = Matrix4x4.Scale(rsAll) * mat;
+                rot = Transform.ReflectRotation(rot, rsAll);
                 scaleY = Mathf.Abs((Matrix4x4.Rotate(Quaternion.Inverse(rot)) * mat).m11);
             }
             return true;

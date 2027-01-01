@@ -298,13 +298,19 @@ namespace UnityEngine
 
         internal string m_SerializedGuid;
         internal long m_SerializedFileId;
+        int[] m_SerializedSubMeshIndexCounts;
 
         /// <summary>Reloads a dehydrated serialized Mesh asset document on demand (tests may replace it).</summary>
         internal static Func<string, long, YDocument> LoadSerializedMeshDocument = DefaultLoadSerializedMeshDocument;
 
         static readonly Func<Mesh, bool> s_SerializedMeshHydrator = TryHydrateSerializedMesh;
-        static readonly Func<Mesh, bool> s_SerializedMeshHydratorOrFallback = TryHydrateSerializedMeshOrFallback;
-        static Func<Mesh, bool> s_WrappedDeferredHydrator;
+
+        sealed class WrappedSerializedMeshHydrator
+        {
+            readonly Func<Mesh, bool> m_Fallback;
+            internal WrappedSerializedMeshHydrator(Func<Mesh, bool> fallback) => m_Fallback = fallback;
+            internal bool Hydrate(Mesh mesh) => TryHydrateSerializedMesh(mesh) || m_Fallback(mesh);
+        }
 
         static YDocument DefaultLoadSerializedMeshDocument(string guid, long fileId)
         {
@@ -327,24 +333,11 @@ namespace UnityEngine
         static void EnsureSerializedMeshHydratorInstalled()
         {
             var current = DeferredMeshHydrator;
-            if (ReferenceEquals(current, s_SerializedMeshHydrator)
-                || ReferenceEquals(current, s_SerializedMeshHydratorOrFallback))
+            if (ReferenceEquals(current, s_SerializedMeshHydrator) || current?.Target is WrappedSerializedMeshHydrator)
                 return;
-            if (current == null)
-            {
-                s_WrappedDeferredHydrator = null;
-                DeferredMeshHydrator = s_SerializedMeshHydrator;
-                return;
-            }
-            s_WrappedDeferredHydrator = current;
-            DeferredMeshHydrator = s_SerializedMeshHydratorOrFallback;
-        }
-
-        static bool TryHydrateSerializedMeshOrFallback(Mesh mesh)
-        {
-            if (TryHydrateSerializedMesh(mesh)) return true;
-            var fallback = s_WrappedDeferredHydrator;
-            return fallback != null && fallback(mesh);
+            DeferredMeshHydrator = current == null
+                ? s_SerializedMeshHydrator
+                : new WrappedSerializedMeshHydrator(current).Hydrate;
         }
 
         static bool TryHydrateSerializedMesh(Mesh mesh)
@@ -352,9 +345,16 @@ namespace UnityEngine
             if (mesh == null || string.IsNullOrEmpty(mesh.m_SerializedGuid)) return false;
             string serGuid = mesh.m_SerializedGuid;
             long serFileId = mesh.m_SerializedFileId;
+            var savedSubMeshIndexCounts = mesh.m_SerializedSubMeshIndexCounts;
             mesh.m_SerializedGuid = null;
             mesh.m_SerializedFileId = 0;
-            var doc = LoadSerializedMeshDocument(serGuid, serFileId);
+            mesh.m_SerializedSubMeshIndexCounts = null;
+            YDocument doc = null;
+            try { doc = LoadSerializedMeshDocument(serGuid, serFileId); }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: failed to rehydrate mesh '{mesh.m_Name}' ({serGuid}#{serFileId}): {e.Message}");
+            }
             if (doc != null)
             {
                 bool prevReading = mesh.m_Reading;
@@ -362,6 +362,19 @@ namespace UnityEngine
                 mesh.m_Layout = null;
                 try { mesh.ReadUnitySerialized(doc.Body); }
                 finally { mesh.m_Reading = prevReading; }
+                return true;
+            }
+            Debug.LogWarning($"Unbound: cannot rehydrate mesh '{mesh.m_Name}' ({serGuid}#{serFileId}); source document unavailable.");
+            // Keep GPU-resident metadata intact so vertexCount/GetIndexCount/HasVertexAttribute
+            // never collapse to 0 and Sync() cannot overwrite the live GPU mesh with empty data.
+            mesh.m_CpuDataReleased = true;
+            mesh.m_ReleasedVertexCount = mesh.m_DeferredVertexCount;
+            mesh.m_ReleasedChannels = mesh.m_DeferredChannels;
+            if (savedSubMeshIndexCounts != null)
+            {
+                int n = Math.Min(savedSubMeshIndexCounts.Length, mesh.m_SubMeshes.Count);
+                for (int i = 0; i < n; i++)
+                    mesh.m_SubMeshes[i].DeferredIndexCount = savedSubMeshIndexCounts[i];
             }
             return true;
         }
@@ -388,6 +401,14 @@ namespace UnityEngine
             if (!CanReleaseUploadedCpuArrays()) return false;
             m_SerializedGuid = guid;
             m_SerializedFileId = fileId;
+            int subCount = m_SubMeshes.Count;
+            if (subCount > 0)
+            {
+                var counts = new int[subCount];
+                for (int i = 0; i < subCount; i++) counts[i] = m_SubMeshes[i].IndexCount;
+                m_SerializedSubMeshIndexCounts = counts;
+            }
+            else m_SerializedSubMeshIndexCounts = null;
             m_DeferredVertexCount = m_Vertices.Length;
             m_DeferredChannels = CurrentChannelMask();
             ClearUploadedCpuArrays(preserveCustomLayout: true);
@@ -592,6 +613,7 @@ namespace UnityEngine
             m_ModelGuid = null;
             m_SerializedGuid = null;
             m_SerializedFileId = 0;
+            m_SerializedSubMeshIndexCounts = null;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
             bool canReuse = reuseArrays && !m_BorrowedChannels;
@@ -849,6 +871,9 @@ namespace UnityEngine
                 RevertToDeferred(saved);
                 m_SerializedGuid = saved.m_SerializedGuid;
                 m_SerializedFileId = saved.m_SerializedFileId;
+                m_SerializedSubMeshIndexCounts = saved.m_SerializedSubMeshIndexCounts != null
+                    ? (int[])saved.m_SerializedSubMeshIndexCounts.Clone()
+                    : null;
                 return;
             }
             CopyGeometryFrom(saved);
@@ -2358,6 +2383,7 @@ namespace UnityEngine
             m_ModelGuid = null;
             m_SerializedGuid = null;
             m_SerializedFileId = 0;
+            m_SerializedSubMeshIndexCounts = null;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
             ClearReleasedCpuState();
@@ -3105,6 +3131,7 @@ namespace UnityEngine
             m_ModelGuid = null;
             m_SerializedGuid = null;
             m_SerializedFileId = 0;
+            m_SerializedSubMeshIndexCounts = null;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
             ClearReleasedCpuState();
@@ -3150,6 +3177,7 @@ namespace UnityEngine
             m_ModelGuid = null;
             m_SerializedGuid = null;
             m_SerializedFileId = 0;
+            m_SerializedSubMeshIndexCounts = null;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
             ClearReleasedCpuState();
@@ -3775,6 +3803,7 @@ namespace UnityEngine
             m_NativeSkinReadbackPending = false;
             m_SerializedGuid = null;
             m_SerializedFileId = 0;
+            m_SerializedSubMeshIndexCounts = null;
             m_FullUploadedVertexCount = -1;
             m_DeformedOnlyDirty = false;
         }

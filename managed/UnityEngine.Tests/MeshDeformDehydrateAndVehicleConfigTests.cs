@@ -246,6 +246,15 @@ Mesh:
                 mesh.Sync();
                 Assert.Equal(-1, s_Uploads[3].SubmeshCount);
 
+                // Clearing normals/tangents on same-count mesh still takes deformedOnly with null pointers.
+                mesh.normals = null;
+                mesh.tangents = null;
+                Assert.True(mesh.m_DeformedOnlyDirty);
+                mesh.Sync();
+                Assert.Equal(-1, s_Uploads[4].SubmeshCount);
+                Assert.Null(s_Uploads[4].Normals);
+                Assert.Null(s_Uploads[4].Tangents);
+
                 // Control 1: UV mutation clears deformedOnly even if SetVertices/SetNormals/SetTangents follow.
                 mesh.SetUVs(0, uv0);
                 Assert.False(mesh.m_DeformedOnlyDirty);
@@ -254,38 +263,62 @@ Mesh:
                 mesh.SetTangents(t2);
                 Assert.False(mesh.m_DeformedOnlyDirty);
                 mesh.Sync();
-                Assert.Equal(1, s_Uploads[4].SubmeshCount);
+                Assert.Equal(1, s_Uploads[5].SubmeshCount);
+
+                // Control 1b: Color mutation (colors32 / SetColors) forces full upload.
+                mesh.colors32 = new Color32[] { new(255, 0, 0, 255), new(0, 255, 0, 255), new(0, 0, 255, 255), new(255, 255, 255, 255) };
+                Assert.False(mesh.m_DeformedOnlyDirty);
+                mesh.Sync();
+                Assert.Equal(1, s_Uploads[6].SubmeshCount);
 
                 // Control 2: Index / topology mutation forces full upload.
                 mesh.SetTriangles(new[] { 0, 1, 2 }, 0);
                 Assert.False(mesh.m_DeformedOnlyDirty);
                 mesh.Sync();
-                Assert.Equal(1, s_Uploads[5].SubmeshCount);
-                Assert.Equal(3, s_Uploads[5].IndexCount);
+                Assert.Equal(1, s_Uploads[7].SubmeshCount);
+                Assert.Equal(3, s_Uploads[7].IndexCount);
+
+                // Control 2b: subMeshCount and indexFormat mutations force full upload.
+                mesh.subMeshCount = 2;
+                Assert.False(mesh.m_DeformedOnlyDirty);
+                mesh.Sync();
+                Assert.Equal(2, s_Uploads[8].SubmeshCount);
+
+                mesh.indexFormat = IndexFormat.UInt32;
+                Assert.False(mesh.m_DeformedOnlyDirty);
+                mesh.Sync();
+                // Changing indexFormat resets subMeshCount to 1 (documented Unity 6000.0 Mesh.indexFormat).
+                Assert.Equal(1, s_Uploads[9].SubmeshCount);
 
                 // Control 3: BoneWeight mutation forces full upload.
                 mesh.boneWeights = new BoneWeight[4];
                 Assert.False(mesh.m_DeformedOnlyDirty);
                 mesh.Sync();
-                Assert.Equal(1, s_Uploads[6].SubmeshCount);
+                Assert.Equal(1, s_Uploads[10].SubmeshCount);
 
                 // Control 4: Vertex count change forces full upload.
                 mesh.SetVertices(new Vector3[] { new(0, 0, 0), new(1, 0, 0), new(1, 1, 0), new(0, 1, 0), new(2, 2, 0) });
                 Assert.False(mesh.m_DeformedOnlyDirty);
                 mesh.Sync();
-                Assert.Equal(1, s_Uploads[7].SubmeshCount);
-                Assert.Equal(5, s_Uploads[7].VertexCount);
+                Assert.Equal(1, s_Uploads[11].SubmeshCount);
+                Assert.Equal(5, s_Uploads[11].VertexCount);
+
+                // Control 4b: Zero-length vertex array clears deformedOnly.
+                mesh.SetVertices(Array.Empty<Vector3>());
+                Assert.False(mesh.m_DeformedOnlyDirty);
 
                 // Control 5: Clear() clears deformedOnly.
                 mesh.Clear(true);
                 Assert.False(mesh.m_DeformedOnlyDirty);
 
                 // Control 6: Streamed mesh followed by same-count SetVertices falls back to full upload.
+                mesh.indexFormat = IndexFormat.UInt16;
                 mesh.SetVertices(v0);
                 mesh.SetTriangles(tris, 0);
                 mesh.WriteStreamedTriangles(tris, 3, index32: false, streaming: true);
                 mesh.FinishStreamedWrite(4, 3, streaming: true);
                 mesh.Sync();
+                Assert.Equal(3, s_Uploads[^1].IndexCount);
                 int uploadsBeforeStreamEdit = s_Uploads.Count;
                 mesh.SetVertices(v1);
                 Assert.False(mesh.m_DeformedOnlyDirty);
@@ -446,6 +479,180 @@ Mesh:
                 if (bundleNonReadable != null) Object.DestroyImmediate(bundleNonReadable);
                 if (bundleReadable != null) Object.DestroyImmediate(bundleReadable);
                 if (editorMesh != null) Object.DestroyImmediate(editorMesh);
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                Mesh.LoadSerializedMeshDocument = prevLoadDoc;
+                Mesh.DeferredMeshHydrator = prevHydrator;
+            }
+        }
+
+        [Fact]
+        public void AndroidBundleUnloadFalseRehydratesSurvivingMeshesAndMissingSourcePreservesGpuMetadata()
+        {
+            using var capture = InstallCaptureApi();
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            var prevLoadDoc = Mesh.LoadSerializedMeshDocument;
+            var prevHydrator = Mesh.DeferredMeshHydrator;
+            var prevDocOverride = Native.DocumentLoaderOverride;
+
+            const string idsFile = "CAB-ids-rehydrate-test";
+            const string fallbackFile = "CAB-fallback-rehydrate-test";
+            var idsDoc = MakeSerializedMeshDoc(7300000, "IdsBundleProp", isReadable: false);
+            var fallbackDoc = MakeSerializedMeshDoc(7300001, "FallbackBundleProp", isReadable: false);
+            var missingDoc = MakeSerializedMeshDoc(7300002, "MissingSourceProp", isReadable: false);
+
+            AssetBundle idsBundle = null, fallbackBundle = null;
+            Mesh idsMesh = null, fallbackMesh = null, missingMesh = null, skinnedAsset = null, blendShapeAsset = null;
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = true;
+
+                // 1. AssetBundle rehydration via `bundle:ids:` (no KeepDocuments cache), followed by
+                //    `BundleFiles.Unregister(..., destroyObjects: false)` (AssetBundle.Unload(false)).
+                idsBundle = (AssetBundle)Activator.CreateInstance(typeof(AssetBundle), nonPublic: true);
+                idsBundle.m_NativeId = 7001UL;
+                BundleFiles.Register(idsBundle, idsFile);
+
+                fallbackBundle = (AssetBundle)Activator.CreateInstance(typeof(AssetBundle), nonPublic: true);
+                fallbackBundle.m_NativeId = 7002UL;
+                BundleFiles.Register(fallbackBundle, fallbackFile);
+
+                int idsLoads = 0, fallbackFullLoads = 0;
+                Native.DocumentLoaderOverride = key =>
+                {
+                    if (key == $"bundle:ids:7001/{idsFile}#{idsDoc.FileId}")
+                    {
+                        idsLoads++;
+                        return new List<YDocument> { idsDoc };
+                    }
+                    if (key == $"bundle:ids:7002/{fallbackFile}#{fallbackDoc.FileId}")
+                        throw new InvalidOperationException("closure unsupported");
+                    if (key == $"bundle:7002/{fallbackFile}")
+                    {
+                        fallbackFullLoads++;
+                        return new List<YDocument> { fallbackDoc };
+                    }
+                    return null;
+                };
+
+                // Load via BundleFiles.Load so entry.Loaded tracks the mesh for Unload(false).
+                BundleFiles.KeepDocuments(idsBundle, idsFile, new List<YDocument> { idsDoc });
+                idsMesh = (Mesh)BundleFiles.Load("bundle:" + idsFile, idsDoc.FileId);
+                Assert.NotNull(idsMesh);
+                Assert.True(idsMesh.m_DeferredModel);
+                Assert.Equal(0L, idsMesh.CpuGeometryBytes);
+
+                // Drop cached docs so rehydration must go through `bundle:ids:`.
+                BundleFiles.KeepDocuments(idsBundle, idsFile, null);
+
+                // AssetBundle.Unload(false) path: rehydrates surviving mesh before bundle closes!
+                BundleFiles.Unregister(idsFile, destroyObjects: false);
+                Assert.Equal(1, idsLoads);
+                Assert.False(idsMesh.m_DeferredModel);
+                Assert.False(idsMesh.m_CpuDataReleased);
+                using (Mesh.EngineReads())
+                {
+                    Assert.Equal(4, idsMesh.vertices.Length);
+                    Assert.Equal(new[] { 0, 1, 2, 0, 2, 3 }, idsMesh.GetTriangles(0));
+                }
+
+                // 2. Fallback path when `bundle:ids:` throws InvalidOperationException -> Documents().
+                var fbBuilt = ObjectGraphBuilder.Build(
+                    new List<YDocument> { fallbackDoc },
+                    fallbackFile,
+                    "bundle:" + fallbackFile,
+                    ObjectGraphBuilder.Kind.Bundle,
+                    scene: null);
+                fallbackMesh = (Mesh)fbBuilt.Objects[fallbackDoc.FileId];
+                Assert.True(fallbackMesh.m_DeferredModel);
+                using (Mesh.EngineReads())
+                {
+                    Assert.Equal(4, fallbackMesh.vertices.Length);
+                    Assert.Equal(new[] { 0, 1, 2, 0, 2, 3 }, fallbackMesh.GetTriangles(0));
+                }
+                Assert.Equal(1, fallbackFullLoads);
+
+                // 3. Defensive fallback when source document is unavailable (LoadSerializedMeshDocument returns null):
+                //    metadata & live GPU handle must be preserved rather than collapsing to 0 vertices.
+                Mesh.LoadSerializedMeshDocument = (_, _) => null;
+                var missingBuilt = ObjectGraphBuilder.Build(
+                    new List<YDocument> { missingDoc },
+                    "Assets/Props/Missing.asset",
+                    "cccccccccccccccccccccccccccccccc",
+                    ObjectGraphBuilder.Kind.Asset,
+                    scene: null);
+                missingMesh = (Mesh)missingBuilt.Objects[missingDoc.FileId];
+                Assert.True(missingMesh.m_DeferredModel);
+                ulong liveHandle = missingMesh.m_Handle;
+                Assert.NotEqual(0UL, liveHandle);
+
+                missingMesh.EnsureModelLoaded();
+                Assert.False(missingMesh.m_DeferredModel);
+                Assert.True(missingMesh.m_CpuDataReleased);
+                Assert.Equal(4, missingMesh.vertexCount);
+                Assert.Equal(6u, missingMesh.GetIndexCount(0));
+                Assert.True(missingMesh.HasVertexAttribute(VertexAttribute.Normal));
+                Assert.True(missingMesh.HasVertexAttribute(VertexAttribute.TexCoord0));
+                Assert.Equal(new Vector3(1f, 1.5f, 0f), missingMesh.bounds.center);
+                int uploadsBeforeSync = s_Uploads.Count;
+                Assert.Equal(liveHandle, missingMesh.Sync());
+                Assert.Equal(uploadsBeforeSync, s_Uploads.Count);
+
+                // 4. Control: non-readable skinned / blend-shape meshes must NOT be dehydrated.
+                skinnedAsset = new Mesh { name = "SkinnedAssetControl" };
+                skinnedAsset.SetVertices(new Vector3[] { new(0, 0, 0), new(1, 0, 0), new(0, 1, 0) });
+                skinnedAsset.SetTriangles(new[] { 0, 1, 2 }, 0);
+                skinnedAsset.boneWeights = new BoneWeight[]
+                {
+                    new() { boneIndex0 = 0, weight0 = 1f },
+                    new() { boneIndex0 = 0, weight0 = 1f },
+                    new() { boneIndex0 = 0, weight0 = 1f },
+                };
+                skinnedAsset.bindposes = new[] { Matrix4x4.identity };
+                skinnedAsset.SetReadableQuietly(false);
+                Assert.False(skinnedAsset.TryUploadAndDehydrateSerializedAsset("dddddddddddddddddddddddddddddddd", 4300010));
+                Assert.False(skinnedAsset.m_DeferredModel);
+                Assert.True(skinnedAsset.CpuGeometryBytes > 0);
+
+                blendShapeAsset = new Mesh { name = "BlendShapeAssetControl" };
+                blendShapeAsset.SetVertices(new Vector3[] { new(0, 0, 0), new(1, 0, 0), new(0, 1, 0) });
+                blendShapeAsset.SetTriangles(new[] { 0, 1, 2 }, 0);
+                blendShapeAsset.AddBlendShapeFrame("Smile", 100f, new Vector3[] { Vector3.up, Vector3.up, Vector3.up }, null, null);
+                blendShapeAsset.SetReadableQuietly(false);
+                Assert.False(blendShapeAsset.TryUploadAndDehydrateSerializedAsset("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", 4300011));
+                Assert.False(blendShapeAsset.m_DeferredModel);
+                Assert.True(blendShapeAsset.CpuGeometryBytes > 0);
+
+                // 5. Hydrator save/restore must not leak a temporary inner hydrator over an outer one.
+                int outerCalls = 0, innerCalls = 0;
+                Func<Mesh, bool> outer = _ => { outerCalls++; return true; };
+                Func<Mesh, bool> inner = _ => { innerCalls++; return true; };
+                Mesh.DeferredMeshHydrator = outer;
+                var outerWrappedDoc = MakeSerializedMeshDoc(7300010, "OuterWrapMesh", isReadable: false);
+                var outerFile = ObjectGraphBuilder.Build(new List<YDocument> { outerWrappedDoc }, "Assets/A.asset", "11111111111111111111111111111111", ObjectGraphBuilder.Kind.Asset, scene: null);
+                var savedOuterWrapped = Mesh.DeferredMeshHydrator;
+                Mesh.DeferredMeshHydrator = inner;
+                var innerWrappedDoc = MakeSerializedMeshDoc(7300011, "InnerWrapMesh", isReadable: false);
+                var innerFile = ObjectGraphBuilder.Build(new List<YDocument> { innerWrappedDoc }, "Assets/B.asset", "22222222222222222222222222222222", ObjectGraphBuilder.Kind.Asset, scene: null);
+                Mesh.DeferredMeshHydrator = savedOuterWrapped;
+                // Invoking savedOuterWrapped on a non-serialized mesh must call outer, NOT inner.
+                Assert.True(Mesh.DeferredMeshHydrator(new Mesh()));
+                Assert.Equal(1, outerCalls);
+                Assert.Equal(0, innerCalls);
+                Object.DestroyImmediate(outerFile.Objects[outerWrappedDoc.FileId]);
+                Object.DestroyImmediate(innerFile.Objects[innerWrappedDoc.FileId]);
+            }
+            finally
+            {
+                BundleFiles.Unregister(idsFile, destroyObjects: false);
+                BundleFiles.Unregister(fallbackFile, destroyObjects: false);
+                if (idsBundle != null) Object.DestroyImmediate(idsBundle, allowDestroyingAssets: true);
+                if (fallbackBundle != null) Object.DestroyImmediate(fallbackBundle, allowDestroyingAssets: true);
+                if (idsMesh != null) Object.DestroyImmediate(idsMesh);
+                if (fallbackMesh != null) Object.DestroyImmediate(fallbackMesh);
+                if (missingMesh != null) Object.DestroyImmediate(missingMesh);
+                if (skinnedAsset != null) Object.DestroyImmediate(skinnedAsset);
+                if (blendShapeAsset != null) Object.DestroyImmediate(blendShapeAsset);
+                Native.DocumentLoaderOverride = prevDocOverride;
                 ProjectInfo.IsAndroidPlayer = prevAndroid;
                 Mesh.LoadSerializedMeshDocument = prevLoadDoc;
                 Mesh.DeferredMeshHydrator = prevHydrator;
@@ -684,6 +891,86 @@ Mesh:
                 for (int i = 0; i < 32; i++)
                     for (int j = 0; j < 32; j++)
                         Physics.IgnoreLayerCollision(i, j, false);
+            }
+        }
+
+        [Fact]
+        public void VehicleTryLocalChainMatchesWorldTransformForMirroredRotatedAndMultiLevelScales()
+        {
+            var made = new List<GameObject>();
+            GameObject Make(string name)
+            {
+                var go = new GameObject(name);
+                made.Add(go);
+                return go;
+            }
+
+            try
+            {
+                void AssertMatchesWorld(Transform wheel, Transform rb, Vector3 center, string label)
+                {
+                    Assert.True(Vehicles.TryLocalChain(wheel, rb, center, out var localTop, out float scaleY), label);
+                    Vector3 world = wheel.TransformPoint(center);
+                    Vector3 expectedLocal = Quaternion.Inverse(rb.rotation) * (world - rb.position);
+                    float expectedScaleY = Mathf.Abs(wheel.lossyScale.y);
+                    Assert.True((localTop - expectedLocal).magnitude < 1e-4f,
+                        $"{label} localTop mismatch: got {localTop}, expected {expectedLocal}");
+                    Assert.True(Mathf.Abs(scaleY - expectedScaleY) < 1e-4f,
+                        $"{label} scaleY mismatch: got {scaleY}, expected {expectedScaleY}");
+                }
+
+                // 1. Direct child under mirrored & non-uniformly scaled rotated Rigidbody.
+                var rbGo = Make("MirroredBody");
+                rbGo.transform.position = new Vector3(12.5f, -3.25f, 7.75f);
+                rbGo.transform.rotation = Quaternion.Euler(17f, -63f, 29f);
+                var wheelGo = Make("RotatedWheel");
+                wheelGo.transform.SetParent(rbGo.transform, false);
+                wheelGo.transform.localPosition = new Vector3(0.8f, -0.25f, 1.3f);
+                wheelGo.transform.localRotation = Quaternion.Euler(0f, 0f, 45f);
+                wheelGo.transform.localScale = new Vector3(1f, 1f, 1f);
+                var center = new Vector3(0.1f, -0.05f, 0.2f);
+
+                rbGo.transform.localScale = new Vector3(-1f, 1f, 1f);
+                AssertMatchesWorld(wheelGo.transform, rbGo.transform, center, "mirrorX_rotZ45");
+
+                rbGo.transform.localScale = new Vector3(-1f, 2f, 1f);
+                AssertMatchesWorld(wheelGo.transform, rbGo.transform, center, "mirrorX_nonUniform_rotZ45");
+
+                rbGo.transform.localScale = new Vector3(-2f, -2f, -2f);
+                wheelGo.transform.localRotation = Quaternion.Euler(15f, 35f, -50f);
+                wheelGo.transform.localScale = new Vector3(1.2f, 0.7f, 1.5f);
+                AssertMatchesWorld(wheelGo.transform, rbGo.transform, center, "uniformNeg_rot3D");
+
+                rbGo.transform.localScale = new Vector3(1.5f, -2.5f, 0.8f);
+                AssertMatchesWorld(wheelGo.transform, rbGo.transform, center, "nonUniformMirrorY_rot3D");
+
+                // 2. Multi-level hierarchy with intermediate mirrored/non-uniform parent and rotation.
+                var midGo = Make("MidAxle");
+                midGo.transform.SetParent(rbGo.transform, false);
+                midGo.transform.localPosition = new Vector3(-0.3f, 0.4f, 0.6f);
+                midGo.transform.localRotation = Quaternion.Euler(20f, -15f, 35f);
+                midGo.transform.localScale = new Vector3(-1f, 1.5f, 0.9f);
+
+                var deepWheel = Make("DeepWheel");
+                deepWheel.transform.SetParent(midGo.transform, false);
+                deepWheel.transform.localPosition = new Vector3(0.5f, -0.1f, -0.2f);
+                deepWheel.transform.localRotation = Quaternion.Euler(-25f, 40f, 55f);
+                deepWheel.transform.localScale = new Vector3(0.8f, 1.3f, 1.1f);
+                AssertMatchesWorld(deepWheel.transform, rbGo.transform, center, "multiLevel_mirrored_rot3D");
+
+                // 3. Same-transform wheel on Rigidbody.
+                AssertMatchesWorld(rbGo.transform, rbGo.transform, center, "sameTransform");
+
+                // 4. Control: non-unit scale ancestor above Rigidbody must fall back cleanly.
+                var scaledParent = Make("ScaledAncestor");
+                scaledParent.transform.localScale = new Vector3(2f, 1f, 1f);
+                rbGo.transform.SetParent(scaledParent.transform, false);
+                Assert.False(Vehicles.TryLocalChain(wheelGo.transform, rbGo.transform, center, out _, out _));
+            }
+            finally
+            {
+                foreach (var go in made)
+                    if (go != null) Object.DestroyImmediate(go);
             }
         }
     }
