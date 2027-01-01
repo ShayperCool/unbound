@@ -281,6 +281,49 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void StopRetryAfterSecondSceneSettingsFailureDoesNotRunPlayOrQuitTwice()
+        {
+            Dirty("First");
+            Dirty("Second");
+            Session.PlayModeOptionsOverride = EnterPlayModeOptions.DisableDomainReload;
+            Session.Request(true);
+            Session.ApplyRequest();
+            int quits = 0, settings = 0;
+            void CountQuit(PlayModeStateChange state)
+            {
+                if (state == PlayModeStateChange.ExitingPlayMode) quits++;
+            }
+            void FailSecond(YDocument doc)
+            {
+                if (doc.ClassId == 104 && ++settings == 2) throw new IOException("Settings failed");
+            }
+            EditorApplication.playModeStateChanged += CountQuit;
+            try
+            {
+                SceneSettings.Loaded += FailSecond;
+                try
+                {
+                    Assert.Equal(1, Gui(11)[4]);
+                    Assert.False(Session.IsPlaying);
+                    Assert.True(Session.PlayRestorePending);
+                    Assert.Empty(SceneRegistry.Loaded);
+                    Assert.Equal(2, Directory.GetFiles(root, "*.unity", SearchOption.AllDirectories).Length);
+                    Assert.Equal(1, Gui(45)[4]);
+                }
+                finally { SceneSettings.Loaded -= FailSecond; }
+                Assert.Equal(0, Gui(11)[4]);
+                Assert.False(Session.PlayRestorePending);
+                Assert.Equal(1, quits);
+                Assert.Equal(new[] { "First", "Second" }, SceneRegistry.Loaded.Select(s => Assert.Single(s.Roots).name));
+            }
+            finally
+            {
+                EditorApplication.playModeStateChanged -= CountQuit;
+                if (Session.PlayRestorePending || Session.IsPlaying) Gui(11);
+            }
+        }
+
+        [Fact]
         public void EmptyAndUnloadedScenesRemainDistinct()
         {
             EditorSceneManager.NewScene(NewSceneSetup.EmptyScene);

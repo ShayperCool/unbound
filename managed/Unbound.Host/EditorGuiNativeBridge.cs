@@ -2758,6 +2758,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static string CurrentPhaseString()
     {
+        if (EditorSession.PlayRestorePending) return "ExitingPlay";
         if (EditorSession.IsEnteringPlayMode) return "EnteringPlay";
         if (EditorSession.IsPlaying)
             return EditorApplication.isPaused ? "Paused" : "Play";
@@ -2833,7 +2834,7 @@ public static unsafe partial class EditorGuiNativeBridge
                 w.Write(MagicStatus);
                 WriteUtf8(w, CurrentPhaseString());
                 byte flags = 0;
-                if (EditorSession.IsPlaying) flags |= 1;
+                if (EditorSession.IsPlaying || EditorSession.PlayRestorePending) flags |= 1;
                 if (EditorApplication.isPaused) flags |= 2;
                 w.Write(flags);
                 w.Write((ulong)EditorSession.SessionGeneration);
@@ -2927,6 +2928,8 @@ public static unsafe partial class EditorGuiNativeBridge
         {
             var span = (reqPtr != null && reqLen > 0) ? new ReadOnlySpan<byte>(reqPtr, reqLen) : ReadOnlySpan<byte>.Empty;
             var guiOp = (GuiOp)opCode;
+            if (EditorSession.PlayRestorePending && guiOp is not (GuiOp.PlayStop or GuiOp.EditorExit))
+                throw new GuiOpError("restore_pending", "Retry Stop to finish restoring Edit scenes first.");
             if (guiOp == GuiOp.ImporterApply)
             {
                 ExecuteImporterApply(span, outPtr, outLen);

@@ -153,7 +153,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal? OpEditorExit(ReadOnlySpan<byte> req, ref int pos)
     {
-        if (EditorSession.IsPlaying) OpPlayStop();
+        if (EditorSession.IsPlaying || EditorSession.PlayRestorePending) OpPlayStop();
         GuardDocuments(req, ref pos);
         return null;
     }

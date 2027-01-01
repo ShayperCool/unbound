@@ -718,6 +718,9 @@ public static unsafe class Game
     [UnmanagedCallersOnly]
     public static int Frame(void* input)
     {
+        // Keep Stop available in the overlay without advancing the player or invoking
+        // editor callbacks on a failed restore. The retry itself runs via the command bridge.
+        if (Unbound.Editor.EditorSession.PlayRestorePending) return (1 << 1) | (1 << 2);
         try
         {
             PlayerLoopDriver.Tick((FrameInput*)input);

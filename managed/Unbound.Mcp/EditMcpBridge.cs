@@ -65,6 +65,9 @@ namespace Unbound.Mcp
                 if (string.IsNullOrEmpty(tool))
                     return ErrorJson("invalid_argument", "Missing required 'tool' name.");
 
+                if (EditorSession.PlayRestorePending && tool is not ("play_stop" or "session_close" or "status"))
+                    return ErrorJson("restore_pending", "Retry play_stop to finish restoring Edit scenes first.");
+
                 if (tool == "screenshot")
                     return HandleScreenshotResponse(args);
 
@@ -113,6 +116,7 @@ namespace Unbound.Mcp
 
         static string CurrentPhaseName()
         {
+            if (EditorSession.PlayRestorePending) return "ExitingPlay";
             if (EditorSession.IsEnteringPlayMode) return "EnteringPlay";
             if (EditorSession.IsPlaying)
                 return EditorApplication.isPaused ? "Paused" : "Play";

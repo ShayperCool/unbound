@@ -337,6 +337,8 @@ namespace Unbound.Editor
         }
 
         static EditSceneSnapshotSet s_InteractivePlaySnapshot;
+        // Play has stopped but Edit mode has not resumed. Stop retries only the restore.
+        internal static bool PlayRestorePending { get; private set; }
         static readonly HashSet<GameObject> s_PrePlayDetachedRoots =
             new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
 
@@ -459,7 +461,7 @@ namespace Unbound.Editor
             double msActivate = 0, msEditSnap = 0;
             var builtRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
             var staged = new List<SceneData>(snapshot.Entries.Count);
-            bool published = false;
+            bool applyingSettings = false;
             try
             {
                 SceneData activeScene = null, firstLoaded = null;
@@ -490,6 +492,11 @@ namespace Unbound.Editor
                     if (entry.IsActive) activeScene = scene;
                 }
                 double msBuild = PlayPerfMs(tBuild);
+                applyingSettings = true;
+                LightmapSettings.Reset();
+                for (int i = 0; i < staged.Count; i++)
+                    if (staged[i].IsLoaded)
+                        SceneLoader.ApplySettings(staged[i], documents[i], staged[i] == firstLoaded);
                 long tDestroy = PlayPerfNow();
                 foreach (var existing in SceneRegistry.Loaded.ToArray())
                 {
@@ -506,14 +513,9 @@ namespace Unbound.Editor
                     }
                 }
                 SceneRegistry.ClearPlayModeScenes();
-                LightmapSettings.Reset();
                 double msDestroy = PlayPerfMs(tDestroy);
 
                 SceneRegistry.Loaded.AddRange(staged);
-                published = true;
-                for (int i = 0; i < staged.Count; i++)
-                    if (staged[i].IsLoaded)
-                        SceneLoader.ApplySettings(staged[i], documents[i], staged[i] == firstLoaded);
                 SceneRegistry.Active = activeScene ?? firstLoaded ?? SceneRegistry.EnsureActive();
                 // In Edit mode, activate restored roots so Cameras, Lights, Renderers, Canvases,
                 // and [ExecuteAlways] scripts are registered and live (matching SceneLoader.LoadPrepared).
@@ -550,15 +552,16 @@ namespace Unbound.Editor
             }
             catch (Exception ex)
             {
-                if (!published)
+                // Roll back both unpublished graphs and any batch whose activation failed.
+                if (staged.Contains(SceneRegistry.Active)) SceneRegistry.Active = null;
+                foreach (var scene in staged)
                 {
-                    foreach (var scene in staged)
-                    {
-                        foreach (var root in scene.Roots.ToArray())
-                            if (root != null) Object.DestroyImmediate(root);
-                        SceneRegistry.Forget(scene);
-                    }
+                    foreach (var root in scene.Roots.ToArray())
+                        if (root != null) Object.DestroyImmediate(root);
+                    RealtimeGI.SceneUnloaded(scene.Handle.Value);
+                    SceneRegistry.Forget(scene);
                 }
+                if (applyingSettings) LightmapSettings.Reset();
                 throw new IOException($"Restore failed. Backup retained at '{snapshot.Directory}' for retry. {ex.Message}", ex);
             }
             if (deleteTempFiles && !string.IsNullOrEmpty(snapshot.Directory))
@@ -672,6 +675,12 @@ namespace Unbound.Editor
             // A request to enter Play mode while entering it is ignored: nothing stays pending
             // (matches the Unity 6000.0.71f1 Editor, tests/projects/toolapis playRequest.seen).
             if (play && s_EnteringPlayMode) return;
+            if (PlayRestorePending)
+            {
+                if (play) throw new InvalidOperationException("Retry Stop to finish restoring Edit scenes first.");
+                s_Request = -1;
+                return;
+            }
             if (play == IsPlaying)
             {
                 s_Request = 0;
@@ -693,7 +702,7 @@ namespace Unbound.Editor
             int request = s_Request;
             s_Request = 0;
             if (request > 0 && !IsPlaying) EnterPlayMode();
-            else if (request < 0 && IsPlaying) ExitPlayMode();
+            else if (request < 0 && (IsPlaying || PlayRestorePending)) ExitPlayMode();
         }
 
         /// <summary>Edit mode's end as Play mode is entered: the open scenes as the Editor's views
@@ -2283,41 +2292,39 @@ namespace Unbound.Editor
                 var snapshot = s_InteractivePlaySnapshot
                     ?? throw new InvalidOperationException("Cannot leave interactive Play without an Edit mode backup.");
                 var documents = ReadSnapshot(snapshot);
-                EditModeView.CancelInteraction();
-                BeginLeavingPlayMode();
-                long tQuit = PlayPerfNow();
-                EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
-                Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
-                if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
-                double msQuit = PlayPerfMs(tQuit);
-                long tDestroy = PlayPerfNow();
-                DestroyPlayModeObjects();
-                AssetBundle.UnloadAllAssetBundles(unloadAllObjects: true);
-                s_PrePlayDetachedRoots.Clear();
-                StaticBatchingUtility.ResetDomainState();
-                FrameBuilder.ClearDomainState();
-                PruneDestroyedRenderRegistrations();
-                RenderTexture.ReleaseTemporariesForDomainReload();
-                GpuHandleLease.DrainPendingReleases(flushStream: false);
-                if (Native.IsReady) GfxStream.Flush();
-                double msDestroy = PlayPerfMs(tDestroy);
-                Cursor.lockState = CursorLockMode.None;
-                Cursor.visible = true;
-                Time.timeScale = 1f;
-                VirtualWallClock.ResetOnExitPlayMode();
-                AudioListener.pause = false;
-                EndLeavingPlayMode();
+                double msQuit = 0, msDestroy = 0;
+                if (!PlayRestorePending)
+                {
+                    EditModeView.CancelInteraction();
+                    BeginLeavingPlayMode();
+                    long tQuit = PlayPerfNow();
+                    EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
+                    Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
+                    if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
+                    msQuit = PlayPerfMs(tQuit);
+                    long tDestroy = PlayPerfNow();
+                    DestroyPlayModeObjects();
+                    AssetBundle.UnloadAllAssetBundles(unloadAllObjects: true);
+                    s_PrePlayDetachedRoots.Clear();
+                    StaticBatchingUtility.ResetDomainState();
+                    FrameBuilder.ClearDomainState();
+                    PruneDestroyedRenderRegistrations();
+                    RenderTexture.ReleaseTemporariesForDomainReload();
+                    GpuHandleLease.DrainPendingReleases(flushStream: false);
+                    if (Native.IsReady) GfxStream.Flush();
+                    msDestroy = PlayPerfMs(tDestroy);
+                    Cursor.lockState = CursorLockMode.None;
+                    Cursor.visible = true;
+                    Time.timeScale = 1f;
+                    VirtualWallClock.ResetOnExitPlayMode();
+                    AudioListener.pause = false;
+                    EndLeavingPlayMode();
+                    SceneRegistry.ClearPlayModeScenes();
+                    PlayRestorePending = true;
+                }
                 long tRestore = PlayPerfNow();
-                try
-                {
-                    RestoreOpenScenesSnapshot(snapshot, playModeEntry: false, deleteTempFiles: true, documents);
-                }
-                catch
-                {
-                    // Keep Stop available for retry even if graph construction failed after teardown.
-                    IsPlaying = true;
-                    throw;
-                }
+                RestoreOpenScenesSnapshot(snapshot, playModeEntry: false, deleteTempFiles: true, documents);
+                PlayRestorePending = false;
                 s_InteractivePlaySnapshot = null;
                 double msRestore = PlayPerfMs(tRestore);
                 PruneDestroyedRenderRegistrations();

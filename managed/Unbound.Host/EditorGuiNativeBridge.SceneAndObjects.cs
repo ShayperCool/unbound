@@ -343,7 +343,7 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         s_GuiUndoGroup = null;
         s_GuiUndoGroupName = null;
-        if (!EditorSession.IsPlaying) return null;
+        if (!EditorSession.IsPlaying && !EditorSession.PlayRestorePending) return null;
         EditorApplication.ExitPlaymode();
         EditorSession.ApplyRequest();
         return null;

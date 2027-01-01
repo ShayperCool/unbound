@@ -32,7 +32,7 @@ namespace Unbound.Mcp
             if (save && discard)
                 throw new McpError("invalid_argument", "Cannot specify both 'save: true' and 'discard: true'.");
 
-            if (EditorSession.IsPlaying)
+            if (EditorSession.IsPlaying || EditorSession.PlayRestorePending)
             {
                 EditorApplication.isPlaying = false;
                 EditorSession.ApplyRequest();
@@ -146,7 +146,7 @@ namespace Unbound.Mcp
 
         static JsonNode HandlePlayStop(JsonElement args)
         {
-            if (!EditorSession.IsPlaying)
+            if (!EditorSession.IsPlaying && !EditorSession.PlayRestorePending)
             {
                 return new JsonObject
                 {
