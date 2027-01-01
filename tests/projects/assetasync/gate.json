@@ -26,6 +26,7 @@
     "managed/UnityEngine/Runtime/Loading.AssetReimport.cs",
     "managed/UnityEngine/Runtime/Loading.AssetUnloading.cs",
     "managed/UnityEngine/Runtime/Native.cs",
+    "managed/UnityEngine/Runtime/PlayerLoopDriver.cs",
     "tests/projects/assetbundles/Reference/bundles/lz4/things"
   ]
 }

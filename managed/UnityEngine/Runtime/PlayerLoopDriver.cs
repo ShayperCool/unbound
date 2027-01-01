@@ -1571,7 +1571,11 @@ namespace Unbound.Runtime
             bool leavesPlayMode = EditorSession.IsPlaying && !editorExit;
             if (leavesPlayMode) EditorSession.BeginLeavingPlayMode();
             if (leavesPlayMode && Compat.QuitCallbacksMeasured) EditorHooks.Current.RaisePlayModeStateChanged(3); // PlayModeStateChange.ExitingPlayMode
-            if (leavesPlayMode) Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
+            if (leavesPlayMode)
+            {
+                SceneManagerInternal.CompleteAssetsOnPlayExit();
+                Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
+            }
             if (!Compat.QuitCallbacksMeasured) Application.Internal_Quitting();
             else if (leavesPlayMode) Application.Internal_PlayModeQuitting();
             else Application.Internal_Exiting();

@@ -27,13 +27,19 @@ namespace UnityEngine.Tests
             Application.unloading += unloading;
             EditorApplication.playModeStateChanged += playMode;
             bool wasPlaying = EditorSession.IsPlaying;
+            var finder = Resources.PackedFinder;
             try
             {
                 EditorSession.IsPlaying = playing;
+                SceneManagement.SceneManagerInternal.ResetPending();
+                Resources.PackedFinder = (_, _) => new();
+                Resources.LoadAsync("missing").completed += _ => calls.Add("completed");
                 PlayerLoopDriver.RaiseQuitCallbacks(editorExit);
             }
             finally
             {
+                SceneManagement.SceneManagerInternal.ResetPending();
+                Resources.PackedFinder = finder;
                 EditorSession.EndLeavingPlayMode();
                 EditorSession.IsPlaying = wasPlaying;
                 Application.quitting -= quitting;
@@ -56,7 +62,7 @@ namespace UnityEngine.Tests
         public void LeavingPlayModeRaisesItsMessagesAndApplicationQuittingInPlayMode()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
-            Assert.Equal(new[] { "ExitingPlayMode", "quitting:play:leaving" }, Raised(editorExit: false, playing: true));
+            Assert.Equal(new[] { "ExitingPlayMode", "completed", "quitting:play:leaving" }, Raised(editorExit: false, playing: true));
             Assert.True(EditorApplication.isPlayingOrWillChangePlaymode == EditorSession.IsPlaying);
         }
 
