@@ -376,6 +376,13 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         // What shaders declare, served directly by `RuntimeState` (with or without a renderer).
         "shader-declarations" => s.shader_declarations_req()?.shader_request(request),
         "compute-declarations" => s.shader_declarations_req()?.compute_request(request),
+        "observe-compute-pragmas" => {
+            #[cfg(feature = "runtime-shader-compile")]
+            if let Some(decls) = s.shader_declarations() {
+                decls.observe_compute_pragmas(Path::new(request));
+            }
+            Ok(String::new())
+        }
         "shader-list" => Ok(s.shader_declarations_req()?.all_shaders()),
         "shader-messages" => s.shader_declarations_req()?.shader_messages_request(request),
         "compute-messages" => s.shader_declarations_req()?.compute_messages_request(request),

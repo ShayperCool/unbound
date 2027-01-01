@@ -64,7 +64,7 @@ namespace UnityEngine
             internal Unbound.Runtime.ShaderPassState m_PassState;
             internal object m_CachedMessages;
             internal bool m_MessagesLoaded;
-            internal bool m_MessagesCleared;
+            internal int MessageGeneration;
         }
         readonly ShaderState m_State = new ShaderState();
 
@@ -126,14 +126,20 @@ namespace UnityEngine
         internal string m_AssetFile { get => m_State.m_AssetFile; set => m_State.m_AssetFile = value; }
         /// <summary>Cached compiler messages for <see cref="UnityEditor.ShaderUtil"/> queries.</summary>
         internal object m_CachedMessages { get => m_State.m_CachedMessages; set => m_State.m_CachedMessages = value; }
-        internal bool m_MessagesLoaded { get => m_State.m_MessagesLoaded; set => m_State.m_MessagesLoaded = value; }
-        internal bool m_MessagesCleared { get => m_State.m_MessagesCleared; set => m_State.m_MessagesCleared = value; }
+        internal bool m_MessagesLoaded
+        {
+            get => m_State.m_MessagesLoaded && m_State.MessageGeneration == Unbound.Runtime.ShaderPassInfo.s_Generation;
+            set
+            {
+                m_State.MessageGeneration = Unbound.Runtime.ShaderPassInfo.s_Generation;
+                m_State.m_MessagesLoaded = value;
+            }
+        }
 
         internal void ResetCachedMessages()
         {
             m_CachedMessages = null;
             m_MessagesLoaded = false;
-            m_MessagesCleared = false;
         }
 
         internal void TakeImport(Shader fresh)

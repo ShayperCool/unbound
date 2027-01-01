@@ -391,7 +391,6 @@ namespace UnityEditor
 
         static ShaderMessage[] EnsureShaderMessages(Shader s)
         {
-            if (s.m_MessagesCleared) return (s.m_CachedMessages as ShaderMessage[]) ?? Array.Empty<ShaderMessage>();
             if (s.m_MessagesLoaded) return (s.m_CachedMessages as ShaderMessage[]) ?? Array.Empty<ShaderMessage>();
             ShaderMessage[] fetched = Array.Empty<ShaderMessage>();
             if (!string.IsNullOrEmpty(s.m_AssetFile))
@@ -534,7 +533,6 @@ namespace UnityEditor
             RequireShader(s, nameof(s), "ClearShaderMessages");
             s.m_CachedMessages = Array.Empty<ShaderMessage>();
             s.m_MessagesLoaded = true;
-            s.m_MessagesCleared = true;
         }
 
         public static int GetComputeShaderMessageCount(ComputeShader s)

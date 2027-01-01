@@ -136,6 +136,9 @@ namespace UnityEngine.Tests
                 Assert.Equal(2, ShaderUtil.GetShaderMessageCount(shader));
                 Assert.True(ShaderUtil.ShaderHasError(shader));
                 Assert.Equal(2, fetchCount);
+                AssetDatabase.ApplyRefresh("""{"assets":[],"shadersChanged":true}""");
+                Assert.Equal(2, ShaderUtil.GetShaderMessageCount(shader));
+                Assert.Equal(3, fetchCount);
             }
             finally
             {
@@ -175,6 +178,10 @@ namespace UnityEngine.Tests
                 finally { UnityEngine.Object.DestroyImmediate(fresh, true); }
                 Assert.Equal(1, ShaderUtil.GetComputeShaderMessageCount(compute));
                 Assert.Equal(2, fetchCount);
+
+                AssetDatabase.ApplyRefresh("""{"assets":[],"shadersChanged":true}""");
+                Assert.Equal(1, ShaderUtil.GetComputeShaderMessageCount(compute));
+                Assert.Equal(3, fetchCount);
 
                 Assert.Equal(0, ShaderUtil.GetRayTracingShaderMessageCount(rt));
                 Assert.Empty(ShaderUtil.GetRayTracingShaderMessages(rt));

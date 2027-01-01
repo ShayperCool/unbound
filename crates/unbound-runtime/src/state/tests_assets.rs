@@ -409,6 +409,36 @@ SubShader { Pass {
 
 #[cfg(feature = "runtime-shader-compile")]
 #[test]
+fn compute_pragma_includes_refresh_before_dispatch() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-compute-pragmas-{}-{}",
+        std::process::id(),
+        unbound_project::assetdb::now_unix_ns()
+    ));
+    let assets = dir.join("Assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::create_dir_all(dir.join("CGIncludes")).unwrap();
+    std::fs::write(dir.join("CGIncludes/UnityCG.cginc"), "").unwrap();
+    let file = assets.join("Live.compute");
+    let leaf = assets.join("Kernels.inc");
+    std::fs::write(&file, "#include_with_pragmas \"Kernels.inc\"\n").unwrap();
+    std::fs::write(&leaf, "#pragma kernel First\n").unwrap();
+    let live = live_declarations(&dir);
+    let state = test_runtime_state(&dir, false);
+    state.set_shader_declarations(Some(live.clone()));
+    state.refresh_for_managed();
+    live.observe_compute_pragmas(&file);
+    assert!(!state.refresh_for_managed().1);
+    std::fs::remove_file(&leaf).unwrap();
+    assert!(state.refresh_for_managed().1);
+    live.observe_compute_pragmas(&file);
+    std::fs::write(&leaf, "#pragma kernel Second\n").unwrap();
+    assert!(state.refresh_for_managed().1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "runtime-shader-compile")]
+#[test]
 fn nested_includes_reload_like_clean_compiles() {
     for ext in ["inc", "h", "hlslinc", "hlsl", "cginc", "custom"] {
         let dir = std::env::temp_dir().join(format!(

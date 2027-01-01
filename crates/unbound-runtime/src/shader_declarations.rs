@@ -1022,6 +1022,25 @@ impl ShaderDeclarations {
         state.shader_passes_cached(&self.inputs, shader, pipeline)
     }
 
+    /// FindKernel can use names from include_with_pragmas without ever compiling a kernel.
+    /// Run the compiler's pragma-only scan to register the same resolved and missing paths.
+    /// Import still reports the compiler's diagnostics through compute_messages.
+    pub(crate) fn observe_compute_pragmas(&self, file: &Path) {
+        let Ok(source) = std::fs::read_to_string(file) else {
+            return;
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(compiler) = state.compiler_mut(&self.inputs) {
+            let _ = compiler.compute_pragmas(&unbound_shaders::compute::ComputeProgram {
+                file: file.to_owned(),
+                source,
+            });
+        }
+    }
+
     /// A compute kernel's thread group size `(x, y, z)`. Returning `None` falls back to the
     /// active render backend.
     pub fn compute_kernel_threads(

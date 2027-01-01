@@ -82,20 +82,62 @@ namespace UnityEngine
         {
             internal string m_File;
             internal string[] m_Kernels = Array.Empty<string>();
+            internal int KernelGeneration = ShaderPassInfo.s_Generation;
+            internal bool HasPragmaIncludes;
             internal readonly Dictionary<int, ComputeValue> m_Values = new Dictionary<int, ComputeValue>();
             internal readonly Dictionary<(int Kernel, int Name), ComputeBinding> m_Bound = new Dictionary<(int, int), ComputeBinding>();
             internal readonly HashSet<string> m_Keywords = new HashSet<string>();
             internal readonly Dictionary<(int, string), (uint, uint, uint)> m_Threads = new Dictionary<(int, string), (uint, uint, uint)>();
             internal object m_CachedMessages;
             internal bool m_MessagesLoaded;
+            internal int MessageGeneration;
         }
         readonly ComputeShaderState m_State = new ComputeShaderState();
 
         /// <summary>The file, as the engine's working directory sees it.</summary>
         internal string m_File { get => m_State.m_File; set => m_State.m_File = value; }
-        internal string[] m_Kernels { get => m_State.m_Kernels; set => m_State.m_Kernels = value; }
+        internal string[] m_Kernels
+        {
+            get
+            {
+                if (m_State.KernelGeneration != ShaderPassInfo.s_Generation) RefreshKernelMetadata();
+                return m_State.m_Kernels;
+            }
+            set
+            {
+                m_State.KernelGeneration = ShaderPassInfo.s_Generation;
+                m_State.m_Kernels = value;
+            }
+        }
+
+        // Live include edits do not reimport the .compute asset itself. Keep dispatch values,
+        // bindings and enabled keywords, and refresh only the metadata that can have changed.
+        void RefreshKernelMetadata()
+        {
+            m_Threads.Clear();
+            if (m_State.HasPragmaIncludes && File.Exists(m_File))
+                m_Kernels = ReadKernelNames(File.ReadAllText(m_File), m_File);
+            m_State.KernelGeneration = ShaderPassInfo.s_Generation;
+        }
+
+        string[] ReadKernelNames(string source, string file)
+        {
+            m_State.HasPragmaIncludes = !ProjectInfo.IsStandalonePlayer && !string.IsNullOrEmpty(file)
+                && source?.Contains("include_with_pragmas", StringComparison.Ordinal) == true;
+            if (m_State.HasPragmaIncludes && Native.IsReady)
+                Native.Call("observe-compute-pragmas", file);
+            return ParseKernels(source, file);
+        }
         internal object m_CachedMessages { get => m_State.m_CachedMessages; set => m_State.m_CachedMessages = value; }
-        internal bool m_MessagesLoaded { get => m_State.m_MessagesLoaded; set => m_State.m_MessagesLoaded = value; }
+        internal bool m_MessagesLoaded
+        {
+            get => m_State.m_MessagesLoaded && m_State.MessageGeneration == Unbound.Runtime.ShaderPassInfo.s_Generation;
+            set
+            {
+                m_State.MessageGeneration = Unbound.Runtime.ShaderPassInfo.s_Generation;
+                m_State.m_MessagesLoaded = value;
+            }
+        }
 
         internal void ResetCachedMessages()
         {
@@ -108,6 +150,7 @@ namespace UnityEngine
             m_Name = fresh.m_Name;
             m_File = fresh.m_File;
             m_Kernels = fresh.m_Kernels;
+            m_State.HasPragmaIncludes = fresh.m_State.HasPragmaIncludes;
             m_Threads.Clear();
             ResetCachedMessages();
         }
@@ -572,7 +615,7 @@ namespace UnityEngine
             ComputeShader shader;
             using (ObjectRegistry.AsAssets())
                 shader = new ComputeShader { m_Name = name, m_File = file, IsPersistentAsset = true, hideFlags = HideFlags.NotEditable };
-            shader.m_Kernels = ParseKernels(source, file);
+            shader.m_Kernels = shader.ReadKernelNames(source, file);
             return shader;
         }
 
@@ -632,7 +675,7 @@ namespace UnityEngine
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }
 
-            string[] kernels = ParseKernels(source, fileKey);
+            string[] kernels = ReadKernelNames(source, fileKey);
             if (kernels.Length == 0 && !string.IsNullOrEmpty(sourcePath))
             {
                 // Standalone players precompile `#include_with_pragmas` kernels into packed
@@ -677,7 +720,7 @@ namespace UnityEngine
         {
             if (string.IsNullOrEmpty(m_File) || !File.Exists(m_File)) return false;
             var source = File.ReadAllText(m_File);
-            m_Kernels = ParseKernels(source, m_File);
+            m_Kernels = ReadKernelNames(source, m_File);
             m_Values.Clear();
             m_Bound.Clear();
             m_Keywords.Clear();

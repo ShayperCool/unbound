@@ -53,6 +53,64 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void PragmaIncludeRefreshesKernelNamesBeforeDispatch()
+        {
+            string root = Directory.CreateTempSubdirectory("unbound-pragma-reload-").FullName;
+            string file = Path.Combine(root, "Live.compute");
+            string leaf = Path.Combine(root, "Kernels.inc");
+            const string source = "#include_with_pragmas \"Kernels.inc\"\n";
+            File.WriteAllText(file, source);
+            File.WriteAllText(leaf, "#pragma kernel First\n");
+            var shader = ComputeShader.FromFile(file, "Live", source);
+            try
+            {
+                Assert.True(shader.HasKernel("First"));
+                File.Delete(leaf);
+                AssetDatabase.ApplyRefresh("""{"assets":[],"shadersChanged":true}""");
+                Assert.False(shader.HasKernel("First"));
+                File.WriteAllText(leaf, "#pragma kernel Second\n");
+                AssetDatabase.ApplyRefresh("""{"assets":[],"shadersChanged":true}""");
+                Assert.Equal(0, shader.FindKernel("Second"));
+            }
+            finally
+            {
+                Object.DestroyImmediate(shader, true);
+                Directory.Delete(root, true);
+            }
+        }
+
+        [Fact]
+        public void IncludeRefreshUpdatesLiveComputeThreadSizes()
+        {
+            var saved = Native.CallOverride;
+            int queries = 0;
+            var shader = ComputeShader.FromFile("Assets/Live.compute", "Live", "#pragma kernel Run\n");
+            try
+            {
+                Native.CallOverride = (method, request) => method == "compute-kernel-threads"
+                    ? (++queries == 1 ? """{"x":4,"y":1,"z":1}""" : """{"x":8,"y":1,"z":1}""")
+                    : saved?.Invoke(method, request);
+                uint Width()
+                {
+                    shader.GetKernelThreadGroupSizes(0, out var x, out _, out _);
+                    return x;
+                }
+                Assert.Equal(4u, Width());
+                AssetDatabase.ApplyRefresh("""{"assets":[],"shadersChanged":false}""");
+                Assert.Equal(4u, Width());
+                AssetDatabase.ApplyRefresh("""{"assets":[],"shadersChanged":true}""");
+                Assert.Equal(8u, Width());
+                Assert.Equal(8u, Width());
+                Assert.Equal(2, queries);
+            }
+            finally
+            {
+                Native.CallOverride = saved;
+                Object.DestroyImmediate(shader, true);
+            }
+        }
+
+        [Fact]
         public void ShaderRefreshUsesRecordedChangesEvenWithoutListingChanges()
         {
             int before = ShaderPassInfo.s_Generation;
