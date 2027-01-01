@@ -55,8 +55,9 @@ namespace UnityEngine
             readonly LinkedListNode<AssetBundleRequest> m_Node;
             List<long> m_Ids;
             HashSet<long> m_Seen;
-            string m_Key;
-            List<YDocument> m_Documents;
+            string m_Key, m_ReloadKey;
+            List<YDocument> m_Documents, m_Reload;
+            NameMatches m_Matches;
             int m_Next;
 
             internal PendingAsset(AssetBundle owner, string name, Type type, RequestKind kind,
@@ -67,15 +68,16 @@ namespace UnityEngine
             {
                 if (m_Owner.m_AssetFile == null) return false;
                 var guid = m_Owner.AssetGuid;
-                var matches = m_Kind == RequestKind.All ? default : m_Owner.Lookup(m_Name);
-                int count = m_Kind == RequestKind.All ? m_Owner.m_Container.Count : matches.Count;
+                if (m_Kind != RequestKind.All && m_Next == 0) m_Matches = m_Owner.Lookup(m_Name);
+                int count = m_Kind == RequestKind.All ? m_Owner.m_Container.Count : m_Matches.Count;
                 if (count == 0) return false;
+                m_Ids?.Clear();
+                m_Documents = m_Reload = null;
                 if (m_Kind == RequestKind.Single
-                    && BundleFiles.TryGetLoaded(guid, matches[0].Asset, out var existing)
+                    && BundleFiles.TryGetLoaded(guid, m_Matches[m_Next].Asset, out var existing)
                     && Typed(existing, m_Type) != null) return false;
-                (m_Ids ??= new()).Clear();
+                m_Ids ??= new();
                 (m_Seen ??= new()).Clear();
-                m_Documents = null;
                 if (m_Kind == RequestKind.All)
                 {
                     int end = Math.Min(count, m_Next + RootsPerBatch);
@@ -87,32 +89,39 @@ namespace UnityEngine
                 }
                 else
                 {
-                    int end = m_Kind == RequestKind.Single ? 1 : matches.Count;
-                    for (int i = 0; i < end; i++) m_Owner.CollectSubset(matches[i], m_Ids, m_Seen);
+                    int end = m_Kind == RequestKind.Single ? m_Next + 1 : count;
+                    for (int i = m_Next; i < end; i++) m_Owner.CollectSubset(m_Matches[i], m_Ids, m_Seen);
                 }
-                m_Key = BundleFiles.PrepareKey(guid, m_Ids);
-                return m_Key != null;
+                (m_Key, m_ReloadKey) = BundleFiles.PrepareKeys(guid, m_Ids);
+                return m_Key != null || m_ReloadKey != null;
             }
 
             protected override void Prepare()
             {
                 // Only an immutable native key crosses the thread boundary. A speculative
                 // closure does not consume any IDs if a sync load wins or Play is stopped.
-                try { m_Documents = Native.LoadDocuments(m_Key); }
+                try
+                {
+                    if (m_ReloadKey != null) m_Reload = Native.LoadDocuments(m_ReloadKey);
+                    if (m_Key != null && !Cancelled) m_Documents = Native.LoadDocuments(m_Key);
+                }
                 catch (InvalidOperationException) { } // hosts without selective loading use LoadSubset's fallback
             }
 
             protected override bool Integrate(AsyncOperationState state)
             {
                 if (m_Owner.m_NativeId == 0) return true;
-                if (m_Ids != null) BundleFiles.LoadSubset(m_Owner.AssetGuid, m_Ids, m_Documents);
+                if (m_Ids != null) BundleFiles.LoadSubset(m_Owner.AssetGuid, m_Ids, m_Documents, m_Reload);
                 if (Cancelled || state.Generation?.Retired == true) return true;
                 if (m_Kind == RequestKind.All && m_Owner.m_AssetFile != null && m_Next < m_Owner.m_Container.Count)
                     return false;
                 Object[] values;
                 if (m_Kind == RequestKind.Single)
                 {
-                    var value = m_Owner.LoadAsset(m_Name, m_Type);
+                    var value = m_Next < m_Matches.Count
+                        ? m_Owner.MatchAsset(m_Matches[m_Next++], m_Type, m_Owner.AssetGuid, preload: false)
+                        : null;
+                    if (value == null && m_Next < m_Matches.Count) return false;
                     values = value == null ? Array.Empty<Object>() : new[] { value };
                 }
                 else values = m_Kind == RequestKind.All ? m_Owner.CollectAll(m_Type)

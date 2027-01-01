@@ -524,12 +524,14 @@ impl Archive {
     }
 }
 
-/// Parsed mode for a `bundle:[header:|ids:|closure:|prepare:]<id>/<file>[#...]` document request key.
+/// Parsed mode for a `bundle:[header:|ids:|closure:|prepare:|accept:]<id>/<file>[#...]` document request key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DocumentsRequest {
     Full,
     Header,
     Ids(Vec<i64>),
+    /// Main-thread integration accepted these speculative documents.
+    Accept(Vec<i64>),
     Closure {
         seeds: Vec<i64>,
         skip: Vec<i64>,
@@ -568,11 +570,20 @@ pub fn parse_documents_key(key: &str) -> Result<(u64, &str, DocumentsRequest)> {
             },
             target,
         )
-    } else if let Some(rest) = key.strip_prefix("ids:") {
+    } else if let Some(rest) = key
+        .strip_prefix("ids:")
+        .or_else(|| key.strip_prefix("accept:"))
+    {
         let (target, ids_str) = rest
             .rsplit_once('#')
             .context("a bundle ids key is bundle:ids:<id>/<file>#<id1>,<id2>,...")?;
-        (DocumentsRequest::Ids(parse_id_list(ids_str)?), target)
+        let ids = parse_id_list(ids_str)?;
+        let mode = if key.starts_with("accept:") {
+            DocumentsRequest::Accept(ids)
+        } else {
+            DocumentsRequest::Ids(ids)
+        };
+        (mode, target)
     } else {
         (DocumentsRequest::Full, key)
     };
@@ -624,6 +635,19 @@ impl OpenBundle {
         self.documents_for_request_with_texture_mode(file, mode, texture_mode)
     }
 
+    fn decoded_ids(&self, file: &str) -> Arc<RwLock<HashSet<i64>>> {
+        let mut map = self
+            .closure_decoded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ids) = map.get(file) {
+            return ids.clone();
+        }
+        let ids = Arc::new(RwLock::new(HashSet::new()));
+        map.insert(file.to_owned(), ids.clone());
+        ids
+    }
+
     pub fn documents_for_request_with_texture_mode(
         &self,
         file: &str,
@@ -631,6 +655,13 @@ impl OpenBundle {
         texture_mode: TextureInlineMode,
     ) -> Result<Vec<unbound_yaml::Document>> {
         match mode {
+            DocumentsRequest::Accept(ids) => {
+                self.decoded_ids(file)
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(ids);
+                Ok(Vec::new())
+            }
             DocumentsRequest::Header => self.archive.header_documents(file),
             DocumentsRequest::Ids(ids) => {
                 self.archive
@@ -645,15 +676,7 @@ impl OpenBundle {
                 if seeds.is_empty() {
                     return Ok(Vec::new());
                 }
-                let decoded_lock = {
-                    let mut map = self
-                        .closure_decoded
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    map.entry(file.to_string())
-                        .or_insert_with(|| Arc::new(RwLock::new(HashSet::new())))
-                        .clone()
-                };
+                let decoded_lock = self.decoded_ids(file);
                 let docs = {
                     let seen = decoded_lock.read().unwrap_or_else(|e| e.into_inner());
                     if skip.is_empty() {

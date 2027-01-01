@@ -252,6 +252,28 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void TypedShortNamePreparesOnlyThroughFirstMatchingCandidate()
+        {
+            m_Bundle.m_Container.Add(("assets/other/stone.mat", 0, 0, 43));
+            m_Bundle.m_Container.Add(("assets/last/stone.mat", 0, 0, 44));
+            var reads = new List<(string, int)>();
+            Native.DocumentLoaderOverride = key =>
+            {
+                reads.Add((key, Environment.CurrentManagedThreadId));
+                var doc = Document(long.Parse(key.Split('#')[1]));
+                if (doc.FileId == 42) (doc.ClassId, doc.TypeName) = (49, "TextAsset");
+                return new() { doc };
+            };
+            var op = m_Bundle.LoadAssetAsync<Material>("stone");
+            Pump(op);
+            Assert.IsType<Material>(op.asset);
+            Assert.Equal(2, reads.Count);
+            Assert.EndsWith("#42", reads[0].Item1);
+            Assert.EndsWith("#43", reads[1].Item1);
+            Assert.All(reads, read => Assert.NotEqual(m_Main, read.Item2));
+        }
+
+        [Fact]
         public void MultiBatchAllAssetsRetainsOrderAndYieldsBetweenGroups()
         {
             for (int i = 43; i < 142; i++) m_Bundle.m_Container.Add(($"assets/{i}.mat", 0, 0, i));

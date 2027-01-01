@@ -654,6 +654,9 @@ fn lzma_bundle_achieves_real_lz77_compression_and_decodes_in_both_backends() {
 #[test]
 fn speculative_worker_decode_does_not_consume_bundle_objects() {
     use super::{OpenBundle, parse_documents_key};
+    let _lock = super::tests_storage::CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/projects/assetbundles/Reference/bundles/lz4/things");
     let archive = Archive::open_file(&path, 0, 0).unwrap();
@@ -690,4 +693,20 @@ fn speculative_worker_decode_does_not_consume_bundle_objects() {
     });
     assert!(read("closure").iter().any(|d| d.file_id == texture.file_id));
     assert!(read("closure").is_empty());
+
+    // A speculative read followed by main-thread acceptance also skips shared
+    // dependencies, without re-sending the whole loaded set with each new root.
+    let docs = archive.documents(&file).unwrap();
+    let go = docs.iter().find(|d| d.class_id == 1).unwrap().file_id;
+    let request = |mode: &str, id: i64| {
+        let key = format!("bundle:{mode}:1/{file}#{id}");
+        let (_, target, request) = parse_documents_key(&key).unwrap();
+        bundle.documents_for_request(target, request, true).unwrap()
+    };
+    let closure = request("prepare", go);
+    let dep = closure.iter().find(|d| d.class_id == 4).unwrap().file_id;
+    assert!(request("accept", dep).is_empty());
+    let next = request("prepare", go);
+    assert!(next.iter().any(|d| d.file_id == go));
+    assert!(!next.iter().any(|d| d.file_id == dep));
 }

@@ -423,8 +423,10 @@ namespace UnityEngine.Tests
             Assert.Contains(7002UL, s_ReleasedTextures);
         }
 
-        [Fact]
-        public void UnloadUnusedAssetsEvictsUnreferencedOpenBundleLeafAndReloadsViaBundleIds()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void UnloadUnusedAssetsEvictsUnreferencedOpenBundleLeafAndReloadsViaBundleIds(bool async)
         {
             var headerDoc = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
   m_Name: open_evict
@@ -468,7 +470,17 @@ namespace UnityEngine.Tests
 
                 // Reloading the evicted texture from the still-open bundle must use bundle:ids:
                 // (bypassing native closure_decoded which already saw id 101) and succeed cleanly.
-                var reloaded = bundle.LoadAsset<Texture2D>("assets/ephemeral.png");
+                int reader = 0;
+                var load = s_LoadDocuments;
+                s_LoadDocuments = key =>
+                {
+                    if (key.StartsWith("bundle:ids:", StringComparison.Ordinal)) reader = Environment.CurrentManagedThreadId;
+                    return load(key);
+                };
+                var reloaded = async ? (Texture2D)bundle.LoadAssetAsync<Texture2D>("assets/ephemeral.png").asset
+                    : bundle.LoadAsset<Texture2D>("assets/ephemeral.png");
+                Assert.NotEqual(0, reader);
+                Assert.Equal(async, reader != Environment.CurrentManagedThreadId);
                 Assert.NotNull(reloaded);
                 Assert.Equal("ephemeral", reloaded.name);
                 Assert.Contains(s_LoadKeys, k => k.StartsWith($"bundle:ids:{bundle.m_NativeId}/CAB-open-evict#101", StringComparison.Ordinal));

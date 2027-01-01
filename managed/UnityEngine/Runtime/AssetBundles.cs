@@ -945,22 +945,28 @@ namespace UnityEngine
             var matches = Lookup(name);
             for (int index = 0; index < matches.Count; index++)
             {
-                var entry = matches[index];
-                if (fileGuid != null && BundleFiles.TryGetLoaded(fileGuid, entry.Asset, out var existing))
-                {
-                    var direct = Typed(existing, type);
-                    if (direct != null) return direct;
-                }
-                PreloadSubset(entry);
-                var found = Typed(Resolve(entry.Asset), type);
+                var found = MatchAsset(matches[index], type, fileGuid, preload: true);
                 if (found != null) return found;
-                // A sub-asset of the entry (a texture's sprite).
-                for (int i = entry.PreloadIndex; i < entry.PreloadIndex + entry.PreloadSize && i < m_PreloadTable.Count; i++)
-                {
-                    if (i < m_PreloadIsLocal.Count && !m_PreloadIsLocal[i]) continue;
-                    found = Typed(Resolve(m_PreloadTable[i]), type);
-                    if (found != null && found.m_Name == Resolve(entry.Asset)?.m_Name) return found;
-                }
+            }
+            return null;
+        }
+
+        Object MatchAsset(BundleEntry entry, Type type, string fileGuid, bool preload)
+        {
+            if (fileGuid != null && BundleFiles.TryGetLoaded(fileGuid, entry.Asset, out var existing))
+            {
+                var direct = Typed(existing, type);
+                if (direct != null) return direct;
+            }
+            if (preload) PreloadSubset(entry);
+            var main = Resolve(entry.Asset);
+            var found = Typed(main, type);
+            if (found != null) return found;
+            for (int i = entry.PreloadIndex; i < entry.PreloadIndex + entry.PreloadSize && i < m_PreloadTable.Count; i++)
+            {
+                if (i < m_PreloadIsLocal.Count && !m_PreloadIsLocal[i]) continue;
+                found = Typed(Resolve(m_PreloadTable[i]), type);
+                if (found != null && found.m_Name == main?.m_Name) return found;
             }
             return null;
         }
@@ -1517,14 +1523,27 @@ namespace Unbound.Runtime
             if (hasVfx) NameBuiltGraphs(entry);
         }
 
-        internal static string PrepareKey(string guid, List<long> ids)
+        internal static (string Closure, string Reload) PrepareKeys(string guid, List<long> ids)
         {
             if (ids.Count == 0 || !s_Files.TryGetValue(guid, out var entry)
-                || entry.FullyLoaded || entry.ClosureUnsupported
+                || entry.ClosureUnsupported
                 || (s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out _)))
-                return null;
+                return default;
             var missing = MissingIds(entry, ids);
-            return missing.Count == 0 ? null : ClosureKey(entry, missing, prepare: true);
+            List<long> reload = null;
+            if (entry.UnloadedIds != null)
+            {
+                int keep = 0;
+                for (int i = 0; i < missing.Count; i++)
+                {
+                    long id = missing[i];
+                    if (entry.UnloadedIds.Contains(id)) (reload ??= new()).Add(id);
+                    else missing[keep++] = id;
+                }
+                missing.RemoveRange(keep, missing.Count - keep);
+            }
+            return (entry.FullyLoaded || missing.Count == 0 ? null : DocumentKey(entry, missing, "prepare"),
+                reload == null ? null : DocumentKey(entry, reload, "ids"));
         }
 
         static List<long> MissingIds(Entry entry, IReadOnlyList<long> ids)
@@ -1541,10 +1560,10 @@ namespace Unbound.Runtime
             return missing;
         }
 
-        static string ClosureKey(Entry entry, List<long> missing, bool prepare)
+        static string DocumentKey(Entry entry, List<long> missing, string mode)
         {
             var inv = System.Globalization.CultureInfo.InvariantCulture;
-            var sb = new System.Text.StringBuilder(prepare ? "bundle:prepare:" : "bundle:closure:");
+            var sb = new System.Text.StringBuilder("bundle:").Append(mode).Append(':');
             sb.Append(entry.Bundle.m_NativeId.ToString(inv));
             sb.Append('/');
             sb.Append(entry.File);
@@ -1552,7 +1571,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < missing.Count; i++)
             {
                 if (i > 0) sb.Append(',');
-                sb.Append(missing[i].ToString(inv));
+                sb.Append(inv, $"{missing[i]}");
             }
             return sb.ToString();
         }
@@ -1572,7 +1591,7 @@ namespace Unbound.Runtime
             var missing = MissingIds(entry, ids);
             if (missing.Count == 0) return true;
             List<YDocument> docs;
-            try { docs = prepared ?? Native.LoadDocuments(ClosureKey(entry, missing, prepare: false)); }
+            try { docs = prepared ?? Native.LoadDocuments(DocumentKey(entry, missing, "closure")); }
             catch (InvalidOperationException)
             {
                 entry.ClosureUnsupported = true;
@@ -1641,6 +1660,14 @@ namespace Unbound.Runtime
                     }
                 }
                 ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f, hasVfx), targetFile: entry.Loaded);
+                if (prepared != null && Native.IsReady && Native.DocumentLoaderOverride == null
+                    && entry.Bundle.m_NativeId != 0)
+                {
+                    // Only accepted documents advance the native incremental closure set.
+                    var accepted = new List<long>(docs.Count);
+                    foreach (var doc in docs) accepted.Add(doc.FileId);
+                    Native.LoadDocuments(DocumentKey(entry, accepted, "accept"));
+                }
             }
             // Remember requested IDs that do not produce UnityEngine.Object instances (such as
             // MonoScript 115, AssetBundle 142, or missing scripts) so repeated lookups do not
@@ -1682,7 +1709,7 @@ namespace Unbound.Runtime
         /// <see cref="UnityEngine.Resources.UnloadUnusedAssets"/> via <c>bundle:ids:</c> (bypassing
         /// native closure deduplication), falling back to full documents if the host does not
         /// support <c>bundle:ids:</c>.</summary>
-        static void ReloadUnloadedIds(Entry entry, string guid, IReadOnlyList<long> ids)
+        static void ReloadUnloadedIds(Entry entry, string guid, IReadOnlyList<long> ids, List<YDocument> prepared = null)
         {
             if (entry.UnloadedIds == null || entry.UnloadedIds.Count == 0 || ids == null || ids.Count == 0)
                 return;
@@ -1696,30 +1723,18 @@ namespace Unbound.Runtime
                     (toReload ??= new List<long>()).Add(id);
             }
             if (toReload == null) return;
-            List<YDocument> docs = null;
-            bool hasPrepopulatedDocs = s_Documents.TryGetValue((entry.Bundle, entry.File), out var cachedWeak)
-                && cachedWeak.TryGetTarget(out _);
-            if (!hasPrepopulatedDocs && !entry.ClosureUnsupported && entry.Bundle != null && entry.Bundle.m_NativeId != 0)
+            List<YDocument> docs = prepared;
+            if (docs != null && docs.Count != toReload.Count)
             {
-                try
-                {
-                    var inv = System.Globalization.CultureInfo.InvariantCulture;
-                    var sb = new System.Text.StringBuilder("bundle:ids:");
-                    sb.Append(entry.Bundle.m_NativeId.ToString(inv));
-                    sb.Append('/');
-                    sb.Append(entry.File);
-                    sb.Append('#');
-                    for (int i = 0; i < toReload.Count; i++)
-                    {
-                        if (i > 0) sb.Append(',');
-                        sb.Append(toReload[i].ToString(inv));
-                    }
-                    docs = Native.LoadDocuments(sb.ToString());
-                }
-                catch (InvalidOperationException)
-                {
-                    docs = null;
-                }
+                // A synchronous reader may have restored a subset during preparation.
+                var wanted = new HashSet<long>(toReload);
+                docs.RemoveAll(doc => !wanted.Contains(doc.FileId));
+            }
+            if (docs == null && !entry.ClosureUnsupported && entry.Bundle != null && entry.Bundle.m_NativeId != 0
+                && !(s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out _)))
+            {
+                try { docs = Native.LoadDocuments(DocumentKey(entry, toReload, "ids")); }
+                catch (InvalidOperationException) { }
             }
             if (docs == null)
             {
@@ -1744,11 +1759,11 @@ namespace Unbound.Runtime
         /// <summary>Selectively decodes and builds only the requested local object IDs and their
         /// transitive local closure so <see cref="UnityEngine.AssetBundle.LoadAsset"/> avoids
         /// decoding every unrelated asset in a large bundle.</summary>
-        internal static void LoadSubset(string guid, List<long> ids, List<YDocument> prepared = null)
+        internal static void LoadSubset(string guid, List<long> ids, List<YDocument> prepared = null, List<YDocument> reload = null)
         {
             if (ids == null || ids.Count == 0 || !s_Files.TryGetValue(guid, out var entry)) return;
             if (entry.UnloadedIds != null)
-                ReloadUnloadedIds(entry, guid, ids);
+                ReloadUnloadedIds(entry, guid, ids, reload);
             if (entry.FullyLoaded) return;
             if (!LoadClosure(entry, guid, ids, prepared))
                 LoadFull(entry, guid);
