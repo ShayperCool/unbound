@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Runtime.InteropServices;
 using UnityEngine;
 using Unbound.Box2D.Dynamics;
@@ -15,7 +14,8 @@ namespace Unbound.Runtime
     {
         static readonly Dictionary<GameObject, Effector2D> s_Effectors = new Dictionary<GameObject, Effector2D>();
         static readonly HashSet<Contact> s_Overrides = new HashSet<Contact>();
-        static readonly Dictionary<Contact, List<PlatformEffector2D>> s_PlatformContacts = new Dictionary<Contact, List<PlatformEffector2D>>();
+        // Each side of a contact can contribute at most one platform.
+        static readonly Dictionary<Contact, (PlatformEffector2D first, PlatformEffector2D second)> s_PlatformContacts = new();
         internal static void Reset() { s_Effectors.Clear(); s_Overrides.Clear(); s_PlatformContacts.Clear(); }
         internal static void Add(Effector2D effector) { s_Effectors[effector.m_GameObject] = effector; Refilter(effector); }
         internal static void Remove(Effector2D effector)
@@ -24,10 +24,14 @@ namespace Unbound.Runtime
             if (effector is PlatformEffector2D platform)
             {
                 platform.ClearContacts();
-                if (s_PlatformContacts.Count > 0)
+                foreach (var (contact, tracked) in s_PlatformContacts)
                 {
-                    foreach (var contact in s_PlatformContacts.Keys.ToArray())
-                        if (s_PlatformContacts[contact].Remove(platform) && s_PlatformContacts[contact].Count == 0) s_PlatformContacts.Remove(contact);
+                    if (ReferenceEquals(tracked.first, platform))
+                    {
+                        if (tracked.second == null) s_PlatformContacts.Remove(contact);
+                        else s_PlatformContacts[contact] = (tracked.second, null);
+                    }
+                    else if (ReferenceEquals(tracked.second, platform)) s_PlatformContacts[contact] = (tracked.first, null);
                 }
             }
             Refilter(effector);
@@ -52,7 +56,10 @@ namespace Unbound.Runtime
         {
             if (s_PlatformContacts.Count == 0 && s_Overrides.Count == 0) return;
             if (s_PlatformContacts.Count > 0 && s_PlatformContacts.Remove(contact, out var platforms))
-                foreach (var platform in platforms) platform.Forget(contact);
+            {
+                platforms.first.Forget(contact);
+                platforms.second?.Forget(contact);
+            }
             if (s_Overrides.Count > 0 && s_Overrides.Remove(contact)) { contact.ResetFriction(); contact.ResetRestitution(); }
         }
         internal static void PreSolve(Contact contact, Collider2D a, Collider2D b)
@@ -75,8 +82,8 @@ namespace Unbound.Runtime
                 var right = ((Vector2)p.transform.TransformVector(rotation * Vector3.right)).normalized;
                 if (p.m_OneWay)
                 {
-                    if (!s_PlatformContacts.TryGetValue(contact, out var tracked)) s_PlatformContacts[contact] = tracked = new List<PlatformEffector2D>(2);
-                    if (!tracked.Contains(p)) tracked.Add(p);
+                    if (!s_PlatformContacts.TryGetValue(contact, out var tracked)) s_PlatformContacts[contact] = (p, null);
+                    else if (!ReferenceEquals(tracked.first, p) && tracked.second == null) s_PlatformContacts[contact] = (tracked.first, p);
                     bool outside = p.m_SurfaceArc <= 0f || (p.m_SurfaceArc < 360f && Vector2.Dot(up, outward) <= Mathf.Cos(p.m_SurfaceArc * .5f * Mathf.Deg2Rad));
                     if (p.Ignore(contact, other, outside)) contact.SetEnabled(false);
                 }

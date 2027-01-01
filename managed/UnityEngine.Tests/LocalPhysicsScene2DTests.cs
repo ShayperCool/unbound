@@ -351,6 +351,7 @@ namespace UnityEngine.Tests
             var body = Box("Floating", Vector2.zero, a);
             body.gravityScale = 0f;
             body.gameObject.AddComponent<BoxCollider2D>().offset = Vector2.right * 2f;
+            Volume(Make("PlainTrigger", Vector2.zero, b), 0f, 6f);
             var other = Box("Other", Vector2.zero, b);
             other.gravityScale = 0f;
             Step(a.GetPhysicsScene2D(), 1);
@@ -364,6 +365,41 @@ namespace UnityEngine.Tests
             body.position = Vector2.right * 10f;
             Step(a.GetPhysicsScene2D(), 1);
             Assert.Equal(Vector2.zero, body.totalForce);
+        }
+
+        [Fact]
+        public void ContactEffectorsSkipVolumeScanAndReusePlatformTracking()
+        {
+            var scene = LocalScene();
+            var platform = Floor("Platform", Vector2.zero, scene);
+            platform.GetComponent<Collider2D>().usedByEffector = true;
+            platform.AddComponent<PlatformEffector2D>().surfaceArc = 0f;
+            var through = Box("Passing", Vector2.up * .9f, scene);
+            var conveyor = Floor("Conveyor", Vector2.right * 8f, scene);
+            conveyor.GetComponent<Collider2D>().usedByEffector = true;
+            var surface = conveyor.AddComponent<SurfaceEffector2D>();
+            surface.speed = 4f;
+            surface.forceScale = 1f;
+            var carried = Box("Carried", new Vector2(8f, .9f), scene);
+            long visits = Unbound.Runtime.Physics2DWorld.s_EffectorPairVisits;
+            Step(scene.GetPhysicsScene2D(), 1);
+            Assert.Equal(visits, Unbound.Runtime.Physics2DWorld.s_EffectorPairVisits);
+            Assert.Equal(4f, carried.linearVelocity.x);
+            var contact = through.m_Body.ContactEdges.First.Value.Contact;
+            Assert.False(contact.IsEnabled);
+            var a = (Collider2D)contact.FixtureA.UserData;
+            var b = (Collider2D)contact.FixtureB.UserData;
+            // Repeated entry and exit with the same solved manifold isolates the
+            // effector bookkeeping from the solver's contact pool.
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 100; i++)
+            {
+                Unbound.Runtime.Physics2DEffectors.End(contact);
+                contact.SetEnabled(true);
+                Unbound.Runtime.Physics2DEffectors.PreSolve(contact, a, b);
+            }
+            Assert.Equal(before, GC.GetAllocatedBytesForCurrentThread());
+            Assert.False(contact.IsEnabled);
         }
 
         [Fact]
