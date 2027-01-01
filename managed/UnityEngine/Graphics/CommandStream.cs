@@ -393,6 +393,11 @@ namespace Unbound.Runtime
         /// <summary>Base handle for native dynamic 2D sprite batch meshes, matching
         /// <c>unbound_world::sprite_batch::SPRITE_BATCH_HANDLE_BASE</c>.</summary>
         internal const ulong SpriteBatchHandleBase = 1UL << 62;
+        /// <summary>Matches <c>DYNAMIC_HANDLE_IDLE_FRAMES (120) + 1</c> in
+        /// <c>crates/unbound-world/src/sprite_batch.rs</c> so 2D-to-3D transitions keep ticking
+        /// <see cref="Native.SpriteBatchEndFrame"/> long enough to evict cached batches (8 frames)
+        /// and retire excess GPU dynamic mesh buffers (120 frames), then go completely silent.</summary>
+        internal const int SpriteBatchIdleDrainFrames = 121;
 
         /// <summary>Resource handles referenced by buffered commands since the last <see cref="Flush"/>,
         /// allowing out-of-band resource mutations on unrelated handles to skip splitting the stream.</summary>
@@ -406,12 +411,13 @@ namespace Unbound.Runtime
         static bool s_PendingPlugin;
         static int s_PendingEndFrames;
         static bool s_HasExternalTextures;
-        static bool s_SpriteBatchTouchedThisFrame;
+        static int s_SpriteBatchIdleFramesRemaining;
         static long s_FlushCount;
 
         internal static long FlushCount => s_FlushCount;
-        internal static bool SpriteBatchTouchedThisFrame => s_SpriteBatchTouchedThisFrame;
-        internal static void MarkSpriteBatchTouched() => s_SpriteBatchTouchedThisFrame = true;
+        internal static int SpriteBatchIdleFramesRemaining => s_SpriteBatchIdleFramesRemaining;
+        internal static bool SpriteBatchTouchedThisFrame => s_SpriteBatchIdleFramesRemaining > 0;
+        internal static void MarkSpriteBatchTouched() => s_SpriteBatchIdleFramesRemaining = SpriteBatchIdleDrainFrames;
         internal static void MarkExternalTextureCreated() => s_HasExternalTextures = true;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -420,7 +426,7 @@ namespace Unbound.Runtime
             if (mesh != s_LastPendingMesh)
             {
                 if (mesh >= SpriteBatchHandleBase)
-                    s_SpriteBatchTouchedThisFrame = true;
+                    s_SpriteBatchIdleFramesRemaining = SpriteBatchIdleDrainFrames;
                 s_PendingMeshes.Add(mesh);
                 s_LastPendingMesh = mesh;
             }
@@ -901,9 +907,9 @@ namespace Unbound.Runtime
             s_PendingEndFrames++;
             U8(EndFrameOp);
             Flush();
-            if (s_SpriteBatchTouchedThisFrame)
+            if (s_SpriteBatchIdleFramesRemaining > 0)
             {
-                s_SpriteBatchTouchedThisFrame = false;
+                s_SpriteBatchIdleFramesRemaining--;
                 Native.SpriteBatchEndFrame();
             }
             FrameTimings.MarkGpuFrameSubmitted();
@@ -2413,7 +2419,7 @@ namespace Unbound.Runtime
             s_EmittedPropSets.Clear();
             s_Properties.Clear();
             s_SharedArrays.Clear();
-            s_SpriteBatchTouchedThisFrame = false;
+            s_SpriteBatchIdleFramesRemaining = 0;
         }
 
         /// <summary>An array value as floats: its components per element and its data.</summary>

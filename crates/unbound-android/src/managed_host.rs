@@ -4791,7 +4791,6 @@ fn resolve_gc_heap_hard_limit(
 /// `configProperties` rules, while `DOTNET_GC*` / `COMPlus_GC*` env vars take precedence natively
 /// when set).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
 fn build_coreclr_host_properties(
     tpa_str: String,
     managed_dir_str: &str,

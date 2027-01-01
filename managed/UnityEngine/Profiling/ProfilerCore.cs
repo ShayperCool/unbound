@@ -396,6 +396,7 @@ namespace Unbound.Runtime.Profiling
             public string PendingName;
             public ushort PendingCategory;
             public bool Running;
+            public bool Disposed;
             public bool TracksGcAlloc;
             public bool Sum;
             public bool Wrap;
@@ -489,6 +490,7 @@ namespace Unbound.Runtime.Profiling
             bool tracksGcAlloc;
             lock (recorder)
             {
+                if (running && recorder.Disposed) return;
                 changed = recorder.Running != running;
                 if (changed) recorder.Running = running;
                 tracksGcAlloc = recorder.TracksGcAlloc;
@@ -527,13 +529,13 @@ namespace Unbound.Runtime.Profiling
                     PendingCategory = pendingCategory,
                 };
                 s_Recorders[recorder.Handle] = recorder;
-                var stat = StatOf(statHandle) ?? (pendingName != null && s_StatsByName.TryGetValue(pendingName, out var named) ? named : null);
-                if (stat != null) Attach(recorder, stat);
                 if (startNow)
                 {
                     if (Interlocked.Increment(ref s_RunningRecorderCount) == 1)
                         Volatile.Write(ref s_FrameStart, Stopwatch.GetTimestamp());
                 }
+                var stat = StatOf(statHandle) ?? (pendingName != null && s_StatsByName.TryGetValue(pendingName, out var named) ? named : null);
+                if (stat != null) Attach(recorder, stat);
                 if (stat?.Name == "GC.Alloc") WarnGcAlloc();
                 return recorder.Handle;
             }
@@ -586,7 +588,21 @@ namespace Unbound.Runtime.Profiling
                     recorder.Stat.Recorders = recorders.ToArray();
                 }
             }
-            SetRecorderRunning(recorder, false);
+            bool wasRunning;
+            bool tracksGcAlloc;
+            lock (recorder)
+            {
+                recorder.Disposed = true;
+                wasRunning = recorder.Running;
+                recorder.Running = false;
+                tracksGcAlloc = recorder.TracksGcAlloc;
+            }
+            if (wasRunning)
+            {
+                Interlocked.Decrement(ref s_RunningRecorderCount);
+                if (tracksGcAlloc)
+                    Interlocked.Decrement(ref s_GcAllocRecorderCount);
+            }
         }
 
         /// <summary>A recorder's current value: a counter's value, or what its marker summed so far
@@ -774,9 +790,8 @@ namespace Unbound.Runtime.Profiling
             int frame = Time.frameCount;
             if (Volatile.Read(ref s_OsMemorySampleValid))
             {
-                long nowFast = Stopwatch.GetTimestamp();
                 if (Volatile.Read(ref s_OsMemorySampleFrame) == frame
-                    || (nowFast - Volatile.Read(ref s_OsMemorySampleTicks)) < s_OsMemoryTtlTicks)
+                    || (Stopwatch.GetTimestamp() - Volatile.Read(ref s_OsMemorySampleTicks)) < s_OsMemoryTtlTicks)
                 {
                     workingSetBytes = Volatile.Read(ref s_CachedWorkingSetBytes);
                     reservedBytes = Volatile.Read(ref s_CachedReservedMemoryBytes);

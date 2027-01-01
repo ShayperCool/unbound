@@ -66,6 +66,18 @@ namespace UnityEngine.Tests
                 }
                 Assert.Equal(0, ProfilerCore.ActiveRecorderCount);
 
+                // 3b. Starting a disposed recorder (including racing SetRecorderRunning on a
+                // previously resolved Recorder reference) must never resurrect ActiveRecorderCount.
+                ulong disposedHandle = ProfilerCore.CreateRecorder(0, ushort.MaxValue, "GC Allocated In Frame", 1, ProfilerRecorderOptions.StartImmediately);
+                var disposedObj = ProfilerCore.RecorderOf(disposedHandle);
+                Assert.NotNull(disposedObj);
+                Assert.Equal(1, ProfilerCore.ActiveRecorderCount);
+                ProfilerCore.ReleaseRecorder(disposedHandle);
+                Assert.Equal(0, ProfilerCore.ActiveRecorderCount);
+                ProfilerCore.SetRecorderRunning(disposedObj, true);
+                Assert.Equal(0, ProfilerCore.ActiveRecorderCount);
+                Assert.False(disposedObj.Running);
+
                 // 4. OS memory sampling deduplicates across all 3 memory stats + Profiler getters in one frame.
                 Time.s_FrameCount = prevFrame + 10;
                 ProfilerCore.InvalidateOsMemoryCache();
@@ -228,19 +240,36 @@ namespace UnityEngine.Tests
                 GfxStream.EndFrame();
                 Assert.Equal(0, s_MockSpriteBatchEndFrameCalls);
 
-                // Frame 2: sprite batch handle (>= SpriteBatchHandleBase) -> SpriteBatchEndFrame runs once and clears flag.
+                // Frame 2: sprite batch handle (>= SpriteBatchHandleBase) arms the idle drain window
+                // so SpriteBatchPool::end_frame ticks on the active frame and across the full
+                // DYNAMIC_HANDLE_IDLE_FRAMES window for 2D-to-3D transitions, then goes silent.
                 GfxStream.BeginFrame(320, 180, ColorSpace.Gamma);
                 GfxStream.DrawFastNoProps(GfxStream.SpriteBatchHandleBase + 1UL, 0, 7UL, 0, Matrix4x4.identity, flipWinding: false);
-                Assert.True(GfxStream.SpriteBatchTouchedThisFrame);
+                Assert.Equal(GfxStream.SpriteBatchIdleDrainFrames, GfxStream.SpriteBatchIdleFramesRemaining);
                 GfxStream.EndFrame();
                 Assert.Equal(1, s_MockSpriteBatchEndFrameCalls);
+                Assert.Equal(GfxStream.SpriteBatchIdleDrainFrames - 1, GfxStream.SpriteBatchIdleFramesRemaining);
+
+                // Subsequent pure-3D frames drain the remaining idle window so retained sprite
+                // caches and excess GPU dynamic handles are evicted.
+                for (int i = 1; i < GfxStream.SpriteBatchIdleDrainFrames; i++)
+                {
+                    GfxStream.BeginFrame(320, 180, ColorSpace.Gamma);
+                    GfxStream.DrawFastNoProps(99UL, 0, 7UL, 0, Matrix4x4.identity, flipWinding: false);
+                    GfxStream.EndFrame();
+                }
+                Assert.Equal(GfxStream.SpriteBatchIdleDrainFrames, s_MockSpriteBatchEndFrameCalls);
+                Assert.Equal(0, GfxStream.SpriteBatchIdleFramesRemaining);
                 Assert.False(GfxStream.SpriteBatchTouchedThisFrame);
 
-                // Frame 3: back to pure 3D -> SpriteBatchEndFrame is skipped again.
-                GfxStream.BeginFrame(320, 180, ColorSpace.Gamma);
-                GfxStream.DrawFastNoProps(99UL, 0, 7UL, 0, Matrix4x4.identity, flipWinding: false);
-                GfxStream.EndFrame();
-                Assert.Equal(1, s_MockSpriteBatchEndFrameCalls);
+                // Once the drain window elapses, pure-3D frames skip SpriteBatchEndFrame completely.
+                for (int i = 0; i < 5; i++)
+                {
+                    GfxStream.BeginFrame(320, 180, ColorSpace.Gamma);
+                    GfxStream.DrawFastNoProps(99UL, 0, 7UL, 0, Matrix4x4.identity, flipWinding: false);
+                    GfxStream.EndFrame();
+                }
+                Assert.Equal(GfxStream.SpriteBatchIdleDrainFrames, s_MockSpriteBatchEndFrameCalls);
             }
             finally
             {
@@ -290,13 +319,16 @@ namespace UnityEngine.Tests
                 wheelGo.transform.SetParent(null, false);
                 Assert.Null(Vehicles.FindRigidbodyCached(wheel));
 
-                // Control 3: adding a Rigidbody to an intermediate parent invalidates cache even without reparenting.
+                // Control 3: adding and removing a Rigidbody on an intermediate parent invalidates cache without reparenting.
                 mid.transform.SetParent(carA.transform, false);
                 wheelGo.transform.SetParent(mid.transform, false);
                 Assert.Same(rbA, Vehicles.FindRigidbodyCached(wheel));
                 var rbMid = mid.AddComponent<Rigidbody>();
                 PhysicsWorld.Flush();
                 Assert.Same(rbMid, Vehicles.FindRigidbodyCached(wheel));
+                Object.DestroyImmediate(rbMid);
+                PhysicsWorld.Flush();
+                Assert.Same(rbA, Vehicles.FindRigidbodyCached(wheel));
             }
             finally
             {

@@ -241,8 +241,11 @@ namespace Unbound.Runtime
                 cache = new SpaceBodyCache();
                 s_SpaceCaches.Add(space, cache);
             }
-            s_LastCacheSpace = space;
-            s_LastSpaceCache = cache;
+            if (ReferenceEquals(space, W.CurrentSpace))
+            {
+                s_LastCacheSpace = space;
+                s_LastSpaceCache = cache;
+            }
             return cache;
         }
 
