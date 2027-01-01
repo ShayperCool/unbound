@@ -59,11 +59,11 @@ namespace UnityEngine.SceneManagement
 
         // Taken requests come first, in the order the loader took them; untaken ones follow in
         // request order.
-        readonly List<Request> m_Requests = new List<Request>();
+        List<Request> m_Requests = new();
         readonly List<Request> m_Preparation = new List<Request>();
         // Milliseconds on a monotonic clock: the main thread's own by default; tests drive it.
         readonly Func<double> m_Clock;
-        uint m_Generation;
+        AsyncOperationGeneration m_Generation = new();
         Request m_Current;
         bool m_Processing, m_Preparing;
 
@@ -94,6 +94,7 @@ namespace UnityEngine.SceneManagement
             if (!operation.HasOperation)
                 AsyncOperation.Bind(operation, AsyncOperation.OperationCapabilities.Priority
                     | (load ? AsyncOperation.OperationCapabilities.SceneActivation : AsyncOperation.OperationCapabilities.None));
+            operation.RequireState().Generation = m_Generation;
             bool forced = load && !async;
             // The LoadScene API forces earlier asynchronous work, including held activations,
             // to complete at its next-frame load. Keep allowSceneActivation's public value.
@@ -137,7 +138,7 @@ namespace UnityEngine.SceneManagement
         {
             if (!Compat.SceneAsyncPreparationMeasured || m_Preparing) return;
             m_Preparing = true;
-            uint generation = m_Generation;
+            var generation = m_Generation;
             try
             {
                 foreach (var request in m_Requests) m_Preparation.Add(request);
@@ -319,7 +320,7 @@ namespace UnityEngine.SceneManagement
             double start = m_Clock();
             // Work queued inside callbacks waits for a later pass, including reentry.
             int count = m_Requests.Count;
-            uint generation = m_Generation;
+            var generation = m_Generation;
             while (count-- > 0 && m_Requests.Count != 0 && generation == m_Generation)
             {
                 var request = m_Requests[0];
@@ -345,6 +346,7 @@ namespace UnityEngine.SceneManagement
                 // An off-main-thread asset load (e.g. AssetBundle.LoadFromFileAsync) waits
                 // non-blockingly for its background task unless forced by a sync LoadScene.
                 else if (request.Kind == Kind.Asset && !request.Operation.IsReadyToCompleteInternal) break;
+                if (generation.Retired) break;
                 Integrate(request);
                 // Rounded to whole milliseconds, as the limit is.
                 if ((long)(m_Clock() - start + .5) >= limit) break;
@@ -354,7 +356,7 @@ namespace UnityEngine.SceneManagement
         void ProcessOnePass(int frame)
         {
             int count = m_Requests.Count;
-            uint generation = m_Generation;
+            var generation = m_Generation;
             while (count-- > 0 && m_Requests.Count != 0 && generation == m_Generation)
             {
                 var request = m_Requests[0];
@@ -379,7 +381,7 @@ namespace UnityEngine.SceneManagement
                     WaitBackgroundTask(request);
                     Prepare(request);
                 }
-                request.Work();
+                if (m_Current == request) request.Work();
             }
             catch (Exception e) { Debug.LogException(e); }
             finally
@@ -430,13 +432,17 @@ namespace UnityEngine.SceneManagement
 
         internal void Clear()
         {
-            for (int i = 0; i < m_Requests.Count; i++)
+            m_Generation.Retired = true;
+            m_Generation = new();
+            m_Current = null;
+            if (m_Requests.Count == 0) return;
+            var requests = m_Requests;
+            m_Requests = new();
+            foreach (var request in requests)
             {
-                InvokeCleanup(m_Requests[i]);
-                m_Requests[i].Operation.DiscardIfIncomplete();
+                InvokeCleanup(request);
+                request.Operation.DiscardIfIncomplete();
             }
-            m_Requests.Clear();
-            m_Generation++;
         }
     }
 }

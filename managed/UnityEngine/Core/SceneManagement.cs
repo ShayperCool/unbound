@@ -914,6 +914,7 @@ namespace UnityEngine.SceneManagement
         internal static void ResetPending()
         {
             System.Threading.Interlocked.Increment(ref s_PrefetchEpoch);
+            AsyncOperations.ResetPending();
             BundleSceneDocumentCache.Clear();
             s_Operations.Clear();
             s_Requested.Clear();

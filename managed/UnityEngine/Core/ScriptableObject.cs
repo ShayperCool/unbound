@@ -364,18 +364,24 @@ namespace UnityEngine
         {
             add
             {
-                if (RequireState().IsDone) value(this);
+                var state = RequireState();
+                if (state.Generation?.Retired == true) return;
+                if (state.IsDone) value(this);
                 else m_completeCallback += value;
             }
             remove => m_completeCallback -= value;
         }
 
-        internal void InvokeCompletionEvent()
+        internal void InvokeCompletionEvent() => InvokeHandlers(TryGetState()?.Generation);
+
+        void InvokeHandlers(AsyncOperationGeneration generation)
         {
-            if (m_completeCallback != null)
+            var handlers = m_completeCallback;
+            m_completeCallback = null;
+            foreach (var handler in Delegate.EnumerateInvocationList(handlers))
             {
-                m_completeCallback(this);
-                m_completeCallback = null;
+                if (generation?.Retired == true) break;
+                handler(this);
             }
         }
 
@@ -393,6 +399,11 @@ namespace UnityEngine
             var state = RequireState();
             if (state.IsDone) return;
             var onDiscard = state.OnDiscard;
+            m_completeCallback = null;
+            state.Waiter = null;
+            state.OnAllowActivation = null;
+            state.IsReadyToComplete = null;
+            state.BeforeComplete = null;
             state.OnDiscard = null;
             if (onDiscard != null)
             {
@@ -405,18 +416,23 @@ namespace UnityEngine
         {
             var state = RequireState();
             if (state.IsDone) return;
-            state.BeforeComplete?.Invoke();
+            // AssetBundle result getters can force completion synchronously, even from a
+            // handler that just ended the session. Never finalize a discarded request.
+            if (state.Generation?.Retired != true) state.BeforeComplete?.Invoke();
+            if (state.Generation?.Retired == true)
+            {
+                DiscardIfIncomplete();
+                return;
+            }
             if (state.IsDone) return;
             state.IsDone = true;
             state.Progress = Compat.UncreatedObjectWrappersMeasured ? state.CompletionProgress : 1f;
             var waiter = state.Waiter;
             state.Waiter = null;
             if (waiter != null) Unbound.Runtime.Coroutines.Resume(waiter, this);
-            var handlers = m_completeCallback;
-            m_completeCallback = null;
-            if (handlers != null)
+            if (m_completeCallback != null)
             {
-                try { handlers(this); }
+                try { InvokeHandlers(state.Generation); }
                 catch (Exception e) { Debug.LogException(e); }
             }
         }
@@ -436,9 +452,16 @@ namespace Unbound.Runtime
 {
     using UnityEngine;
 
+    /// <summary>One token per queue lifetime. Reset retires even operations already in delivery.</summary>
+    internal sealed class AsyncOperationGeneration
+    {
+        internal bool Retired;
+    }
+
     /// <summary>Runtime state for a bound <see cref="AsyncOperation"/>, keyed by <see cref="AsyncOperation.m_Ptr"/>.</summary>
     internal class AsyncOperationState
     {
+        internal AsyncOperationGeneration Generation;
         internal bool IsDone;
         internal float Progress;
         internal bool AllowSceneActivation = true;

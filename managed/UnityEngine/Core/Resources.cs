@@ -464,7 +464,9 @@ namespace Unbound.Runtime
     /// <summary>Operations that finish on the next frame, as Unity's asynchronous loads do at best.</summary>
     internal static class AsyncOperations
     {
-        static readonly List<UnityEngine.AsyncOperation> s_Pending = new List<UnityEngine.AsyncOperation>();
+        static Queue<UnityEngine.AsyncOperation> s_Pending = new();
+        static AsyncOperationGeneration s_Generation = new();
+        static bool s_Running;
 
         static AsyncOperations()
         {
@@ -483,24 +485,41 @@ namespace Unbound.Runtime
         internal static void CompleteNextFrame(UnityEngine.AsyncOperation op)
         {
             if (!op.HasOperation) UnityEngine.AsyncOperation.Bind(op);
+            op.RequireState().Generation = s_Generation;
             op.ProgressInternal = 0.9f;
-            s_Pending.Add(op);
+            s_Pending.Enqueue(op);
+        }
+
+        internal static void ResetPending()
+        {
+            s_Generation.Retired = true;
+            s_Generation = new();
+            if (s_Pending.Count == 0) return;
+            var pending = s_Pending;
+            s_Pending = new();
+            while (pending.TryDequeue(out var op)) op.DiscardIfIncomplete();
         }
 
         static void Run()
         {
-            if (s_Pending.Count == 0) return;
-            var batch = s_Pending.ToArray();
-            s_Pending.Clear();
-            foreach (var op in batch)
+            if (s_Running || s_Pending.Count == 0) return;
+            s_Running = true;
+            try
             {
-                if (!op.IsReadyToCompleteInternal)
+                // Only visit the original prefix. Readiness or a completion callback may
+                // stop Play, drain this queue and start new work on the same stack.
+                var generation = s_Generation;
+                int remaining = s_Pending.Count;
+                while (remaining-- > 0 && !generation.Retired)
                 {
-                    s_Pending.Add(op);
-                    continue;
+                    var op = s_Pending.Dequeue();
+                    bool ready = op.IsReadyToCompleteInternal;
+                    if (generation.Retired) op.DiscardIfIncomplete();
+                    else if (ready) op.Complete();
+                    else s_Pending.Enqueue(op);
                 }
-                op.Complete();
             }
+            finally { s_Running = false; }
         }
     }
 
