@@ -919,15 +919,21 @@ namespace UnityEngine
         void PreloadSubset(BundleEntry entry)
         {
             if (m_AssetFile == null || entry.Asset == 0) return;
-            var ids = new List<long>(1 + Math.Max(0, entry.PreloadSize)) { entry.Asset };
-            var seen = new HashSet<long> { entry.Asset };
+            var ids = new List<long>(1 + Math.Max(0, entry.PreloadSize));
+            CollectSubset(entry, ids, new HashSet<long>());
+            BundleFiles.LoadSubset(AssetGuid, ids);
+        }
+
+        void CollectSubset(BundleEntry entry, List<long> ids, HashSet<long> seen)
+        {
+            if (entry.Asset == 0) return;
+            if (seen.Add(entry.Asset)) ids.Add(entry.Asset);
             for (int i = entry.PreloadIndex; i < entry.PreloadIndex + entry.PreloadSize && i < m_PreloadTable.Count; i++)
             {
                 long id = m_PreloadTable[i];
                 if (id != 0 && (i >= m_PreloadIsLocal.Count || m_PreloadIsLocal[i]) && seen.Add(id))
                     ids.Add(id);
             }
-            BundleFiles.LoadSubset(AssetGuid, ids);
         }
 
         public Object LoadAsset(string name, Type type)
@@ -1029,6 +1035,11 @@ namespace UnityEngine
                 if (allSeeds.Count > 0)
                     BundleFiles.LoadSubset(AssetGuid, allSeeds);
             }
+            return CollectAll(type);
+        }
+
+        Object[] CollectAll(Type type)
+        {
             var result = new List<Object>();
             HashSet<Object> seenObjects = null;
             foreach (var entry in m_Container)
@@ -1038,24 +1049,15 @@ namespace UnityEngine
 
         public AssetBundleRequest LoadAssetAsync(string name) => LoadAssetAsync(name, typeof(Object));
         public AssetBundleRequest LoadAssetAsync<T>(string name) => LoadAssetAsync(name, typeof(T));
-        public AssetBundleRequest LoadAssetAsync(string name, Type type) => AssetRequest(() => new[] { LoadAsset(name, type) });
+        public AssetBundleRequest LoadAssetAsync(string name, Type type) => AssetRequest(name, type, RequestKind.Single);
 
         public AssetBundleRequest LoadAssetWithSubAssetsAsync(string name) => LoadAssetWithSubAssetsAsync(name, typeof(Object));
         public AssetBundleRequest LoadAssetWithSubAssetsAsync<T>(string name) => LoadAssetWithSubAssetsAsync(name, typeof(T));
-        public AssetBundleRequest LoadAssetWithSubAssetsAsync(string name, Type type) => AssetRequest(() => LoadAssetWithSubAssets(name, type));
+        public AssetBundleRequest LoadAssetWithSubAssetsAsync(string name, Type type) => AssetRequest(name, type, RequestKind.SubAssets);
 
         public AssetBundleRequest LoadAllAssetsAsync() => LoadAllAssetsAsync(typeof(Object));
         public AssetBundleRequest LoadAllAssetsAsync<T>() => LoadAllAssetsAsync(typeof(T));
-        public AssetBundleRequest LoadAllAssetsAsync(Type type) => AssetRequest(() => LoadAllAssets(type));
-
-        static AssetBundleRequest AssetRequest(Func<Object[]> load)
-        {
-            var objects = load() ?? Array.Empty<Object>();
-            var request = AsyncOperation.BindState(new AssetBundleRequest(),
-                new AssetBundleRequestState { AllAssets = objects, Asset = objects.Length > 0 ? objects[0] : null });
-            AsyncOperations.CompleteAsAssetLoad(request);
-            return request;
-        }
+        public AssetBundleRequest LoadAllAssetsAsync(Type type) => AssetRequest(null, type, RequestKind.All);
 
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Method Load has been deprecated. Script updater cannot update it as the loading behaviour has changed. Please use LoadAsset instead and check the documentation for details.", true)] [Unbound.EditorFaithful("obsolete: Unity's body answers null (bundles since 5.0 have no main asset)")]
         public Object Load(string name) => null;
@@ -1108,7 +1110,9 @@ namespace UnityEngine
 
         public void Unload(bool unloadAllLoadedObjects)
         {
-            if (m_NativeId == 0) return;
+            if (m_NativeId == 0 || m_DrainingRequests) return;
+            MainThreadCheck.Check("Unload");
+            DrainRequests();
             s_Loaded.Remove(this);
             if (m_CacheVersion != null) BundleCaches.Release(m_CacheVersion);
             m_CacheVersion = null;
@@ -1199,7 +1203,7 @@ namespace UnityEngine
             var state = RequireState<AssetBundleRequestState>();
             if (state == null) return null;
             Complete();
-            return state.Asset;
+            return state.Asset == null ? null : state.Asset;
         }
 
         public new Object asset => GetResult();
@@ -1211,7 +1215,7 @@ namespace UnityEngine
                 var state = RequireState<AssetBundleRequestState>();
                 if (state == null) return Array.Empty<Object>();
                 Complete();
-                return state.AllAssets ?? Array.Empty<Object>();
+                return state.LiveAssets();
             }
         }
     }
@@ -1513,18 +1517,18 @@ namespace Unbound.Runtime
             if (hasVfx) NameBuiltGraphs(entry);
         }
 
-        /// <summary>Selectively decodes and builds the transitive local PPtr closure reachable from
-        /// <paramref name="ids"/> so <see cref="UnityEngine.AssetBundle.LoadAsset"/> and external
-        /// bundle references avoid decoding unrelated assets in large shared bundles. Returns false
-        /// only when the host does not support <c>bundle:closure:</c> or documents are pre-populated
-        /// by a unit test.</summary>
-        static bool LoadClosure(Entry entry, string guid, IReadOnlyList<long> ids)
+        internal static string PrepareKey(string guid, List<long> ids)
         {
-            if (ids == null || ids.Count == 0 || entry.FullyLoaded) return true;
-            if (entry.ClosureUnsupported) return false;
-            // Pre-populated full documents (unit tests) already exist in memory.
-            if (s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out _))
-                return false;
+            if (ids.Count == 0 || !s_Files.TryGetValue(guid, out var entry)
+                || entry.FullyLoaded || entry.ClosureUnsupported
+                || (s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out _)))
+                return null;
+            var missing = MissingIds(entry, ids);
+            return missing.Count == 0 ? null : ClosureKey(entry, missing, prepare: true);
+        }
+
+        static List<long> MissingIds(Entry entry, IReadOnlyList<long> ids)
+        {
             var missing = new List<long>(ids.Count);
             for (int i = 0; i < ids.Count; i++)
             {
@@ -1534,23 +1538,41 @@ namespace Unbound.Runtime
                     && (entry.NonObjectIds == null || !entry.NonObjectIds.Contains(id)))
                     missing.Add(id);
             }
+            return missing;
+        }
+
+        static string ClosureKey(Entry entry, List<long> missing, bool prepare)
+        {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            var sb = new System.Text.StringBuilder(prepare ? "bundle:prepare:" : "bundle:closure:");
+            sb.Append(entry.Bundle.m_NativeId.ToString(inv));
+            sb.Append('/');
+            sb.Append(entry.File);
+            sb.Append('#');
+            for (int i = 0; i < missing.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(missing[i].ToString(inv));
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Selectively decodes and builds the transitive local PPtr closure reachable from
+        /// <paramref name="ids"/> so <see cref="UnityEngine.AssetBundle.LoadAsset"/> and external
+        /// bundle references avoid decoding unrelated assets in large shared bundles. Returns false
+        /// only when the host does not support <c>bundle:closure:</c> or documents are pre-populated
+        /// by a unit test.</summary>
+        static bool LoadClosure(Entry entry, string guid, IReadOnlyList<long> ids, List<YDocument> prepared = null)
+        {
+            if (ids == null || ids.Count == 0 || entry.FullyLoaded) return true;
+            if (entry.ClosureUnsupported) return false;
+            // Pre-populated full documents (unit tests) already exist in memory.
+            if (s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out _))
+                return false;
+            var missing = MissingIds(entry, ids);
             if (missing.Count == 0) return true;
             List<YDocument> docs;
-            try
-            {
-                var inv = System.Globalization.CultureInfo.InvariantCulture;
-                var sb = new System.Text.StringBuilder("bundle:closure:");
-                sb.Append(entry.Bundle.m_NativeId.ToString(inv));
-                sb.Append('/');
-                sb.Append(entry.File);
-                sb.Append('#');
-                for (int i = 0; i < missing.Count; i++)
-                {
-                    if (i > 0) sb.Append(',');
-                    sb.Append(missing[i].ToString(inv));
-                }
-                docs = Native.LoadDocuments(sb.ToString());
-            }
+            try { docs = prepared ?? Native.LoadDocuments(ClosureKey(entry, missing, prepare: false)); }
             catch (InvalidOperationException)
             {
                 entry.ClosureUnsupported = true;
@@ -1722,13 +1744,13 @@ namespace Unbound.Runtime
         /// <summary>Selectively decodes and builds only the requested local object IDs and their
         /// transitive local closure so <see cref="UnityEngine.AssetBundle.LoadAsset"/> avoids
         /// decoding every unrelated asset in a large bundle.</summary>
-        internal static void LoadSubset(string guid, List<long> ids)
+        internal static void LoadSubset(string guid, List<long> ids, List<YDocument> prepared = null)
         {
             if (ids == null || ids.Count == 0 || !s_Files.TryGetValue(guid, out var entry)) return;
             if (entry.UnloadedIds != null)
                 ReloadUnloadedIds(entry, guid, ids);
             if (entry.FullyLoaded) return;
-            if (!LoadClosure(entry, guid, ids))
+            if (!LoadClosure(entry, guid, ids, prepared))
                 LoadFull(entry, guid);
         }
 
@@ -2113,6 +2135,19 @@ namespace Unbound.Runtime
     {
         internal Object Asset;
         internal Object[] AllAssets = Array.Empty<Object>();
+
+        internal Object[] LiveAssets()
+        {
+            // Unload(true) destroys results after the completion event (assetasync).
+            for (int i = 0; i < AllAssets.Length; i++)
+                if (AllAssets[i] == null)
+                {
+                    AllAssets = Array.FindAll(AllAssets, static obj => obj != null);
+                    Asset = AllAssets.Length > 0 ? AllAssets[0] : null;
+                    break;
+                }
+            return AllAssets;
+        }
     }
 
     internal sealed class AssetBundleRecompressState : AsyncOperationState

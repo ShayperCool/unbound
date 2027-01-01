@@ -84,7 +84,7 @@ namespace UnityEngine
                 if (!Cancelled && roots != null) m_Prefetch = Native.PrefetchAssets(roots, wait: true);
             }
 
-            protected override void Integrate(AsyncOperationState state)
+            protected override bool Integrate(AsyncOperationState state)
             {
                 // A reimport can replace the source while the worker is in flight.
                 bool valid = m_Revision == AssetDatabaseRuntime.InfoCacheGeneration;
@@ -101,6 +101,7 @@ namespace UnityEngine
                     if (state.Generation?.Retired != true) ((ResourceRequestState)state).Asset = value;
                 }
                 finally { if (valid) AssetDatabaseRuntime.ExitPrefetchScope(0); }
+                return true;
             }
 
             protected override void Release()

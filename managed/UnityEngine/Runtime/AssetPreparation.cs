@@ -18,7 +18,7 @@ namespace Unbound.Runtime
         // Snapshot keys on the main thread, after the loader has selected by priority.
         protected abstract bool NeedsWorker();
         protected abstract void Prepare();
-        protected abstract void Integrate(AsyncOperationState state);
+        protected abstract bool Integrate(AsyncOperationState state);
         protected virtual void Detach() { }
         protected virtual void Release() { }
         protected bool Cancelled => m_Cancelled;
@@ -26,7 +26,8 @@ namespace Unbound.Runtime
         internal bool Poll(bool force = false)
         {
             if (m_Started) return m_Ready;
-            if (Interlocked.CompareExchange(ref s_Active, this, null) != null && !force) return false;
+            var active = Interlocked.CompareExchange(ref s_Active, this, null);
+            if (active != null && active != this && !force) return false;
             m_Started = true;
             try
             {
@@ -69,25 +70,38 @@ namespace Unbound.Runtime
             }
         }
 
-        internal bool Finish(AsyncOperationState state)
+        internal bool Finish(AsyncOperationState state, bool force = true)
         {
             MainThreadCheck.Check("get_asset");
             if (m_Integrating) return false;
             m_Integrating = true;
-            if (!Poll(force: true))
-            {
-                lock (this)
-                    while (!m_Ready) Monitor.Wait(this);
-            }
+            bool finished = true;
             try
             {
-                if (m_Error != null) Debug.LogException(m_Error);
-                else if (state.Generation?.Retired != true) Integrate(state);
+                do
+                {
+                    if (!Poll(force))
+                    {
+                        if (!force) return finished = false;
+                        lock (this)
+                            while (!m_Ready) Monitor.Wait(this);
+                    }
+                    if (m_Error != null) { Debug.LogException(m_Error); break; }
+                    if (state.Generation?.Retired == true || Integrate(state) || Cancelled) break;
+                    // Large result sets hand off one bounded group per preloading pass.
+                    m_Started = m_Ready = false;
+                    if (!force)
+                    {
+                        Poll();
+                        return finished = false;
+                    }
+                } while (true);
             }
             catch (Exception e) { Debug.LogException(e); }
             finally
             {
-                if (state.Preparation == this)
+                m_Integrating = false;
+                if (finished && state.Preparation == this)
                 {
                     state.Preparation = null;
                     Detach();

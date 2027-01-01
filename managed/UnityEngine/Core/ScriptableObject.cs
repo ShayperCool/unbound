@@ -389,7 +389,7 @@ namespace UnityEngine
             get
             {
                 var state = RequireState();
-                if (state.Preparation != null && !state.Preparation.Poll()) return false;
+                if (state.Preparation != null && !state.Preparation.Finish(state, force: false)) return false;
                 return state.IsReadyToComplete == null || state.IsReadyToComplete();
             }
         }
