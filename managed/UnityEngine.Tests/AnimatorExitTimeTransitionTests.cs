@@ -550,9 +550,11 @@ namespace UnityEngine.Tests
         [InlineData(TransitionInterruptionSource.SourceThenDestination, true, false, false)]
         [InlineData(TransitionInterruptionSource.SourceThenDestination, false, false, true)]
         [InlineData(TransitionInterruptionSource.Destination, true, true, false)]
+        [InlineData(TransitionInterruptionSource.Destination, false, true, true)]
         [InlineData(TransitionInterruptionSource.SourceThenDestination, true, true, false)]
         [InlineData(TransitionInterruptionSource.SourceThenDestination, false, true, true)]
         [InlineData(TransitionInterruptionSource.DestinationThenSource, true, true, false)]
+        [InlineData(TransitionInterruptionSource.DestinationThenSource, false, true, true)]
         public void InterruptionSource_RespectsOrderedInterruptionForStateAndAnyStateTransitions(
             TransitionInterruptionSource source, bool ordered, bool abAnyState, bool expectMidBlendInterrupt)
         {
@@ -678,6 +680,87 @@ namespace UnityEngine.Tests
             {
                 anim.Update(0.15f); // crosses A->B exitTime = 0.1 and enters A->B transition
             }
+            Assert.True(anim.IsInTransition(0));
+
+            anim.SetTrigger("toD");
+            anim.Update(0.05f);
+
+            var cur = anim.GetCurrentAnimatorStateInfo(0);
+            if (expectInterruptToD)
+            {
+                Assert.True(cur.IsName("StateD"));
+            }
+            else
+            {
+                Assert.False(cur.IsName("StateD"));
+                Assert.True(anim.IsInTransition(0));
+            }
+        }
+
+        /// <summary>
+        /// Unity 6000.0 Manual ("Transition interruption" -> Ordered Interruption): when multiple
+        /// outgoing transitions live on the same source state, a higher-priority transition listed
+        /// before the active transition still interrupts when OrderedInterruption is true, whereas a
+        /// lower-priority transition listed after it is blocked when ordered=true and allowed when
+        /// ordered=false (control). Covers Source and DestinationThenSource.
+        /// </summary>
+        [Theory]
+        [InlineData(TransitionInterruptionSource.Source, true, true, true)]
+        [InlineData(TransitionInterruptionSource.Source, false, true, false)]
+        [InlineData(TransitionInterruptionSource.Source, false, false, true)]
+        [InlineData(TransitionInterruptionSource.DestinationThenSource, true, true, true)]
+        [InlineData(TransitionInterruptionSource.DestinationThenSource, false, true, false)]
+        [InlineData(TransitionInterruptionSource.DestinationThenSource, false, false, true)]
+        public void SourceStateOrderedInterruption_AllowsHigherPriorityAndBlocksLowerPriority(
+            TransitionInterruptionSource source, bool higherPriority, bool ordered, bool expectInterruptToD)
+        {
+            var ctrl = new AnimatorController { name = "SourceOrderedChain" };
+            ctrl.AddLayer("Base Layer");
+            ctrl.AddParameter("toD", AnimatorControllerParameterType.Trigger);
+            m_Created.Add(ctrl);
+
+            var sm = ctrl.layers[0].stateMachine;
+            var stateA = sm.AddState("StateA");
+            stateA.motion = MakeClip("ClipA", 1.0f, true);
+            var stateB = sm.AddState("StateB");
+            stateB.motion = MakeClip("ClipB", 1.0f, true);
+            var stateD = sm.AddState("StateD");
+            stateD.motion = MakeClip("ClipD", 1.0f, true);
+
+            if (higherPriority)
+            {
+                var tAD = stateA.AddTransition(stateD);
+                tAD.hasExitTime = false;
+                tAD.hasFixedDuration = true;
+                tAD.duration = 0f;
+                tAD.AddCondition(AnimatorConditionMode.If, 0f, "toD");
+            }
+
+            var tAB = stateA.AddTransition(stateB);
+            tAB.hasExitTime = true;
+            tAB.exitTime = 0.1f;
+            tAB.hasFixedDuration = true;
+            tAB.duration = 0.6f;
+            tAB.interruptionSource = source;
+            tAB.orderedInterruption = ordered;
+
+            if (!higherPriority)
+            {
+                var tAD = stateA.AddTransition(stateD);
+                tAD.hasExitTime = false;
+                tAD.hasFixedDuration = true;
+                tAD.duration = 0f;
+                tAD.AddCondition(AnimatorConditionMode.If, 0f, "toD");
+            }
+
+            var go = new GameObject("SourceOrderedRig");
+            m_Created.Add(go);
+            var anim = go.AddComponent<Animator>();
+            anim.runtimeAnimatorController = ctrl;
+            anim.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+
+            anim.Update(0f);
+            anim.Update(0.15f); // enters A -> B transition
             Assert.True(anim.IsInTransition(0));
 
             anim.SetTrigger("toD");

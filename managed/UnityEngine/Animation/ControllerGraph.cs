@@ -215,7 +215,6 @@ namespace Unbound.Runtime
                         CanTransitionToSelf = t.CanTransitionToSelf,
                         IsAnyState = isAny,
                         Source = source,
-                        Index = result.Count,
                     };
                     var src = isAny ? "AnyState" : source != null ? m_Layer.Name + "." + source.Name : "";
                     var dst = def.DstState != null ? m_Layer.Name + "." + def.DstState.Name : def.DstMachine?.Path ?? "Exit";
@@ -317,7 +316,6 @@ namespace Unbound.Runtime
         internal bool CanTransitionToSelf;
         internal bool IsAnyState;
         internal StateDef Source;
-        internal int Index;
         internal int NameHash;
         internal int FullPathHash;
         internal int UserNameHash;
