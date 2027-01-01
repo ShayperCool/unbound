@@ -1590,7 +1590,12 @@ pub unsafe extern "C" fn unbound_android_resolve_native_library(
     if !dir.join(&so_name).is_file() {
         return std::ptr::null_mut();
     }
-    crate::plugins::ensure_plugin_loaded_handle(&so_name)
+    let handle = crate::plugins::ensure_plugin_loaded_handle(&so_name);
+    #[cfg(target_os = "android")]
+    if !handle.is_null() {
+        restore_coreclr_signals_if_preempted();
+    }
+    handle
 }
 
 fn resolve_document_candidate(req_path: &str) -> Option<(String, PathBuf)> {
@@ -3923,6 +3928,52 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
     }
 }
 
+/// Runs `disable_fn` at most once per thread (guarded by a thread-local `Cell<bool>`) so
+/// `prepare_thread()` does not issue a redundant `sigaltstack` syscall on every frame.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn ensure_thread_sigaltstack_disabled_once_with(
+    flag: &std::cell::Cell<bool>,
+    disable_fn: impl FnOnce(),
+) -> bool {
+    if flag.get() {
+        return false;
+    }
+    disable_fn();
+    flag.set(true);
+    true
+}
+
+/// Steady-state tick cadence for checking CoreCLR's POSIX signal handlers.
+/// Startup/init, native plugin loads, and lifecycle callbacks (`RegisterCallbacks`,
+/// `PrepareDomain`, `StartPlayer`, `deliver_message`, `unbound_android_resolve_native_library`)
+/// check unconditionally; steady-state `tick()` checks once after frame 1 (`tick == 2`, catching
+/// SDKs initialized during `Start()`/`Update()`) and once every `SIGNAL_GUARD_TICK_INTERVAL`
+/// ticks thereafter instead of acquiring a mutex + running 4x `sigaction` on every frame.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const SIGNAL_GUARD_TICK_INTERVAL: u64 = 120;
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct SignalCheckCadence {
+    ticks: std::sync::atomic::AtomicU64,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl SignalCheckCadence {
+    const fn new() -> Self {
+        Self {
+            ticks: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn should_check_on_tick(&self) -> bool {
+        let tick = self
+            .ticks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        tick == 2 || tick.is_multiple_of(SIGNAL_GUARD_TICK_INTERVAL)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Android CoreCLR (libcoreclr.so) host implementation
 // -----------------------------------------------------------------------------
@@ -4639,44 +4690,27 @@ pub(crate) fn encode_start_player_config_binary(
     w.buf
 }
 
-/// Tight default managed GC heap hard limit for 64-bit Android CoreCLR hosts:
-/// `min(15% physical RAM, 320 MiB)` (`153 MiB` on 1 GiB, `307 MiB` on 2 GiB, `320 MiB` on
-/// 4 GiB / 8 GiB devices) — keeping managed heaps bounded well below Android `lmkd` thresholds
-/// when sharing PSS with Vulkan/GLES textures, shaders, PhysX, and AssetBundles.
-/// Falls back to `System.GC.HeapHardLimitPercent=15` only when physical RAM cannot be queried.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT: u8 = 15;
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_MAX_MB: u64 = 320;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const MAX_GC_HEAP_HARD_LIMIT_OVERRIDE_MB: u64 = 16 * 1024;
 
-/// Aggressive default `System.GC.ConserveMemory` (`0..=9`) for Android CoreCLR hosts:
-/// level `9` keeps managed heap fragmentation and committed GC pages minimal on mobile so
-/// Android `dumpsys meminfo` PSS drops promptly after startup and scene-load spikes.
+/// Balanced default `System.GC.ConserveMemory` (`0..=9`) for Android CoreCLR hosts:
+/// level `5` encourages timely managed heap decommit without triggering aggressive mid-frame
+/// SOH/LOH compactions (level `9`) that stall frame times.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const DEFAULT_MOBILE_GC_CONSERVE_MEMORY: u8 = 9;
+const DEFAULT_MOBILE_GC_CONSERVE_MEMORY: u8 = 5;
+
+/// Soft memory-load threshold (`System.GC.HighMemoryPercent`, `1..=99`) for Android CoreCLR hosts:
+/// level `50` triggers proactive GC and segment decommit under memory pressure without imposing a
+/// fatal hard ceiling that would throw `OutOfMemoryException` during legitimate transient spikes
+/// (e.g., AssetBundle/Addressables decompression or scene loading).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const DEFAULT_MOBILE_GC_HIGH_MEMORY_PERCENT: u8 = 50;
 
 fn is_gc_limit_disable_token(trimmed: &str) -> bool {
     trimmed == "0"
         || trimmed.eq_ignore_ascii_case("off")
         || trimmed.eq_ignore_ascii_case("none")
         || trimmed.eq_ignore_ascii_case("false")
-}
-
-/// Computes the default mobile CoreCLR `System.GC.HeapHardLimit` in bytes:
-/// `min(15% of physical RAM, 320 MiB)`, or `None` when `system_memory_mb <= 0`.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn compute_default_mobile_gc_heap_hard_limit_bytes(system_memory_mb: i32) -> Option<u64> {
-    if system_memory_mb <= 0 {
-        return None;
-    }
-    let ram_bytes = (system_memory_mb as u64).saturating_mul(1024 * 1024);
-    let pct_bytes =
-        ram_bytes.saturating_mul(u64::from(DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT)) / 100;
-    let cap_bytes = DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_MAX_MB * 1024 * 1024;
-    let limit = pct_bytes.min(cap_bytes);
-    (limit > 0).then_some(limit)
 }
 
 /// Parses `UNBOUND_GC_CONSERVE_MEMORY` (`0..=9` decimal). Returns `(resolved_level, invalid_override)`.
@@ -4692,25 +4726,20 @@ fn resolve_gc_conserve_memory(override_val: Option<&str>) -> (u8, bool) {
     }
 }
 
-/// Resolves the CoreCLR GC heap hard-limit property (`System.GC.HeapHardLimit` in decimal bytes
-/// or `System.GC.HeapHardLimitPercent` in decimal percent).
+/// Resolves an explicit opt-in CoreCLR GC heap hard-limit property (`System.GC.HeapHardLimit` in
+/// decimal bytes or `System.GC.HeapHardLimitPercent` in decimal percent).
 ///
 /// Precedence:
-/// 1. `UNBOUND_GC_HEAP_HARD_LIMIT_MB` (`1..=16384` MiB, or `"0"`/`"off"`/`"none"`/`"false"` to disable)
-/// 2. `UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT` (`1..=99` %, or `"0"`/`"off"`/`"none"`/`"false"` to disable)
-/// 3. If `DOTNET_GCHeapHardLimitPercent` / `COMPlus_GCHeapHardLimitPercent` is set in the process
-///    environment (`dotnet_percent_env_set = true`), emit `System.GC.HeapHardLimitPercent = 15`
-///    instead of `System.GC.HeapHardLimit` so CoreCLR honors the explicit env percentage natively
-///    (in CoreCLR, `System.GC.HeapHardLimit` takes semantic precedence over
-///    `DOTNET_GCHeapHardLimitPercent`).
-/// 4. Default: `System.GC.HeapHardLimit = min(15% RAM, 320 MiB)` when `system_memory_mb > 0`,
-///    else `System.GC.HeapHardLimitPercent = 15`.
+/// 1. `UNBOUND_GC_HEAP_HARD_LIMIT_MB` (`1..=16384` MiB, or `"0"`/`"off"`/`"none"`/`"false"` to omit)
+/// 2. `UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT` (`1..=99` %, or `"0"`/`"off"`/`"none"`/`"false"` to omit)
+/// 3. Default: `None` — no hard cap is emitted so transient AssetBundle/scene heap spikes cannot
+///    trigger false `OutOfMemoryException` crashes, and explicit `DOTNET_GCHeapHardLimit` /
+///    `DOTNET_GCHeapHardLimitPercent` / `COMPlus_GCHeapHardLimit*` env vars are honored natively
+///    by CoreCLR without host-property conflicts.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn resolve_gc_heap_hard_limit(
-    system_memory_mb: i32,
     mb_override: Option<&str>,
     percent_override: Option<&str>,
-    dotnet_percent_env_set: bool,
 ) -> (Option<(&'static str, String)>, bool, bool) {
     let mut invalid_mb = false;
     let mut invalid_pct = false;
@@ -4753,50 +4782,28 @@ fn resolve_gc_heap_hard_limit(
         }
     }
 
-    if dotnet_percent_env_set {
-        return (
-            Some((
-                "System.GC.HeapHardLimitPercent",
-                DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT.to_string(),
-            )),
-            invalid_mb,
-            invalid_pct,
-        );
-    }
-
-    let default_prop = match compute_default_mobile_gc_heap_hard_limit_bytes(system_memory_mb) {
-        Some(bytes) => ("System.GC.HeapHardLimit", bytes.to_string()),
-        None => (
-            "System.GC.HeapHardLimitPercent",
-            DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT.to_string(),
-        ),
-    };
-    (Some(default_prop), invalid_mb, invalid_pct)
+    (None, invalid_mb, invalid_pct)
 }
 
 /// Builds the `(key, value)` runtime host configuration properties passed to `coreclr_initialize`
-/// on Android (`System.GC.HeapHardLimit`, `System.GC.HeapHardLimitPercent`, and
-/// `System.GC.ConserveMemory` use decimal notation per CoreCLR `configProperties` rules, while
-/// `DOTNET_GCHeapHardLimit`, `DOTNET_GCHeapHardLimitPercent` (when `dotnet_percent_env_set` is
-/// passed as true), and `DOTNET_GCConserveMemory` take precedence natively if set).
+/// on Android (`System.GC.HeapHardLimit`, `System.GC.HeapHardLimitPercent`,
+/// `System.GC.HighMemoryPercent`, and `System.GC.ConserveMemory` use decimal notation per CoreCLR
+/// `configProperties` rules, while `DOTNET_GC*` / `COMPlus_GC*` env vars take precedence natively
+/// when set).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn build_coreclr_host_properties(
     tpa_str: String,
     managed_dir_str: &str,
     native_search: String,
-    system_memory_mb: i32,
     heap_hard_limit_mb_override: Option<&str>,
     heap_hard_limit_percent_override: Option<&str>,
-    dotnet_percent_env_set: bool,
     conserve_memory_override: Option<&str>,
 ) -> (Vec<(&'static str, String)>, bool, bool, bool) {
     let (heap_limit_prop, invalid_heap_mb_override, invalid_heap_pct_override) =
         resolve_gc_heap_hard_limit(
-            system_memory_mb,
             heap_hard_limit_mb_override,
             heap_hard_limit_percent_override,
-            dotnet_percent_env_set,
         );
     let (conserve_memory, invalid_conserve_override) =
         resolve_gc_conserve_memory(conserve_memory_override);
@@ -4810,13 +4817,20 @@ fn build_coreclr_host_properties(
             "System.Globalization.PredefinedCulturesOnly",
             "false".to_string(),
         ),
-        // Tune CoreCLR GC for mobile memory budgets: Workstation GC (single heap),
-        // release unused GC segments back to Android OS (`RetainVM=false`), and use
-        // aggressive memory conservation (`ConserveMemory=9` by default, overridable via
-        // `UNBOUND_GC_CONSERVE_MEMORY` or `DOTNET_GCConserveMemory`) to keep Peak PSS low.
+        // Tune CoreCLR GC for mobile memory budgets using soft pressure controls:
+        // Workstation GC (single heap), release unused GC segments back to Android OS
+        // (`RetainVM=false`), balanced memory conservation (`ConserveMemory=5` by default,
+        // overridable via `UNBOUND_GC_CONSERVE_MEMORY` or `DOTNET_GCConserveMemory`), and a soft
+        // high-memory pressure threshold (`HighMemoryPercent=50`, overridable via
+        // `DOTNET_GCHighMemoryPercent`) — without a tight hard limit that would cause false OOM
+        // crashes on transient AssetBundle/scene spikes.
         ("System.GC.Server", "false".to_string()),
         ("System.GC.RetainVM", "false".to_string()),
         ("System.GC.ConserveMemory", conserve_memory.to_string()),
+        (
+            "System.GC.HighMemoryPercent",
+            DEFAULT_MOBILE_GC_HIGH_MEMORY_PERCENT.to_string(),
+        ),
         ("System.GC.HeapCount", "1".to_string()),
     ];
     if let Some((key, val)) = heap_limit_prop {
@@ -5120,17 +5134,23 @@ mod android_coreclr {
         }
     }
 
-    /// Disables Rust's small 8 KiB alternate signal stack so CoreCLR/Mono's SIGSEGV handler can
-    /// install its own stack and convert null dereferences into `NullReferenceException`.
+    /// Disables Rust's small 8 KiB alternate signal stack once per thread so CoreCLR/Mono's
+    /// SIGSEGV handler can install its own stack and convert null dereferences into
+    /// `NullReferenceException` without issuing `sigaltstack` on every frame.
     fn prepare_thread() {
-        unsafe {
-            let disable = libc::stack_t {
-                ss_sp: std::ptr::null_mut(),
-                ss_flags: libc::SS_DISABLE,
-                ss_size: libc::MINSIGSTKSZ,
-            };
-            libc::sigaltstack(&disable, std::ptr::null_mut());
+        thread_local! {
+            static THREAD_PREPARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
+        THREAD_PREPARED.with(|prepared| {
+            super::ensure_thread_sigaltstack_disabled_once_with(prepared, || unsafe {
+                let disable = libc::stack_t {
+                    ss_sp: std::ptr::null_mut(),
+                    ss_flags: libc::SS_DISABLE,
+                    ss_size: libc::MINSIGSTKSZ,
+                };
+                libc::sigaltstack(&disable, std::ptr::null_mut());
+            });
+        });
     }
 
     fn detect_native_lib_dir() -> Option<PathBuf> {
@@ -5486,38 +5506,26 @@ mod android_coreclr {
         let system_memory_mb = super::query_system_memory_mb();
         let heap_limit_mb_env = std::env::var("UNBOUND_GC_HEAP_HARD_LIMIT_MB").ok();
         let heap_limit_pct_env = std::env::var("UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT").ok();
-        let dotnet_pct_env_set = [
-            "DOTNET_GCHeapHardLimitPercent",
-            "COMPlus_GCHeapHardLimitPercent",
-        ]
-        .iter()
-        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
         let conserve_mem_env = std::env::var("UNBOUND_GC_CONSERVE_MEMORY").ok();
         let (host_props, invalid_heap_mb, invalid_heap_pct, invalid_conserve_mem) =
             build_coreclr_host_properties(
                 tpa_str,
                 managed_dir_str.as_str(),
                 native_search,
-                system_memory_mb,
                 heap_limit_mb_env.as_deref(),
                 heap_limit_pct_env.as_deref(),
-                dotnet_pct_env_set,
                 conserve_mem_env.as_deref(),
             );
         if invalid_heap_mb {
             crate::android_log_warn(&format!(
-                "Unbound: ignoring invalid UNBOUND_GC_HEAP_HARD_LIMIT_MB={:?}; falling back to percent override or default min({}% RAM, {} MiB)",
-                heap_limit_mb_env.as_deref().unwrap_or(""),
-                DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT,
-                DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_MAX_MB
+                "Unbound: ignoring invalid UNBOUND_GC_HEAP_HARD_LIMIT_MB={:?}; falling back to percent override or no hard limit",
+                heap_limit_mb_env.as_deref().unwrap_or("")
             ));
         }
         if invalid_heap_pct {
             crate::android_log_warn(&format!(
-                "Unbound: ignoring invalid UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT={:?}; using default min({}% RAM, {} MiB)",
-                heap_limit_pct_env.as_deref().unwrap_or(""),
-                DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT,
-                DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_MAX_MB
+                "Unbound: ignoring invalid UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT={:?}; leaving GC heap hard limit unset",
+                heap_limit_pct_env.as_deref().unwrap_or("")
             ));
         }
         if invalid_conserve_mem {
@@ -5678,6 +5686,7 @@ mod android_coreclr {
         tick_fn: ManagedTickFn,
         deliver_message_fn: ManagedDeliverMessageFn,
         shutdown_fn: ManagedShutdownFn,
+        signal_check_cadence: super::SignalCheckCadence,
     }
 
     impl AndroidManagedHost {
@@ -5736,12 +5745,15 @@ mod android_coreclr {
                 tick_fn: preboot.callbacks.tick,
                 deliver_message_fn: preboot.callbacks.deliver_message,
                 shutdown_fn: preboot.callbacks.shutdown,
+                signal_check_cadence: super::SignalCheckCadence::new(),
             })
         }
 
         pub fn tick(&self, delta_time: f32, width: u32, height: u32) -> bool {
             prepare_thread();
-            super::restore_coreclr_signals_if_preempted();
+            if self.signal_check_cadence.should_check_on_tick() {
+                super::restore_coreclr_signals_if_preempted();
+            }
             unsafe { (self.tick_fn)(delta_time, width.max(1) as i32, height.max(1) as i32) != 0 }
         }
 
@@ -8259,7 +8271,8 @@ no colon here
     }
 
     #[test]
-    fn coreclr_host_properties_apply_conservative_mobile_gc_bounds_and_overrides() {
+    fn coreclr_host_properties_apply_soft_mobile_gc_conservation_and_explicit_hard_limit_overrides()
+    {
         let find_prop = |props: &[(&str, String)], key: &str| -> Option<String> {
             props
                 .iter()
@@ -8267,135 +8280,50 @@ no colon here
                 .map(|(_, v)| v.clone())
         };
 
-        // Default config on 4 GiB device: Workstation GC, RetainVM=false, ConserveMemory=9,
-        // System.GC.HeapHardLimit = min(15% of 4096 MiB = 614.4 MiB, 320 MiB) = 320 MiB.
-        let (defaults_4g, invalid_mb, invalid_pct, invalid_conserve) =
-            build_coreclr_host_properties(
-                "/app/System.Private.CoreLib.dll".into(),
-                "/app/managed",
-                "/app/lib".into(),
-                4096,
-                None,
-                None,
-                false,
-                None,
-            );
+        // Default mobile config: Workstation GC, RetainVM=false, HeapCount=1, ConserveMemory=5,
+        // soft HighMemoryPercent=50, and NO tight HeapHardLimit/HeapHardLimitPercent ceiling
+        // (avoids false OutOfMemoryException crashes on transient AssetBundle/scene spikes and
+        // lets DOTNET_GCHeapHardLimit* env vars take effect natively without conflict).
+        let (defaults, invalid_mb, invalid_pct, invalid_conserve) = build_coreclr_host_properties(
+            "/app/System.Private.CoreLib.dll".into(),
+            "/app/managed",
+            "/app/lib".into(),
+            None,
+            None,
+            None,
+        );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
         assert_eq!(
-            find_prop(&defaults_4g, "System.GC.Server").as_deref(),
+            find_prop(&defaults, "System.GC.Server").as_deref(),
             Some("false")
         );
         assert_eq!(
-            find_prop(&defaults_4g, "System.GC.RetainVM").as_deref(),
+            find_prop(&defaults, "System.GC.RetainVM").as_deref(),
             Some("false")
         );
         assert_eq!(
-            find_prop(&defaults_4g, "System.GC.ConserveMemory").as_deref(),
-            Some("9")
+            find_prop(&defaults, "System.GC.ConserveMemory").as_deref(),
+            Some("5")
         );
         assert_eq!(
-            find_prop(&defaults_4g, "System.GC.HeapCount").as_deref(),
+            find_prop(&defaults, "System.GC.HighMemoryPercent").as_deref(),
+            Some("50")
+        );
+        assert_eq!(
+            find_prop(&defaults, "System.GC.HeapCount").as_deref(),
             Some("1")
         );
-        let cap_320_mib = (320u64 * 1024 * 1024).to_string();
-        assert_eq!(
-            find_prop(&defaults_4g, "System.GC.HeapHardLimit").as_deref(),
-            Some(cap_320_mib.as_str())
-        );
-        assert_eq!(
-            find_prop(&defaults_4g, "System.GC.HeapHardLimitPercent"),
-            None
-        );
-
-        // When `DOTNET_GCHeapHardLimitPercent` / `COMPlus_GCHeapHardLimitPercent` is set in env
-        // and no UNBOUND_* override is set, emit `System.GC.HeapHardLimitPercent` (not
-        // `System.GC.HeapHardLimit`) so CoreCLR honors the env var natively.
-        let (dotnet_pct, invalid_mb, invalid_pct, invalid_conserve) = build_coreclr_host_properties(
-            "tpa".into(),
-            "/managed",
-            "/native".into(),
-            4096,
-            None,
-            None,
-            true,
-            None,
-        );
-        assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
-        assert_eq!(find_prop(&dotnet_pct, "System.GC.HeapHardLimit"), None);
-        assert_eq!(
-            find_prop(&dotnet_pct, "System.GC.HeapHardLimitPercent").as_deref(),
-            Some("15")
-        );
-
-        // 2 GiB device: 15% of 2048 MiB (< 320 MiB cap).
-        let (defaults_2g, invalid_mb, invalid_pct, invalid_conserve) =
-            build_coreclr_host_properties(
-                "tpa".into(),
-                "/managed",
-                "/native".into(),
-                2048,
-                None,
-                None,
-                false,
-                None,
-            );
-        assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
-        let expected_2g = ((2048u64 * 1024 * 1024 * 15) / 100).to_string();
-        assert_eq!(
-            find_prop(&defaults_2g, "System.GC.HeapHardLimit").as_deref(),
-            Some(expected_2g.as_str())
-        );
-
-        // 8 GiB device: capped at 320 MiB.
-        let (defaults_8g, invalid_mb, invalid_pct, invalid_conserve) =
-            build_coreclr_host_properties(
-                "tpa".into(),
-                "/managed",
-                "/native".into(),
-                8192,
-                None,
-                None,
-                false,
-                None,
-            );
-        assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
-        assert_eq!(
-            find_prop(&defaults_8g, "System.GC.HeapHardLimit").as_deref(),
-            Some(cap_320_mib.as_str())
-        );
-
-        // Unknown physical RAM (0): falls back to System.GC.HeapHardLimitPercent=15.
-        let (defaults_unknown, invalid_mb, invalid_pct, invalid_conserve) =
-            build_coreclr_host_properties(
-                "tpa".into(),
-                "/managed",
-                "/native".into(),
-                0,
-                None,
-                None,
-                false,
-                None,
-            );
-        assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
-        assert_eq!(
-            find_prop(&defaults_unknown, "System.GC.HeapHardLimit"),
-            None
-        );
-        assert_eq!(
-            find_prop(&defaults_unknown, "System.GC.HeapHardLimitPercent").as_deref(),
-            Some("15")
-        );
+        assert_eq!(find_prop(&defaults, "System.GC.HeapHardLimit"), None);
+        assert_eq!(find_prop(&defaults, "System.GC.HeapHardLimitPercent"), None);
 
         // Explicit valid MB override (`UNBOUND_GC_HEAP_HARD_LIMIT_MB=512`) takes precedence.
         let (custom_mb, invalid_mb, invalid_pct, invalid_conserve) = build_coreclr_host_properties(
             "tpa".into(),
             "/managed",
             "/native".into(),
-            4096,
             Some(" 512 "),
             Some("40"),
-            false,
-            Some(" 5 "),
+            Some(" 3 "),
         );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
         let expected_512 = (512u64 * 1024 * 1024).to_string();
@@ -8409,7 +8337,11 @@ no colon here
         );
         assert_eq!(
             find_prop(&custom_mb, "System.GC.ConserveMemory").as_deref(),
-            Some("5")
+            Some("3")
+        );
+        assert_eq!(
+            find_prop(&custom_mb, "System.GC.HighMemoryPercent").as_deref(),
+            Some("50")
         );
 
         // Explicit valid percentage override (`UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT=40`) still works.
@@ -8417,11 +8349,9 @@ no colon here
             "tpa".into(),
             "/managed",
             "/native".into(),
-            4096,
             None,
             Some(" 40 "),
-            false,
-            Some(" 5 "),
+            Some(" 7 "),
         );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
         assert_eq!(find_prop(&custom_pct, "System.GC.HeapHardLimit"), None);
@@ -8429,17 +8359,19 @@ no colon here
             find_prop(&custom_pct, "System.GC.HeapHardLimitPercent").as_deref(),
             Some("40")
         );
+        assert_eq!(
+            find_prop(&custom_pct, "System.GC.ConserveMemory").as_deref(),
+            Some("7")
+        );
 
-        // ConserveMemory allows full 0..=9 range and falls back to 9 on invalid values.
+        // ConserveMemory allows full 0..=9 range and falls back to 5 on invalid values.
         for valid in ["0", "1", "5", "9"] {
             let (props, _, _, invalid_c) = build_coreclr_host_properties(
                 "tpa".into(),
                 "/managed",
                 "/native".into(),
-                4096,
                 None,
                 None,
-                false,
                 Some(valid),
             );
             assert!(!invalid_c);
@@ -8453,10 +8385,8 @@ no colon here
                 "tpa".into(),
                 "/managed",
                 "/native".into(),
-                4096,
                 None,
                 None,
-                false,
                 Some(bad),
             );
             assert!(
@@ -8465,22 +8395,20 @@ no colon here
             );
             assert_eq!(
                 find_prop(&props, "System.GC.ConserveMemory").as_deref(),
-                Some("9"),
-                "invalid ConserveMemory `{bad}` must fall back to default 9"
+                Some("5"),
+                "invalid ConserveMemory `{bad}` must fall back to default 5"
             );
         }
 
-        // Explicit opt-out (`0`, `off`, `none`, `false`) via either MB or percent omits both limits.
+        // Explicit disable tokens (`0`, `off`, `none`, `false`) via either MB or percent omit both limits.
         for disable in ["0", "off", "NONE", "false"] {
             let (disabled_mb, invalid_mb, invalid_pct, invalid_conserve) =
                 build_coreclr_host_properties(
                     "tpa".into(),
                     "/managed",
                     "/native".into(),
-                    4096,
                     Some(disable),
-                    None,
-                    false,
+                    Some("40"),
                     None,
                 );
             assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8499,10 +8427,8 @@ no colon here
                     "tpa".into(),
                     "/managed",
                     "/native".into(),
-                    4096,
                     None,
                     Some(disable),
-                    false,
                     None,
                 );
             assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8514,39 +8440,54 @@ no colon here
             );
         }
 
-        // Invalid MB overrides safely fall back to the default min(15% RAM, 320 MiB).
+        // Invalid MB overrides flag a warning and fall through to percent override or unset default.
         for bad in ["", "20000", "-5", "0x100", "abc"] {
             let (fallback, invalid_mb, invalid_pct, invalid_conserve) =
                 build_coreclr_host_properties(
                     "tpa".into(),
                     "/managed",
                     "/native".into(),
-                    4096,
                     Some(bad),
                     None,
-                    false,
                     None,
                 );
             assert!(invalid_mb, "invalid MB value `{bad}` must flag warning");
             assert!(!invalid_pct && !invalid_conserve);
             assert_eq!(
-                find_prop(&fallback, "System.GC.HeapHardLimit").as_deref(),
-                Some(cap_320_mib.as_str()),
-                "invalid MB value `{bad}` must fall back to 320 MiB cap on 4 GiB device"
+                find_prop(&fallback, "System.GC.HeapHardLimit"),
+                None,
+                "invalid MB value `{bad}` must leave HeapHardLimit unset"
+            );
+            assert_eq!(find_prop(&fallback, "System.GC.HeapHardLimitPercent"), None);
+
+            // Control: invalid MB still falls through to a valid percent override.
+            let (fallback_pct, invalid_mb, invalid_pct, invalid_conserve) =
+                build_coreclr_host_properties(
+                    "tpa".into(),
+                    "/managed",
+                    "/native".into(),
+                    Some(bad),
+                    Some("65"),
+                    None,
+                );
+            assert!(invalid_mb);
+            assert!(!invalid_pct && !invalid_conserve);
+            assert_eq!(find_prop(&fallback_pct, "System.GC.HeapHardLimit"), None);
+            assert_eq!(
+                find_prop(&fallback_pct, "System.GC.HeapHardLimitPercent").as_deref(),
+                Some("65")
             );
         }
 
-        // Invalid percent overrides safely fall back to the default min(15% RAM, 320 MiB).
+        // Invalid percent overrides flag a warning and leave HeapHardLimitPercent unset.
         for bad in ["", "100", "255", "-5", "0x1E", "abc"] {
             let (fallback, invalid_mb, invalid_pct, invalid_conserve) =
                 build_coreclr_host_properties(
                     "tpa".into(),
                     "/managed",
                     "/native".into(),
-                    4096,
                     None,
                     Some(bad),
-                    false,
                     None,
                 );
             assert!(!invalid_mb);
@@ -8555,16 +8496,67 @@ no colon here
                 "invalid percent value `{bad}` must flag warning"
             );
             assert!(!invalid_conserve);
+            assert_eq!(find_prop(&fallback, "System.GC.HeapHardLimit"), None);
             assert_eq!(
-                find_prop(&fallback, "System.GC.HeapHardLimit").as_deref(),
-                Some(cap_320_mib.as_str()),
-                "invalid percent value `{bad}` must fall back to 320 MiB cap on 4 GiB device"
+                find_prop(&fallback, "System.GC.HeapHardLimitPercent"),
+                None,
+                "invalid percent value `{bad}` must leave HeapHardLimitPercent unset"
             );
         }
 
         // Verify Android Bionic Scudo mallopt constants match `<malloc.h>`.
         assert_eq!(ANDROID_M_DECAY_TIME, -100);
         assert_eq!(ANDROID_M_PURGE, -101);
+    }
+
+    #[test]
+    fn thread_prepare_runs_once_per_thread_and_signal_guard_cadence_skips_steady_ticks() {
+        // 1. Thread-local guard runs the sigaltstack disable callback strictly once per thread.
+        let flag_a = std::cell::Cell::new(false);
+        let mut calls_a = 0u32;
+        assert!(ensure_thread_sigaltstack_disabled_once_with(
+            &flag_a,
+            || {
+                calls_a += 1;
+            }
+        ));
+        for _ in 0..10 {
+            assert!(!ensure_thread_sigaltstack_disabled_once_with(
+                &flag_a,
+                || {
+                    calls_a += 1;
+                }
+            ));
+        }
+        assert_eq!(calls_a, 1);
+
+        // Control: a distinct thread flag runs independently once.
+        let flag_b = std::cell::Cell::new(false);
+        let mut calls_b = 0u32;
+        assert!(ensure_thread_sigaltstack_disabled_once_with(
+            &flag_b,
+            || {
+                calls_b += 1;
+            }
+        ));
+        assert!(!ensure_thread_sigaltstack_disabled_once_with(
+            &flag_b,
+            || {
+                calls_b += 1;
+            }
+        ));
+        assert_eq!(calls_b, 1);
+
+        // 2. Signal check cadence: skips tick 1 (StartPlayer just checked), checks tick 2
+        //    (after frame 1 Start/Update SDK init), then checks once every 120 ticks.
+        let cadence = SignalCheckCadence::new();
+        let mut checked_ticks = Vec::new();
+        for tick in 1..=360 {
+            if cadence.should_check_on_tick() {
+                checked_ticks.push(tick);
+            }
+        }
+        assert_eq!(checked_ticks, vec![2, 120, 240, 360]);
     }
 
     #[test]
@@ -8604,7 +8596,7 @@ no colon here
 
         // 1. Defaults (no explicit overrides): DOTNET_TieredPGO=0, DOTNET_EnableDiagnostics=0,
         //    DOTNET_TC_QuickJitForLoops UNSET (CoreCLR default QuickJIT + Tier-1 OSR),
-        //    System.GC.ConserveMemory=9, System.GC.HeapHardLimit = min(15% RAM, 320 MiB).
+        //    System.GC.ConserveMemory=5, System.GC.HighMemoryPercent=50, no hard heap limit.
         let default_env = simulate_android_env(&[]);
         assert_eq!(
             find(&default_env, "DOTNET_TieredPGO").as_deref(),
@@ -8627,23 +8619,30 @@ no colon here
                 "tpa".into(),
                 "/managed",
                 "/native".into(),
-                4096,
                 None,
                 None,
-                false,
                 None,
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
         assert_eq!(
             find(&default_props, "System.GC.ConserveMemory").as_deref(),
-            Some("9"),
-            "Android must default System.GC.ConserveMemory to 9"
+            Some("5"),
+            "Android must default System.GC.ConserveMemory to 5"
         );
-        let cap_320_mib = (320u64 * 1024 * 1024).to_string();
         assert_eq!(
-            find(&default_props, "System.GC.HeapHardLimit").as_deref(),
-            Some(cap_320_mib.as_str()),
-            "Android must cap default System.GC.HeapHardLimit to 320 MiB on 4 GiB devices"
+            find(&default_props, "System.GC.HighMemoryPercent").as_deref(),
+            Some("50"),
+            "Android must default System.GC.HighMemoryPercent to 50"
+        );
+        assert_eq!(
+            find(&default_props, "System.GC.HeapHardLimit"),
+            None,
+            "Android must NOT emit a tight default System.GC.HeapHardLimit"
+        );
+        assert_eq!(
+            find(&default_props, "System.GC.HeapHardLimitPercent"),
+            None,
+            "Android must NOT emit a tight default System.GC.HeapHardLimitPercent"
         );
 
         // 2. Explicit user overrides must be preserved verbatim (matching setenv overwrite=0
@@ -8682,10 +8681,8 @@ no colon here
                 "tpa".into(),
                 "/managed",
                 "/native".into(),
-                4096,
                 Some("256"),
                 None,
-                false,
                 Some("3"),
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
@@ -8706,10 +8703,8 @@ no colon here
                 "tpa".into(),
                 "/managed",
                 "/native".into(),
-                4096,
                 Some("off"),
                 None,
-                false,
                 Some("0"),
             );
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
