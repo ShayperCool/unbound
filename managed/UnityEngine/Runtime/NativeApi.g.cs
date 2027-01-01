@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 125;
+        internal const uint CurrentVersion = 126;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -134,10 +134,10 @@ namespace Unbound.Runtime
         /// </summary>
         internal delegate* unmanaged<ulong, ulong, ExternalTextureInfo*, NativeBuffer*, int> ExternalTexture;
         /// <summary>
-        /// (scene, frame, lights, count, out error): one frame's update; `realtime_gi::UPDATE_*`
-        /// bits, or -1 with the reason in the buffer.
+        /// (scene, frame, lights, count, out layers, atlas count, out error): one byte per atlas
+        /// (1 radiance, 2 directionality). Returns `realtime_gi::UPDATE_*` bits, or -1 on error.
         /// </summary>
-        internal delegate* unmanaged<ulong, GiFrame*, GiLight*, int, NativeBuffer*, int> GiUpdate;
+        internal delegate* unmanaged<ulong, GiFrame*, GiLight*, int, byte*, int, NativeBuffer*, int> GiUpdate;
         /// <summary>(scene, atlas, out RGBA half floats, capacity in halves): the atlas's texels written, or -1.</summary>
         internal delegate* unmanaged<ulong, int, ushort*, int, int> GiReadAtlas;
         /// <summary>

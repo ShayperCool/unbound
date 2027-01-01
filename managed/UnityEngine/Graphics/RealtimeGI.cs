@@ -55,6 +55,7 @@ namespace UnityEngine
     internal static partial class RealtimeGI
     {
         const int UpdateChanged = 1, UpdateConverged = 2, UpdateProbes = 4;
+        const byte Radiance = 1, Direction = 2;
 
         /// <summary>Time per frame the systems may take outside synchronous mode. Unity updates
         /// them on worker threads (unmeasured share); Unbound updates at least one system per frame
@@ -79,6 +80,10 @@ namespace UnityEngine
             internal ulong Handle;
             internal GISystem[] Systems;
             internal Texture2D[] Atlases;
+            internal byte[] DirtyLayers;
+            // Apply uploads RGBAHalf as float colors. Share the temporary expansion among
+            // all atlases of the same size, keeping their permanent CPU copies compact.
+            internal readonly Dictionary<int, Color[]> UploadPixels = new Dictionary<int, Color[]>();
             /// <summary>Per atlas, its directionality; made when the lightmaps are directional.</summary>
             internal Texture2D[] Directionality;
             /// <summary>Per atlas, whether its renderers draw with its directionality: from the
@@ -109,8 +114,7 @@ namespace UnityEngine
             new Dictionary<Renderer, (GIScene, int, int)>();
         static GiLight[] s_Lights = new GiLight[8];
         static readonly List<Renderer> s_Released = new List<Renderer>();
-        static ushort[] s_Texels = Array.Empty<ushort>();
-        static byte[] s_Directions = Array.Empty<byte>();
+        static byte[] s_LayerBytes = Array.Empty<byte>();
         internal static readonly HashSet<string> s_Warned = new HashSet<string>(StringComparer.Ordinal);
         static bool s_Registered;
         /// <summary>Mixed lights are lit as realtime ones when the first scene bakes no global
@@ -206,6 +210,7 @@ namespace UnityEngine
                 });
             }
             loaded.Atlases = sizes.ToArray();
+            loaded.DirtyLayers = new byte[sizes.Count];
             loaded.Directionality = new Texture2D[sizes.Count];
             loaded.DirectionalityBound = new bool[sizes.Count];
             var systems = new List<GISystem>();
@@ -483,14 +488,15 @@ namespace UnityEngine
                 var updateFn = Native.Api.GiUpdate;
                 if (updateFn == null) continue;
                 fixed (GiLight* lights = s_Lights)
-                    result = updateFn(scene.Handle, &frame, lights, count, &error);
+                fixed (byte* layers = scene.DirtyLayers)
+                    result = updateFn(scene.Handle, &frame, lights, count, layers, scene.DirtyLayers.Length, &error);
                 if (result < 0)
                 {
                     Failed(scene, error);
                     continue;
                 }
                 scene.Converged = (result & UpdateConverged) != 0;
-                if ((result & UpdateChanged) != 0) Upload(scene, frame.Directional != 0);
+                if ((result & UpdateChanged) != 0) Upload(scene);
                 if ((result & UpdateProbes) != 0) UploadProbes(scene);
             }
         }
@@ -720,23 +726,31 @@ namespace UnityEngine
                 Warn("probes-not-current", "light probes of a scene loaded beside others are lit by its precomputed realtime GI but are not the current light probes, which keep their own lighting (unmeasured).");
         }
 
-        static unsafe void Upload(GIScene scene, bool directional)
+        static void Upload(GIScene scene)
+        {
+            for (int a = 0; a < scene.DirtyLayers.Length; a++)
+            {
+                byte layers = scene.DirtyLayers[a];
+                if (layers == 0) continue;
+                var atlas = scene.Atlases[a];
+                int values = atlas.width * atlas.height * 4;
+                if ((layers & Radiance) != 0) UploadRadiance(scene, a, atlas, values);
+                if ((layers & Direction) != 0) UploadDirectionality(scene, a, values);
+            }
+        }
+
+        static unsafe void UploadRadiance(GIScene scene, int index, Texture2D atlas, int values)
         {
             var fn = Native.Api.GiReadAtlas;
             if (!Native.IsReady || fn == null) return;
-            for (int a = 0; a < scene.Atlases.Length; a++)
-            {
-                var atlas = scene.Atlases[a];
-                int values = atlas.width * atlas.height * 4;
-                if (s_Texels.Length < values) s_Texels = new ushort[values];
-                int written;
-                fixed (ushort* texels = s_Texels)
-                    written = fn(scene.Handle, a, texels, values);
-                if (written < 0) continue;
-                atlas.SetPixelData(s_Texels, 0);
-                atlas.Apply(false);
-                if (directional) UploadDirectionality(scene, a, values);
-            }
+            int bytes = values * sizeof(ushort);
+            if (s_LayerBytes.Length < bytes) s_LayerBytes = new byte[bytes];
+            fixed (byte* texels = s_LayerBytes)
+                if (fn(scene.Handle, index, (ushort*)texels, values) <= 0) return;
+            int pixels = values / 4;
+            if (!scene.UploadPixels.TryGetValue(pixels, out var colors))
+                scene.UploadPixels.Add(pixels, colors = new Color[pixels]);
+            atlas.ApplyRealtimeLayer(s_LayerBytes, colors);
         }
 
         /// <summary>An atlas's directionality (unity_DynamicDirectionality), once every system of
@@ -747,9 +761,9 @@ namespace UnityEngine
         {
             var fn = Native.Api.GiReadDirectionality;
             if (!Native.IsReady || fn == null) return;
-            if (s_Directions.Length < bytes) s_Directions = new byte[bytes];
+            if (s_LayerBytes.Length < bytes) s_LayerBytes = new byte[bytes];
             int written;
-            fixed (byte* texels = s_Directions)
+            fixed (byte* texels = s_LayerBytes)
                 written = fn(scene.Handle, index, texels, bytes);
             if (written <= 0) return;
             var texture = scene.Directionality[index];
@@ -764,8 +778,7 @@ namespace UnityEngine
                     wrapMode = TextureWrapMode.Clamp,
                 };
             }
-            texture.SetPixelData(s_Directions, 0);
-            texture.Apply(false);
+            texture.ApplyRealtimeLayer(s_LayerBytes);
             BindDirectionality(scene, index, texture);
         }
 
@@ -1184,6 +1197,61 @@ namespace UnityEngine
 
 namespace UnityEngine
 {
+    public sealed partial class Texture2D
+    {
+        /// <summary>Upload a single-level GI texture without allocating the float expansion
+        /// of compact RGBAHalf or a copy of a script's live pixel store on every Apply.</summary>
+        internal void ApplyRealtimeLayer(byte[] data, Color[] expansion = null)
+        {
+            bool radiance = expansion != null;
+            bool expected = m_MipCount == 1 && m_Format == (radiance ? TextureFormat.RGBAHalf : TextureFormat.RGBA32);
+            if (expected && radiance && m_Hdr != null && !CellStore)
+            {
+                // A script's GetPixel expanded the compact halves into persistent cells.
+                PixelFormats.DecodeFloat(m_Format, data, m_Hdr);
+                Apply(false);
+                return;
+            }
+
+            // Writes the compact copy or live view (including the store's safety checks).
+            SetPixelData(data, 0);
+            if (!expected || (!radiance && !CellStore))
+            {
+                Apply(false);
+                return;
+            }
+
+            // Apply reads the supplied cells synchronously. A live RGBA32 store is already
+            // in upload order. Keep the underlying view and its safety handle intact.
+            var store = m_Store;
+            var raw = m_Raw;
+            var hdr = m_Hdr;
+            var pixels = m_Pixels;
+            try
+            {
+                m_Store = null;
+                if (radiance)
+                {
+                    PixelFormats.DecodeFloat(m_Format, data, expansion);
+                    m_Hdr = expansion;
+                }
+                else
+                {
+                    m_Pixels = null;
+                    m_Raw = store;
+                }
+                Apply(false);
+            }
+            finally
+            {
+                m_Hdr = hdr;
+                m_Pixels = pixels;
+                m_Raw = raw;
+                m_Store = store;
+            }
+        }
+    }
+
     public static partial class RendererExtensions
     {
         /// <summary>Schedules the renderer's system to render its materials' albedo and emission

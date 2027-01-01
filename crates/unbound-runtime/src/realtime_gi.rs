@@ -69,6 +69,10 @@ pub const UPDATE_CONVERGED: i32 = 2;
 /// The light probes changed (read them with [`read_probes`]).
 pub const UPDATE_PROBES: i32 = 4;
 
+/// One byte per atlas in the caller's output buffer. Layers become readable independently.
+const RADIANCE: u8 = 1;
+const DIRECTION: u8 = 2;
+
 struct Atlas {
     size: u32,
     /// RGB9E5, row-major from v = 0.
@@ -114,7 +118,8 @@ struct Scene {
     /// once every system has had such an update (the bounce reads the drawn texels, so nothing
     /// changes after it until the inputs do).
     stable: usize,
-    changed: bool,
+    /// The first solve initializes even untouched black atlases (including opaque alpha).
+    initial_upload: bool,
     /// Per system, whether its atlas holds its directionality (see
     /// [`Atlas::directionality_missing`]).
     directionality_copied: Vec<bool>,
@@ -386,7 +391,7 @@ fn register(
                 cursor: 0,
                 stable: 0,
                 had_first_frame: false,
-                changed: true,
+                initial_upload: true,
                 directionality_copied: vec![false; system_count],
                 directional: false,
                 directionality_error: directionality_error.clone(),
@@ -640,7 +645,6 @@ impl Scene {
             for system in &mut self.systems {
                 system.set_indirect_scale(frame.indirect_scale);
             }
-            self.changed = true;
         }
         let threshold_changed = differs(|f| [f.update_threshold; 3]);
         if threshold_changed {
@@ -678,11 +682,10 @@ impl Scene {
 
     /// Updates systems (all of them in synchronous mode, else within the budget) and copies the
     /// changed ones into their atlases.
-    fn update(&mut self) -> i32 {
+    fn update(&mut self, dirty: &mut [u8]) -> i32 {
         let count = self.systems.len();
-        if count == 0 || self.stable >= count {
-            let changed = std::mem::take(&mut self.changed);
-            return UPDATE_CONVERGED | if changed { UPDATE_CHANGED } else { 0 };
+        if self.stable >= count {
+            return UPDATE_CONVERGED;
         }
         let frame = self.frame.unwrap_or_default();
         let start = std::time::Instant::now();
@@ -696,11 +699,14 @@ impl Scene {
             self.cursor = (index + 1) % count;
             unbound_gi::solver::update_in(&mut self.systems, index);
             let system = &self.systems[index];
-            let atlas = &mut self.atlases[system.system().atlas];
+            let atlas_index = system.system().atlas;
+            let atlas = &mut self.atlases[atlas_index];
             let drawn = copy_rows(system, system.encoded(), atlas.size, &mut atlas.texels);
             // The directionality changes only with solved segments; convergence is the drawn
             // light's, which the bounce reads.
-            self.changed |= drawn;
+            if drawn {
+                dirty[atlas_index] |= RADIANCE;
+            }
             if let Some(texels) = system.directionality() {
                 let copied = copy_rows(system, texels, atlas.size, &mut atlas.directionality);
                 // An atlas's first complete directionality is a change too, whatever it holds.
@@ -708,7 +714,9 @@ impl Scene {
                 if first {
                     atlas.directionality_missing -= 1;
                 }
-                self.changed |= copied || first;
+                if atlas.directionality_missing == 0 && (copied || first) {
+                    dirty[atlas_index] |= DIRECTION;
+                }
             }
             self.stable = if drawn { 0 } else { self.stable + 1 };
             done += 1;
@@ -731,9 +739,7 @@ impl Scene {
         } else {
             UPDATE_PROBES
         };
-        let changed = std::mem::take(&mut self.changed);
         probes
-            | (if changed { UPDATE_CHANGED } else { 0 })
             | if self.stable >= count {
                 UPDATE_CONVERGED
             } else {
@@ -767,13 +773,28 @@ fn copy_rows<T: Copy + PartialEq>(
 }
 
 /// One frame: the inputs, then the updates the budget allows. Returns `UPDATE_*` bits.
-pub fn update(handle: u64, frame: &GiFrame, lights: &[GiLight]) -> Result<i32> {
+/// `dirty` receives the union of changed layer bits per atlas across the frame's systems.
+pub fn update(handle: u64, frame: &GiFrame, lights: &[GiLight], dirty: &mut [u8]) -> Result<i32> {
     with_scene(handle, |scene| {
+        ensure!(
+            dirty.len() == scene.atlases.len(),
+            "wrong realtime GI atlas count"
+        );
         scene.set_inputs(frame, lights)?;
         if !std::mem::replace(&mut scene.had_first_frame, true) {
+            dirty.fill(0);
             return Ok(0);
         }
-        Ok(scene.update())
+        dirty.fill(if std::mem::take(&mut scene.initial_upload) {
+            RADIANCE
+        } else {
+            0
+        });
+        let mut flags = scene.update(dirty);
+        if dirty.iter().any(|&layers| layers != 0) {
+            flags |= UPDATE_CHANGED;
+        }
+        Ok(flags)
     })
 }
 
@@ -1506,6 +1527,93 @@ mod tests {
         }
     }
 
+    // The single-atlas fixtures that check only the aggregate status.
+    fn update(handle: u64, frame: &GiFrame, lights: &[GiLight]) -> Result<i32> {
+        super::update(handle, frame, lights, &mut [0])
+    }
+
+    #[test]
+    fn only_changed_atlas_layers_need_readback() {
+        // Each copy references only its own inputs and the shared environment.
+        const COUNT: usize = 8;
+        const LOCAL: usize = 5;
+        let mut data = room();
+        data.probe_sets.clear();
+        data.atlas_sizes.resize(COUNT, 64);
+        data.systems.resize(COUNT, data.systems[0].clone());
+        for (index, system) in data.systems.iter_mut().enumerate() {
+            system.atlas = index;
+        }
+        let handle = register(data, &[], false).unwrap()["handle"]
+            .as_u64()
+            .unwrap();
+        let frame = GiFrame {
+            indirect_scale: 1.0,
+            synchronous: 1,
+            directional: 1,
+            ..GiFrame::default()
+        };
+        let mut dirty = [0xff; COUNT];
+        let api = crate::native_api::api();
+        let step = |dirty: &mut [u8]| {
+            (api.gi_update)(
+                handle,
+                &frame,
+                std::ptr::null(),
+                0,
+                dirty.as_mut_ptr(),
+                dirty.len() as i32,
+                std::ptr::null_mut(),
+            )
+        };
+        // A bad count must not consume the deferred first frame.
+        assert_eq!(step(&mut dirty[..COUNT - 1]), -1);
+        assert_eq!(step(&mut dirty), 0);
+        assert_eq!(dirty, [0; COUNT]);
+        let mut radiance = vec![vec![0u16; 4 * 64 * 64]; COUNT];
+        let mut direction = vec![vec![0u8; 4 * 64 * 64]; COUNT];
+        let mut full_radiance = radiance[0].clone();
+        let mut full_direction = direction[0].clone();
+        // Compare a client consuming only the reported layers with a full read after every
+        // solve, including the final, converged frame of each edit.
+        let mut solve = |expected: [u8; COUNT]| {
+            let mut seen = [0; COUNT];
+            for _ in 0..500 {
+                let flags = step(&mut dirty);
+                assert!(flags >= 0);
+                assert_eq!(flags & UPDATE_CHANGED != 0, dirty.iter().any(|&d| d != 0));
+                for a in 0..COUNT {
+                    seen[a] |= dirty[a];
+                    if dirty[a] & RADIANCE != 0 {
+                        read_atlas(handle, a, &mut radiance[a]).unwrap();
+                    }
+                    if dirty[a] & DIRECTION != 0 {
+                        read_directionality(handle, a, &mut direction[a]).unwrap();
+                    }
+                    read_atlas(handle, a, &mut full_radiance).unwrap();
+                    read_directionality(handle, a, &mut full_direction).unwrap();
+                    assert!(radiance[a] == full_radiance, "radiance {a}");
+                    assert!(direction[a] == full_direction, "direction {a}");
+                }
+                if flags & UPDATE_CONVERGED != 0 {
+                    assert_eq!(seen, expected);
+                    return;
+                }
+            }
+            panic!("no convergence");
+        };
+        // Initialization includes the opaque alpha of even a completely black lightmap.
+        solve([RADIANCE | DIRECTION; COUNT]);
+        set_emissive(handle, LOCAL, 0, [0.75, 0.1, 0.0]).unwrap();
+        let mut local = [0; COUNT];
+        local[LOCAL] = RADIANCE | DIRECTION;
+        solve(local);
+        set_environment(handle, &[0.2, 0.5, 0.3].repeat(FACE_VALUES)).unwrap();
+        solve([RADIANCE | DIRECTION; COUNT]);
+        solve([0; COUNT]);
+        release(handle);
+    }
+
     #[test]
     fn a_scene_is_first_solved_with_what_its_second_frame_sets() {
         // The frame after a scene's load takes its inputs but solves nothing: a light's range
@@ -1995,11 +2103,14 @@ mod tests {
         let mut texels = vec![0u8; 4 * size * size];
         frame.directional = 1;
         // The first frame updates one system: nothing to read yet.
-        update(handle, &frame, &lights).unwrap();
+        let mut dirty = [0xff];
+        super::update(handle, &frame, &lights, &mut dirty).unwrap();
+        assert_eq!(dirty[0] & DIRECTION, 0);
         assert_eq!(read_directionality(handle, 0, &mut texels).unwrap(), 0);
         // The second one completes the atlas, and says so.
-        let second = update(handle, &frame, &lights).unwrap();
+        let second = super::update(handle, &frame, &lights, &mut dirty).unwrap();
         assert_eq!(second & UPDATE_CHANGED, UPDATE_CHANGED);
+        assert_eq!(dirty[0] & DIRECTION, DIRECTION);
         assert_eq!(
             read_directionality(handle, 0, &mut texels).unwrap(),
             size * size
@@ -2010,6 +2121,20 @@ mod tests {
             .zip(texels.chunks_exact(4))
             .filter(|(l, d)| l[..3].iter().any(|&v| v != 0) && d[3] < 127)
             .count();
+        // Settle all segments (the 1% threshold can leave a small radiance change when
+        // enabling directionality forces a solve). Re-entering must announce the complete
+        // layer again, even when both layers match their previous bytes.
+        frame.update_threshold = 0.0;
+        assert!(
+            (0..4000).any(|_| update(handle, &frame, &lights).unwrap() & UPDATE_CONVERGED != 0)
+        );
+        for mode in [0, 1] {
+            frame.directional = mode;
+            super::update(handle, &frame, &lights, &mut dirty).unwrap();
+            assert_eq!(dirty, [0]);
+            super::update(handle, &frame, &lights, &mut dirty).unwrap();
+            assert_eq!(dirty, [if mode == 1 { DIRECTION } else { 0 }]);
+        }
         assert_eq!(lit_without, 0);
         assert!(texels.chunks_exact(4).filter(|d| d[3] >= 127).count() > 2000);
         release(handle);

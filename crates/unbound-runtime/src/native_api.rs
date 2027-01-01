@@ -152,7 +152,8 @@ use std::ffi::c_void;
 /// 2D sprite geometry batching into pooled SoA vertex/index buffers.
 /// 125: `presentation_set_pacing` for lock-free `QualitySettings.vSyncCount` and
 /// `Application.targetFrameRate` sync so desktop hosts pace after swapchain presentation.
-pub const NATIVE_API_VERSION: u32 = 125;
+/// 126: `gi_update` reports changed radiance and directionality layers per atlas.
+pub const NATIVE_API_VERSION: u32 = 126;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -320,10 +321,17 @@ pub struct NativeApi {
         extern "C" fn(u64, u64, *const ExternalTextureInfo, *mut NativeBuffer) -> i32,
     // Version 43: precomputed realtime GI (`realtime_gi`; loaded with the `realtime-gi-load`
     // control call).
-    /// (scene, frame, lights, count, out error): one frame's update; `realtime_gi::UPDATE_*`
-    /// bits, or -1 with the reason in the buffer.
-    pub gi_update:
-        extern "C" fn(u64, *const GiFrame, *const GiLight, i32, *mut NativeBuffer) -> i32,
+    /// (scene, frame, lights, count, out layers, atlas count, out error): one byte per atlas
+    /// (1 radiance, 2 directionality). Returns `realtime_gi::UPDATE_*` bits, or -1 on error.
+    pub gi_update: extern "C" fn(
+        u64,
+        *const GiFrame,
+        *const GiLight,
+        i32,
+        *mut u8,
+        i32,
+        *mut NativeBuffer,
+    ) -> i32,
     /// (scene, atlas, out RGBA half floats, capacity in halves): the atlas's texels written, or -1.
     pub gi_read_atlas: extern "C" fn(u64, i32, *mut u16, i32) -> i32,
     /// (scene, out coefficients, capacity in floats): the light probes its probe sets light, 27
@@ -817,17 +825,25 @@ extern "C" fn gi_update(
     frame: *const GiFrame,
     lights: *const GiLight,
     count: i32,
+    layers: *mut u8,
+    atlas_count: i32,
     error: *mut NativeBuffer,
 ) -> i32 {
     reported("gi_update", error, || {
         anyhow::ensure!(!frame.is_null(), "no frame");
+        let dirty = if atlas_count == 0 {
+            &mut [][..]
+        } else {
+            anyhow::ensure!(atlas_count > 0 && !layers.is_null(), "bad GI layer buffer");
+            unsafe { std::slice::from_raw_parts_mut(layers, atlas_count as usize) }
+        };
         let frame = unsafe { &*frame };
         let lights = if lights.is_null() || count <= 0 {
             &[][..]
         } else {
             unsafe { std::slice::from_raw_parts(lights, count as usize) }
         };
-        crate::realtime_gi::update(scene, frame, lights)
+        crate::realtime_gi::update(scene, frame, lights, dirty)
     })
 }
 
