@@ -115,9 +115,11 @@ namespace Unbound.Runtime
             string full;
             try { full = Path.GetFullPath(path); }
             catch { return null; }
-            if (!File.Exists(full)) return null;
+            bool existsOnDisk = File.Exists(full);
+            if (!existsOnDisk && !(ProjectInfo.IsAndroidPlayer && s_AndroidApkGameAssemblyLoader != null))
+                return null;
 
-            string resolvedFull = TryResolveFinalPath(full);
+            string resolvedFull = existsOnDisk ? TryResolveFinalPath(full) : null;
             var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
@@ -832,6 +834,7 @@ namespace Unbound.Runtime
 
         static IReadOnlyList<string> s_AndroidApkFacadeNames;
         static Func<string, byte[]> s_AndroidApkFacadeLoader;
+        static Func<string, byte[]> s_AndroidApkGameAssemblyLoader;
 
         /// <summary>Configures on-demand APK byte loading for Unity module facades on Android so
         /// cold boot skips extracting ~65 facade DLLs to flash and loads only referenced modules.</summary>
@@ -840,6 +843,14 @@ namespace Unbound.Runtime
             s_AndroidApkFacadeNames = facadeNames;
             s_AndroidApkFacadeLoader = loader;
             s_FacadeContext?.SetAndroidApkFacadeLoader(facadeNames, loader);
+        }
+
+        /// <summary>Configures direct APK memory byte loading for compiled game and managed-plugin
+        /// assemblies on Android so cold boot skips extracting ~86–160 game DLLs to flash and loads
+        /// them directly via <see cref="AssemblyLoadContext.LoadFromStream(Stream)"/>.</summary>
+        internal static void ConfigureAndroidGameAssemblyLoader(Func<string, byte[]> loader)
+        {
+            s_AndroidApkGameAssemblyLoader = loader;
         }
 
         internal static void Load(IReadOnlyList<GameAssembly> assemblies, string facadeDir, bool collectible = false)
@@ -884,10 +895,14 @@ namespace Unbound.Runtime
             var identityByAssembly = new Dictionary<GameAssembly, AssemblyName>(assemblies.Count, ReferenceEqualityComparer.Instance);
             var skippedReferences = new HashSet<GameAssembly>();
             var loadable = new List<GameAssembly>(assemblies.Count);
+            bool skipAndroidStat = ProjectInfo.IsAndroidPlayer && s_AndroidApkGameAssemblyLoader != null;
             foreach (var a in assemblies)
             {
                 bool isPlugin = a.PluginGuid != null;
-                bool hasStat = TryStatFile(a.Dll, out var fullPath, out var length, out var ticks);
+                string fullPath = null;
+                long length = 0, ticks = 0;
+                bool hasStat = !(skipAndroidStat && a.HasPrebakedIdentity)
+                    && TryStatFile(a.Dll, out fullPath, out length, out ticks);
                 ResolvedAssemblyCache memHit = null;
                 if (hasStat && previousResolvedByPath != null
                     && previousResolvedByPath.TryGetValue(fullPath, out var prev)
@@ -1379,7 +1394,18 @@ namespace Unbound.Runtime
 
         static bool IsRuntimeProvidedReferenceAssembly(GameAssembly a, FacadeLoadContext facades, AssemblyName knownIdentity)
         {
-            if (a == null || !PeImage.IsReferenceAssembly(a.Dll)) return false;
+            if (a == null) return false;
+            bool isRef;
+            if (!string.IsNullOrEmpty(a.Dll) && File.Exists(a.Dll))
+                isRef = PeImage.IsReferenceAssembly(a.Dll);
+            else if (s_AndroidApkGameAssemblyLoader != null)
+            {
+                var bytes = s_AndroidApkGameAssemblyLoader(a.Dll ?? a.Name);
+                isRef = bytes != null && bytes.Length > 0 && PeImage.IsReferenceAssembly(bytes);
+            }
+            else
+                return false;
+            if (!isRef) return false;
             var identityName = knownIdentity?.Name ?? GameLoadContext.IdentityName(a);
             return IsRuntimeProvidedReferenceAssemblyByName(identityName, facades);
         }
@@ -2483,15 +2509,26 @@ namespace Unbound.Runtime
 
             internal static AssemblyName ReadIdentity(GameAssembly a)
             {
-                if (a.Dll == null || !File.Exists(a.Dll)) return null;
-                try
+                if (a == null) return null;
+                if (!string.IsNullOrEmpty(a.Dll) && File.Exists(a.Dll))
                 {
-                    return AssemblyName.GetAssemblyName(a.Dll);
+                    try
+                    {
+                        return AssemblyName.GetAssemblyName(a.Dll);
+                    }
+                    catch (Exception)
+                    {
+                        return null;
+                    }
                 }
-                catch (Exception)
+                var apkLoader = s_AndroidApkGameAssemblyLoader;
+                if (apkLoader != null)
                 {
-                    return null;
+                    var bytes = apkLoader(a.Dll ?? a.Name);
+                    if (bytes != null && bytes.Length > 0)
+                        return PeImage.ReadAssemblyName(bytes);
                 }
+                return null;
             }
 
             internal bool Has(string name) => name != null && m_ByName.ContainsKey(name);
@@ -2622,6 +2659,31 @@ namespace Unbound.Runtime
                 {
                     Assembly direct;
                     bool noPdb = string.IsNullOrEmpty(game.Pdb);
+                    var apkLoader = s_AndroidApkGameAssemblyLoader;
+                    byte[] apkBytes = apkLoader != null ? apkLoader(game.Dll ?? game.Name) : null;
+                    if (apkBytes != null && apkBytes.Length > 0)
+                    {
+                        string virtualPath = string.IsNullOrEmpty(game.Dll)
+                            ? (game.Name + ".dll")
+                            : Path.GetFullPath(game.Dll);
+                        try
+                        {
+                            using var ms = new MemoryStream(apkBytes, writable: false);
+                            direct = LoadFromStreamWithPdb(this, ms, virtualPath, game.Pdb,
+                                pdbPreResolved: noPdb, out _);
+                        }
+                        catch (Exception ex) when (ex is BadImageFormatException or FileLoadException)
+                        {
+                            var portable = PeImage.MakePortable(apkBytes);
+                            if (ReferenceEquals(portable, apkBytes)) throw;
+                            using var ms = new MemoryStream(portable, writable: false);
+                            direct = LoadFromStreamWithPdb(this, ms, virtualPath, game.Pdb,
+                                pdbPreResolved: noPdb, out _);
+                        }
+                        if (!string.IsNullOrEmpty(game.Dll) && ShownFileOf(game, game.Dll) is string shownApk)
+                            Show(direct, shownApk);
+                        return direct;
+                    }
                     try
                     {
                         direct = LoadFromFile(this, game.Dll, pdbPath: game.Pdb, pdbPreResolved: noPdb, out _);
@@ -2801,6 +2863,25 @@ namespace Unbound.Runtime
         const int ComImageFlags32BitRequired = 0x2;
         const int ComImageFlags32BitPreferred = 0x20000;
 
+        /// <summary>Reads the ECMA-335 <see cref="AssemblyName"/> directly from an in-memory PE
+        /// image without touching the filesystem.</summary>
+        internal static AssemblyName ReadAssemblyName(byte[] image)
+        {
+            if (image == null || image.Length == 0) return null;
+            try
+            {
+                using var stream = new MemoryStream(image, writable: false);
+                using var pe = new System.Reflection.PortableExecutable.PEReader(stream);
+                if (!pe.HasMetadata) return null;
+                var reader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+                return reader.IsAssembly ? reader.GetAssemblyDefinition().GetAssemblyName() : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
         /// <summary>Whether the PE image at <paramref name="path"/> carries
         /// <c>System.Runtime.CompilerServices.ReferenceAssemblyAttribute</c> (metadata-only
         /// reference assembly).</summary>
@@ -2810,6 +2891,28 @@ namespace Unbound.Runtime
             try
             {
                 using var stream = File.OpenRead(path);
+                return IsReferenceAssembly(stream);
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Whether the in-memory PE <paramref name="image"/> carries
+        /// <c>System.Runtime.CompilerServices.ReferenceAssemblyAttribute</c>.</summary>
+        internal static bool IsReferenceAssembly(byte[] image)
+        {
+            if (image == null || image.Length == 0) return false;
+            try
+            {
+                using var stream = new MemoryStream(image, writable: false);
+                return IsReferenceAssembly(stream);
+            }
+            catch (Exception) { return false; }
+        }
+
+        static bool IsReferenceAssembly(Stream stream)
+        {
+            try
+            {
                 using var pe = new System.Reflection.PortableExecutable.PEReader(stream);
                 if (!pe.HasMetadata) return false;
                 var reader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);

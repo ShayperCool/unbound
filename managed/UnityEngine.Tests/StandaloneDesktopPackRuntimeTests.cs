@@ -265,6 +265,93 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void StandaloneHostRuntime_MobileRunPostLoadCleanup_SkipsGcAndNativeTrimWhenLowPressure_AndReclaimsUnderPressure()
+        {
+            int nativeTrimCalls = 0;
+            var prevOverride = Native.CallOverride;
+            var prevPressure = Resources.MobileUnloadPressureOverride;
+            int prevLastFullFrame = Resources.s_LastFullUnloadFrame;
+            int prevSinceGc = Resources.s_MobileSingleUnloadSinceGc;
+            int prevFrameCount = Time.s_FrameCount;
+            var idleRt = RenderTexture.GetTemporary(32, 32, 0);
+            try
+            {
+                Native.CallOverride = (op, _) =>
+                {
+                    if (op == "bundle-trim-caches") nativeTrimCalls++;
+                    return "{}";
+                };
+
+                // Grow GfxStream past 1 MiB and release a temp RT to simulate a routine scene load.
+                var bigPayload = new byte[2 * 1024 * 1024];
+                GfxStream.BufferData(1, 0, bigPayload);
+                GfxStream.Flush();
+                Assert.True(GfxStream.BufferCapacityForTests > 1 * 1024 * 1024);
+                RenderTexture.ReleaseTemporary(idleRt);
+
+                // Low-pressure mobile post-load cleanup trims oversized GfxStream and idle temp RTs
+                // WITHOUT wiping native caches or forcing a blocking LOH-compacting Gen2 GC.
+                Resources.MobileUnloadPressureOverride = () => false;
+                Resources.s_LastFullUnloadFrame = -1;
+                int gen2Before = GC.CollectionCount(GC.MaxGeneration);
+                bool compacted = Unbound.StandaloneHost.StandaloneHostRuntime.RunPostLoadCleanup(
+                    trimNativeCaches: true,
+                    mobileThresholds: true);
+                Assert.False(compacted);
+                Assert.Equal(0, nativeTrimCalls);
+                Assert.Equal(gen2Before, GC.CollectionCount(GC.MaxGeneration));
+                Assert.True(GfxStream.BufferCapacityForTests <= 1 * 1024 * 1024);
+                Assert.True(idleRt.m_Destroyed);
+
+                // Control 1: under genuine memory pressure, mobile post-load cleanup trims native
+                // caches, runs compacting GC, and resets the periodic single-unload counter.
+                Resources.MobileUnloadPressureOverride = () => true;
+                Resources.s_MobileSingleUnloadSinceGc = 3;
+                Time.s_FrameCount = 10;
+                Resources.s_LastFullUnloadFrame = -1;
+                compacted = Unbound.StandaloneHost.StandaloneHostRuntime.RunPostLoadCleanup(
+                    trimNativeCaches: true,
+                    mobileThresholds: true);
+                Assert.True(compacted);
+                Assert.Equal(1, nativeTrimCalls);
+                Assert.Equal(0, Resources.s_MobileSingleUnloadSinceGc);
+
+                // Control 2 (same-frame dedup): if UnloadAfterSingleLoad already ran a full sweep
+                // on the current frame, mobile post-load cleanup does not run a duplicate GC/trim.
+                nativeTrimCalls = 0;
+                Resources.s_LastFullUnloadFrame = Time.s_FrameCount;
+                compacted = Unbound.StandaloneHost.StandaloneHostRuntime.RunPostLoadCleanup(
+                    trimNativeCaches: true,
+                    mobileThresholds: true);
+                Assert.False(compacted);
+                Assert.Equal(0, nativeTrimCalls);
+
+                // Control 3 (desktop): desktop RunPostLoadCleanup (mobileThresholds: false) keeps
+                // existing eager native cache trim and GfxStream-growth compaction behavior.
+                Resources.MobileUnloadPressureOverride = () => false;
+                GfxStream.BufferData(1, 0, bigPayload);
+                GfxStream.Flush();
+                nativeTrimCalls = 0;
+                compacted = Unbound.StandaloneHost.StandaloneHostRuntime.RunPostLoadCleanup(
+                    trimNativeCaches: true,
+                    mobileThresholds: false);
+                Assert.True(compacted);
+                Assert.Equal(1, nativeTrimCalls);
+            }
+            finally
+            {
+                Time.s_FrameCount = prevFrameCount;
+                Resources.s_LastFullUnloadFrame = prevLastFullFrame;
+                Resources.s_MobileSingleUnloadSinceGc = prevSinceGc;
+                Resources.MobileUnloadPressureOverride = prevPressure;
+                Native.CallOverride = prevOverride;
+                RenderTexture.ReleaseIdleTemporaries();
+                GfxStream.Flush();
+                GfxStream.TrimOversizedBuffer();
+            }
+        }
+
+        [Fact]
         public void Texture2D_NonReadableApplyReleasesCpuPixels_WhileReadableKeepsGetPixels()
         {
             bool prevDesktop = ProjectInfo.IsDesktopPlayer;

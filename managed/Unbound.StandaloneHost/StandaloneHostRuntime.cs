@@ -383,7 +383,8 @@ internal static class StandaloneHostRuntime
     internal static (List<GameAssembly> Assemblies, Dictionary<string, int>? ExecutionOrders) BuildGameAssemblies(
         IReadOnlyList<StandaloneAssemblyEntry> entries,
         string? assembliesDir,
-        bool includePdbs)
+        bool includePdbs,
+        bool requireOnDisk = true)
     {
         var gameAssemblies = new List<GameAssembly>(entries.Count);
         Dictionary<string, int>? executionOrders = null;
@@ -395,7 +396,7 @@ internal static class StandaloneHostRuntime
             string dllPath = !string.IsNullOrEmpty(assembliesDir)
                 ? Path.Combine(assembliesDir, a.DllPathOrName)
                 : a.DllPathOrName;
-            if (!File.Exists(dllPath))
+            if (requireOnDisk && !File.Exists(dllPath))
                 continue;
             string? pdbPath = includePdbs ? Path.ChangeExtension(dllPath, ".pdb") : null;
             if (pdbPath != null && !File.Exists(pdbPath))
@@ -547,11 +548,41 @@ internal static class StandaloneHostRuntime
         DrainFinalizedGpuLeasesIfReady();
     }
 
-    /// <summary>Reclaims transient allocations after Frame 1 or a scene load completes: trims
-    /// oversized GfxStream buffers, evicts transient native caches, and compacts the managed heap
-    /// when fragmentation, committed slack, or buffer growth exceeds thresholds.</summary>
+    /// <summary>Reclaims transient allocations after Frame 1 or a scene load completes.
+    /// On desktop (<paramref name="mobileThresholds"/> = <c>false</c>), trims oversized GfxStream
+    /// buffers, optionally evicts transient native caches, and compacts the managed heap when
+    /// fragmentation, committed slack, or buffer growth exceeds thresholds.
+    /// On mobile (<paramref name="mobileThresholds"/> = <c>true</c>), always runs lightweight
+    /// non-blocking housekeeping (removed lifecycle/dirty transform compaction, idle temporary RT
+    /// release, oversized GfxStream buffer trim, non-blocking GPU lease drain), while reserving
+    /// native decode-cache trims and blocking LOH-compacting Gen2 GC for genuine memory pressure
+    /// (<see cref="Resources.IsMobileUnloadUnderMemoryPressure()"/>) and skipping redundant
+    /// cleanup when <see cref="Resources.UnloadUnusedAssetsNow"/> already ran a full sweep on the
+    /// current frame.</summary>
     internal static bool RunPostLoadCleanup(bool trimNativeCaches, bool mobileThresholds = false)
     {
+        if (mobileThresholds)
+        {
+            Lifecycle.CompactRemoved();
+            Transform.CompactPendingDirty();
+            RenderTexture.ReleaseIdleTemporaries();
+            GfxStream.TrimOversizedBuffer();
+            if (!Resources.IsMobileUnloadUnderMemoryPressure())
+            {
+                if (Native.IsReady)
+                    GpuHandleLease.DrainPendingReleases(flushStream: false);
+                return false;
+            }
+            if (Resources.DidFullUnloadOnCurrentFrame())
+                return false;
+            if (trimNativeCaches)
+                BundleFiles.TrimNativeCaches(force: true);
+            CompactManagedHeap();
+            System.Threading.Volatile.Write(ref Resources.s_MobileSingleUnloadSinceGc, 0);
+            DrainFinalizedGpuLeasesIfReady();
+            return true;
+        }
+
         bool trimmed = GfxStream.TrimOversizedBuffer();
         if (trimNativeCaches)
             BundleFiles.TrimNativeCaches(force: true);
@@ -562,7 +593,7 @@ internal static class StandaloneHostRuntime
                 gcInfo.FragmentedBytes,
                 gcInfo.TotalCommittedBytes,
                 liveBytes,
-                mobileThresholds))
+                mobileThresholds: false))
             return false;
         CompactManagedHeap();
         DrainFinalizedGpuLeasesIfReady();

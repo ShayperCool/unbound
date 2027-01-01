@@ -983,31 +983,74 @@ namespace UnityEngine.Tests
             var prevCallOverride = Native.CallOverride;
             var prevPressureOverride = Resources.MobileUnloadPressureOverride;
             const string deadGuid = "c0de0000000000000000000000009911";
-            const string smallTexGuid = "c0de0000000000000000000000009912";
-            const string largeTexGuid = "c0de0000000000000000000000009913";
+            const string explicitGuid = "c0de0000000000000000000000009912";
+            const string pressuredGuid = "c0de0000000000000000000000009913";
             int trimCalls = 0;
             try
             {
+                const long mb = 1024L * 1024L;
                 Resources.s_MobileSingleUnloadSinceGc = 0;
-                // Verify threshold calculation directly (including committed GC segments exceeding
-                // the cap while live managed heap remains low).
+                // Verify managed heap threshold calculation directly (including committed GC
+                // segments exceeding the cap while live managed heap remains low).
                 Assert.False(Resources.IsMobileUnloadUnderMemoryPressure(
-                    managedHeapBytes: 32L * 1024 * 1024,
-                    committedHeapBytes: 48L * 1024 * 1024,
-                    totalAvailableMemoryBytes: 320L * 1024 * 1024));
+                    managedHeapBytes: 32L * mb,
+                    committedHeapBytes: 48L * mb,
+                    totalAvailableMemoryBytes: 320L * mb));
                 Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
-                    managedHeapBytes: 24L * 1024 * 1024,
+                    managedHeapBytes: 24L * mb,
                     committedHeapBytes: Resources.MobileUnloadForceGcHeapBytes,
-                    totalAvailableMemoryBytes: 320L * 1024 * 1024));
+                    totalAvailableMemoryBytes: 320L * mb));
                 Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
                     managedHeapBytes: Resources.MobileUnloadForceGcHeapBytes,
                     committedHeapBytes: Resources.MobileUnloadForceGcHeapBytes,
-                    totalAvailableMemoryBytes: 320L * 1024 * 1024));
+                    totalAvailableMemoryBytes: 320L * mb));
                 // Tight 120 MiB budget -> 60% = 72 MiB (< 96 MiB floor).
                 Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
-                    managedHeapBytes: 75L * 1024 * 1024,
-                    committedHeapBytes: 75L * 1024 * 1024,
-                    totalAvailableMemoryBytes: 120L * 1024 * 1024));
+                    managedHeapBytes: 75L * mb,
+                    committedHeapBytes: 75L * mb,
+                    totalAvailableMemoryBytes: 120L * mb));
+
+                // Verify PSS/RSS awareness: healthy 400–500 MiB games on >= 2 GiB devices stay
+                // non-pressured when managed heap is low, while a 600+ MiB native/GPU footprint
+                // triggers memory pressure even when managed heap is < 96 MiB.
+                Assert.False(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: 36L * mb,
+                    committedHeapBytes: 48L * mb,
+                    totalAvailableMemoryBytes: 1024L * mb,
+                    processWorkingSetBytes: 480L * mb,
+                    totalDeviceMemoryBytes: 4096L * mb));
+                Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: 36L * mb,
+                    committedHeapBytes: 48L * mb,
+                    totalAvailableMemoryBytes: 1024L * mb,
+                    processWorkingSetBytes: Resources.MobileUnloadForceGcRssBytes,
+                    totalDeviceMemoryBytes: 4096L * mb));
+                // Low-RAM 1 GiB device: 30% = 307 MiB -> 290 MiB stays fast, 310 MiB triggers pressure.
+                Assert.False(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: 32L * mb,
+                    committedHeapBytes: 48L * mb,
+                    totalAvailableMemoryBytes: 512L * mb,
+                    processWorkingSetBytes: 290L * mb,
+                    totalDeviceMemoryBytes: 1024L * mb));
+                Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: 32L * mb,
+                    committedHeapBytes: 48L * mb,
+                    totalAvailableMemoryBytes: 512L * mb,
+                    processWorkingSetBytes: 310L * mb,
+                    totalDeviceMemoryBytes: 1024L * mb));
+                // Ultra-low-RAM 512 MiB device: clamped at 256 MiB floor so routine loads do not thrash.
+                Assert.False(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: 24L * mb,
+                    committedHeapBytes: 32L * mb,
+                    totalAvailableMemoryBytes: 256L * mb,
+                    processWorkingSetBytes: 240L * mb,
+                    totalDeviceMemoryBytes: 512L * mb));
+                Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: 24L * mb,
+                    committedHeapBytes: 32L * mb,
+                    totalAvailableMemoryBytes: 256L * mb,
+                    processWorkingSetBytes: Resources.MobileUnloadMinRssThresholdBytes,
+                    totalDeviceMemoryBytes: 512L * mb));
 
                 Native.CallOverride = (op, _) =>
                 {
@@ -1022,81 +1065,91 @@ namespace UnityEngine.Tests
                 Assert.Equal(1, trimCalls);
 
                 // Android rapid same-level reload with zero unreachable assets and memory below budget:
-                // skips blocking Gen2 GC and preserves warm native decode caches.
+                // skips Reachability.Walk(), blocking Gen2 GC, and preserves warm native decode caches.
                 ProjectInfo.IsAndroidPlayer = true;
                 Resources.MobileUnloadPressureOverride = () => false;
                 Resources.UnloadUnusedAssetsNow(forceGc: false);
                 Resources.s_MobileSingleUnloadSinceGc = 0;
                 trimCalls = 0;
                 int gcBefore = Resources.s_UnloadGcCount;
+                int walkBefore = Resources.s_ReachabilityWalkCount;
 
-                Resources.UnloadAfterSingleLoad();
-                Assert.Equal(gcBefore, Resources.s_UnloadGcCount);
-                Assert.Equal(0, trimCalls);
-
-                // Control 1: small detached assets (< 32 MiB) on low-pressure mobile transitions
-                // defer blocking Gen2 GC and native decode-cache wipes until MobileUnloadGcInterval,
-                // while still running UnloadUnusedAssetsInternal() (e.g. releasing idle temp RTs).
-                int deadId = SeedDeadAssetAndDrop(deadGuid, "Assets/Resources/DeadSingleReloadMat.mat");
-                var idleRt = RenderTexture.GetTemporary(64, 64, 0);
-                RenderTexture.ReleaseTemporary(idleRt);
-                for (int step = 1; step < Resources.MobileUnloadGcInterval; step++)
+                for (int step = 1; step <= Resources.MobileUnloadGcInterval; step++)
                 {
                     Resources.UnloadAfterSingleLoad();
                     Assert.Equal(gcBefore, Resources.s_UnloadGcCount);
                     Assert.Equal(0, trimCalls);
+                }
+                // After a full cadence cycle with zero detached assets, counter wraps back to 0.
+                Assert.Equal(0, Resources.s_MobileSingleUnloadSinceGc);
+
+                // Control 1: on low-pressure mobile single-scene transitions below MobileUnloadGcInterval,
+                // skip Reachability.Walk(), blocking Gen2 GC, and native decode-cache wipes so cross-level
+                // shared assets remain warm in AssetDatabaseRuntime while still running
+                // UnloadUnusedAssetsInternal() (e.g. releasing idle temp RTs).
+                int deadId = SeedDeadAssetAndDrop(deadGuid, "Assets/Resources/DeadSingleReloadMat.mat");
+                var idleRt = RenderTexture.GetTemporary(64, 64, 0);
+                RenderTexture.ReleaseTemporary(idleRt);
+                walkBefore = Resources.s_ReachabilityWalkCount;
+                for (int step = 1; step < Resources.MobileUnloadGcInterval; step++)
+                {
+                    Resources.UnloadAfterSingleLoad();
+                    Assert.Equal(walkBefore, Resources.s_ReachabilityWalkCount);
+                    Assert.Equal(gcBefore, Resources.s_UnloadGcCount);
+                    Assert.Equal(0, trimCalls);
                     Assert.Equal(step, Resources.s_MobileSingleUnloadSinceGc);
+                    Assert.True(AssetDatabaseRuntime.IsLoaded(deadGuid));
                 }
                 Assert.True(idleRt.m_Destroyed);
 
-                // Control 2 (periodic cadence): the Nth consecutive unload with detached assets
+                // Control 2 (periodic cadence): the Nth consecutive unload walks reachability,
                 // collects, unloads the dead asset, trims native caches, and resets the counter.
                 Resources.UnloadAfterSingleLoad();
+                Assert.Equal(walkBefore + 1, Resources.s_ReachabilityWalkCount);
                 Assert.Equal(gcBefore + 1, Resources.s_UnloadGcCount);
                 Assert.Equal(1, trimCalls);
                 Assert.Equal(0, Resources.s_MobileSingleUnloadSinceGc);
                 Assert.False(AssetDatabaseRuntime.IsLoaded(deadGuid));
                 Assert.Null(ObjectRegistry.FindById(deadId));
 
-                // Control 3 (GPU byte threshold): a small detached texture (8 MiB < 32 MiB) defers
-                // on unload #1, whereas a large detached GPU asset (>= 32 MiB) triggers an immediate
-                // Gen2 GC + eviction + native cache trim on the very first unload.
+                // Control 3 (explicit Resources.UnloadUnusedAssets preservation): explicit user
+                // calls ALWAYS walk reachability, collect, evict dead assets, and trim native caches
+                // immediately even on mobile low-pressure at step 0.
+                int explicitId = SeedDeadAssetAndDrop(explicitGuid, "Assets/Resources/ExplicitUnloadMat.mat");
                 gcBefore = Resources.s_UnloadGcCount;
+                walkBefore = Resources.s_ReachabilityWalkCount;
                 trimCalls = 0;
-                int smallTexId = SeedDeadTextureAndDrop(
-                    smallTexGuid, "Assets/Resources/SmallDeadTex.png", 2048, 1024, TextureFormat.RGBA32);
-                Resources.UnloadAfterSingleLoad();
-                Assert.Equal(gcBefore, Resources.s_UnloadGcCount);
-                Assert.Equal(0, trimCalls);
-                Assert.Equal(1, Resources.s_MobileSingleUnloadSinceGc);
-                AssetDatabaseRuntime.Invalidate(smallTexGuid);
-                Resources.s_MobileSingleUnloadSinceGc = 0;
+                Resources.UnloadUnusedAssetsNow();
+                Assert.Equal(walkBefore + 1, Resources.s_ReachabilityWalkCount);
+                Assert.Equal(gcBefore + 1, Resources.s_UnloadGcCount);
+                Assert.Equal(1, trimCalls);
+                Assert.False(AssetDatabaseRuntime.IsLoaded(explicitGuid));
+                Assert.Null(ObjectRegistry.FindById(explicitId));
 
-                int largeTexId = SeedDeadTextureAndDrop(
-                    largeTexGuid, "Assets/Resources/LargeDeadTex.png", 4096, 2048, TextureFormat.RGBA32);
+                // Control 4 (memory pressure): under memory pressure (managed heap OR RSS ceiling),
+                // mobile UnloadAfterSingleLoad immediately walks, collects, evicts dead assets, and
+                // trims native caches on the very first unload.
+                Resources.MobileUnloadPressureOverride = () => true;
+                int pressuredId = SeedDeadTextureAndDrop(
+                    pressuredGuid, "Assets/Resources/PressuredDeadTex.png", 1024, 1024, TextureFormat.RGBA32);
+                gcBefore = Resources.s_UnloadGcCount;
+                walkBefore = Resources.s_ReachabilityWalkCount;
+                trimCalls = 0;
                 Resources.UnloadAfterSingleLoad();
+                Assert.Equal(walkBefore + 1, Resources.s_ReachabilityWalkCount);
                 Assert.Equal(gcBefore + 1, Resources.s_UnloadGcCount);
                 Assert.Equal(1, trimCalls);
                 Assert.Equal(0, Resources.s_MobileSingleUnloadSinceGc);
-                Assert.False(AssetDatabaseRuntime.IsLoaded(largeTexGuid));
-                Assert.Null(ObjectRegistry.FindById(largeTexId));
-                Assert.True(smallTexId != 0);
-
-                // Control 4: under memory pressure, mobile UnloadAfterSingleLoad forces GC + trim
-                // even with zero unreachable assets.
-                Resources.MobileUnloadPressureOverride = () => true;
-                gcBefore = Resources.s_UnloadGcCount;
-                trimCalls = 0;
-                Resources.UnloadAfterSingleLoad();
-                Assert.Equal(gcBefore + 1, Resources.s_UnloadGcCount);
-                Assert.Equal(1, trimCalls);
+                Assert.False(AssetDatabaseRuntime.IsLoaded(pressuredGuid));
+                Assert.Null(ObjectRegistry.FindById(pressuredId));
             }
             finally
             {
                 Resources.s_MobileSingleUnloadSinceGc = 0;
+                Resources.s_LastFullUnloadFrame = -1;
                 AssetDatabaseRuntime.Invalidate(deadGuid);
-                AssetDatabaseRuntime.Invalidate(smallTexGuid);
-                AssetDatabaseRuntime.Invalidate(largeTexGuid);
+                AssetDatabaseRuntime.Invalidate(explicitGuid);
+                AssetDatabaseRuntime.Invalidate(pressuredGuid);
                 Resources.MobileUnloadPressureOverride = prevPressureOverride;
                 Native.CallOverride = prevCallOverride;
                 ProjectInfo.IsAndroidPlayer = prevAndroid;

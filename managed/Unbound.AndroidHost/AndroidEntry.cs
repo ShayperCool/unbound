@@ -289,6 +289,9 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_read_facade_dll", CallingConvention = CallingConvention.Cdecl)]
     static extern int NativeReadFacadeDll(byte* name, int length, NativeBuffer* outBuf);
 
+    [DllImport(Lib, EntryPoint = "unbound_android_read_game_dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeReadGameDll(byte* name, int length, NativeBuffer* outBuf);
+
     [DllImport(Lib, EntryPoint = "unbound_android_jobs_api", CallingConvention = CallingConvention.Cdecl)]
     static extern void* NativeJobsApi();
 
@@ -830,7 +833,8 @@ public static unsafe class AndroidEntry
             var (gameAssemblies, executionOrders) = StandaloneHostRuntime.BuildGameAssemblies(
                 cfg.Assemblies,
                 assembliesDir: null,
-                includePdbs: false);
+                includePdbs: false,
+                requireOnDisk: false);
 
             GameDomain.SetExecutionOrders(executionOrders);
 
@@ -843,6 +847,7 @@ public static unsafe class AndroidEntry
                 GameDomain.ConfigureAndroidFacadeLoader(cfg.FacadeNames, ReadFacadeDllBytes);
                 Unbound.MonoTypeNames.ConfigureAndroidFacadeLoader(cfg.FacadeNames, ReadFacadeDllBytes);
             }
+            GameDomain.ConfigureAndroidGameAssemblyLoader(ReadGameDllBytes);
             GameDomain.Load(gameAssemblies, facadeDir, collectible: false);
             InstallNativePluginResolvers();
             long msDomain = swTotal.ElapsedMilliseconds;
@@ -941,7 +946,9 @@ public static unsafe class AndroidEntry
 
             if (!PlayerLoopDriver.QuitRequested)
             {
-                StandaloneHostRuntime.CompletePostBootCleanup(trimNativeCaches: true);
+                // Defer post-boot cleanup until after Frame 1 renders so cold boot avoids a
+                // duplicate synchronous blocking Gen2 GC + native cache wipe on the critical path
+                // to the first frame.
                 s_PendingPostFirstFrameCleanup = true;
             }
 
@@ -1014,13 +1021,7 @@ public static unsafe class AndroidEntry
                 PlayerLoopDriver.Tick(&input);
             }
 
-            if (s_PendingPostFirstFrameCleanup || s_PendingPostSceneLoadCleanup)
-            {
-                s_PendingPostFirstFrameCleanup = false;
-                s_PendingPostSceneLoadCleanup = false;
-                if (!PlayerLoopDriver.QuitRequested)
-                    StandaloneHostRuntime.RunPostLoadCleanup(trimNativeCaches: true, mobileThresholds: true);
-            }
+            RunPendingPostLoadCleanup();
 
             SyncTargetFrameRate(Application.targetFrameRate);
             return PlayerLoopDriver.QuitRequested ? 1 : 0;
@@ -1302,6 +1303,17 @@ public static unsafe class AndroidEntry
         }
     }
 
+    internal static bool RunPendingPostLoadCleanup()
+    {
+        if (!s_PendingPostFirstFrameCleanup && !s_PendingPostSceneLoadCleanup)
+            return false;
+        s_PendingPostFirstFrameCleanup = false;
+        s_PendingPostSceneLoadCleanup = false;
+        if (PlayerLoopDriver.QuitRequested)
+            return false;
+        return StandaloneHostRuntime.RunPostLoadCleanup(trimNativeCaches: true, mobileThresholds: true);
+    }
+
     static void OnSceneLoaded(
         UnityEngine.SceneManagement.Scene scene,
         UnityEngine.SceneManagement.LoadSceneMode mode)
@@ -1332,6 +1344,7 @@ public static unsafe class AndroidEntry
         }
         s_PendingPostFirstFrameCleanup = false;
         s_PendingPostSceneLoadCleanup = false;
+        GameDomain.ConfigureAndroidGameAssemblyLoader(null);
         Application.TargetFrameRateChanged = null;
         Application.InternetReachabilityProvider = null;
         System.Threading.Volatile.Write(ref s_CachedReachabilityTicks, long.MinValue);
@@ -1428,6 +1441,31 @@ public static unsafe class AndroidEntry
         int ok;
         fixed (byte* p = nameBytes)
             ok = NativeReadFacadeDll(p, nameBytes.Length, &outBuf);
+        if (ok == 0 || outBuf.Data == null || outBuf.Length <= 0)
+        {
+            if (outBuf.Data != null) NativeFreeBuffer(outBuf);
+            return null;
+        }
+        try
+        {
+            var result = new byte[checked((int)outBuf.Length)];
+            new ReadOnlySpan<byte>(outBuf.Data, result.Length).CopyTo(result);
+            return result;
+        }
+        finally
+        {
+            NativeFreeBuffer(outBuf);
+        }
+    }
+
+    static byte[]? ReadGameDllBytes(string pathOrName)
+    {
+        if (string.IsNullOrEmpty(pathOrName)) return null;
+        byte[] keyBytes = Encoding.UTF8.GetBytes(pathOrName);
+        NativeBuffer outBuf = default;
+        int ok;
+        fixed (byte* p = keyBytes)
+            ok = NativeReadGameDll(p, keyBytes.Length, &outBuf);
         if (ok == 0 || outBuf.Data == null || outBuf.Length <= 0)
         {
             if (outBuf.Data != null) NativeFreeBuffer(outBuf);

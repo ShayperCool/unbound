@@ -377,5 +377,100 @@ namespace UnityEngine.Tests
                 pendingSrcAsms.GetType().GetMethod("Clear")!.Invoke(pendingSrcAsms, null);
             }
         }
+
+        [Fact]
+        public void GameDomain_AndroidApkGameAssemblyLoader_LoadsFromMemoryWithoutDiskExtractionAndPreservesLocation()
+        {
+            const string apkAsmName = "SyntheticApkGameAssembly";
+            const string fallbackAsmName = "SyntheticDiskFallbackAssembly";
+            byte[] apkBytes = BuildSyntheticFacadeDll(apkAsmName, typeof(Rigidbody));
+            byte[] diskBytes = BuildSyntheticFacadeDll(fallbackAsmName, typeof(Rigidbody));
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-apk-game-asm-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string virtualApkPath = Path.Combine(tempDir, "game", apkAsmName + ".dll");
+            string diskPath = Path.Combine(tempDir, "game", fallbackAsmName + ".dll");
+            Directory.CreateDirectory(Path.GetDirectoryName(diskPath)!);
+            File.WriteAllBytes(diskPath, diskBytes);
+
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            var prevAssemblies = new List<Assembly>(GetDomainAssembliesList());
+            try
+            {
+                Assert.False(File.Exists(virtualApkPath));
+                Assert.True(File.Exists(diskPath));
+
+                var entries = new List<Unbound.StandaloneHost.StandaloneAssemblyEntry>
+                {
+                    new()
+                    {
+                        Name = apkAsmName,
+                        DllPathOrName = virtualApkPath,
+                        HasPrebakedIdentity = true,
+                        IdentityName = apkAsmName,
+                        IdentityVersion = "0.0.0.0",
+                    },
+                    new()
+                    {
+                        Name = fallbackAsmName,
+                        DllPathOrName = diskPath,
+                        HasPrebakedIdentity = false,
+                    },
+                };
+
+                // Control: default requireOnDisk: true skips non-existent virtual paths.
+                var (diskOnly, _) = Unbound.StandaloneHost.StandaloneHostRuntime.BuildGameAssemblies(
+                    entries, assembliesDir: null, includePdbs: false);
+                Assert.Single(diskOnly);
+                Assert.Equal(fallbackAsmName, diskOnly[0].Name);
+
+                // Android requireOnDisk: false keeps virtual APK paths for in-memory loading.
+                var (built, _) = Unbound.StandaloneHost.StandaloneHostRuntime.BuildGameAssemblies(
+                    entries, assembliesDir: null, includePdbs: false, requireOnDisk: false);
+                Assert.Equal(2, built.Count);
+
+                ProjectInfo.IsAndroidPlayer = true;
+                int apkReads = 0;
+                GameDomain.ConfigureAndroidGameAssemblyLoader(key =>
+                {
+                    if (string.Equals(key, virtualApkPath, StringComparison.Ordinal))
+                    {
+                        apkReads++;
+                        return apkBytes;
+                    }
+                    return null;
+                });
+
+                GameDomain.Load(built, facadeDir: null, collectible: true);
+                Assert.Equal(1, apkReads);
+                Assert.False(File.Exists(virtualApkPath));
+
+                var loadedApk = GameDomain.ResolveGameAssembly(apkAsmName);
+                var loadedDisk = GameDomain.ResolveGameAssembly(fallbackAsmName);
+                Assert.NotNull(loadedApk);
+                Assert.NotNull(loadedDisk);
+                Assert.Equal(Path.GetFullPath(virtualApkPath), GameDomain.LoadedFile(loadedApk));
+                Assert.Same(loadedApk, GameDomain.TryFindLoadedAssemblyByPath(virtualApkPath));
+                Assert.Equal(Path.GetFullPath(diskPath), GameDomain.LoadedFile(loadedDisk));
+
+                // Non-prebaked identity fallback also resolves directly from APK bytes.
+                built[0].HasPrebakedIdentity = false;
+                built[0].IdentityName = "";
+                GameDomain.Load(new[] { built[0] }, facadeDir: null, collectible: true);
+                var reloadedApk = GameDomain.ResolveGameAssembly(apkAsmName);
+                Assert.NotNull(reloadedApk);
+                Assert.Equal(apkAsmName, reloadedApk.GetName().Name);
+            }
+            finally
+            {
+                GameDomain.ConfigureAndroidGameAssemblyLoader(null);
+                GameDomain.Load(Array.Empty<GameAssembly>(), facadeDir: null, collectible: false);
+                var assemblies = GetDomainAssembliesList();
+                assemblies.Clear();
+                assemblies.AddRange(prevAssemblies);
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 }

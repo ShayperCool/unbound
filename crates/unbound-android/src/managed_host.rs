@@ -993,10 +993,71 @@ pub(crate) fn configure_native_allocator() {
     }
 }
 
+/// Minimum interval (ms) between allocator purges triggered by `bundle-close` so bulk
+/// `AssetBundle.UnloadAllAssetBundles` loops do not invoke `mallopt(M_PURGE)` per bundle while
+/// explicit individual/periodic bundle unloads still return dirty Scudo/glibc pages to the OS
+/// without waiting for a full `trim-native-caches` wipe.
+const BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS: u64 = 250;
+
+struct BundleClosePurgeThrottle {
+    last_purge_ms: std::sync::atomic::AtomicU64,
+}
+
+impl BundleClosePurgeThrottle {
+    const fn new() -> Self {
+        Self {
+            last_purge_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Returns `true` when at least `min_interval_ms` has elapsed since the previous purge
+    /// (or on the very first purge), atomically stamping `now_ms`.
+    fn try_acquire(&self, now_ms: u64, min_interval_ms: u64) -> bool {
+        // Shift timestamps by +1 so 0 remains the unambiguous "never purged" sentinel.
+        let stamped = now_ms.saturating_add(1);
+        loop {
+            let prev = self
+                .last_purge_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if prev != 0 && stamped.saturating_sub(prev) < min_interval_ms {
+                return false;
+            }
+            if self
+                .last_purge_ms
+                .compare_exchange_weak(
+                    prev,
+                    stamped,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn record_purge(&self, now_ms: u64) {
+        self.last_purge_ms.store(
+            now_ms.saturating_add(1),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+static BUNDLE_CLOSE_PURGE_THROTTLE: BundleClosePurgeThrottle = BundleClosePurgeThrottle::new();
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = EPOCH.get_or_init(std::time::Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Asks the platform allocator to return freed pages promptly to the OS after bulk native cache
 /// eviction or memory-pressure cleanup so Android Scudo / Linux glibc RSS/PSS drops immediately
 /// instead of retaining freed pages in thread/secondary caches.
 pub(crate) fn purge_native_allocator() {
+    BUNDLE_CLOSE_PURGE_THROTTLE.record_purge(monotonic_ms());
     #[cfg(target_os = "android")]
     {
         let _ = invoke_android_mallopt(ANDROID_M_PURGE, 0);
@@ -1010,6 +1071,25 @@ pub(crate) fn purge_native_allocator() {
             let _ = malloc_trim(0);
         }
     }
+}
+
+/// Reclaims dirty allocator pages after an explicit `bundle-close` (`AssetBundle.Unload(true)`),
+/// throttled to at most once per [`BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS`] so bulk bundle unloads do
+/// not stall on repeated `mallopt(M_PURGE)` calls.
+pub(crate) fn maybe_purge_after_bundle_close() -> bool {
+    if !BUNDLE_CLOSE_PURGE_THROTTLE.try_acquire(monotonic_ms(), BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS)
+    {
+        return false;
+    }
+    purge_native_allocator();
+    true
+}
+
+fn bundle_close_request_has_id(req: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(req)
+        .ok()
+        .and_then(|v| v.get("id").and_then(|x| x.as_u64()))
+        .is_some_and(|id| id != 0)
 }
 
 pub(crate) fn trim_caches_rpc_reply() -> String {
@@ -2773,6 +2853,9 @@ pub unsafe extern "C" fn unbound_android_call(
         }
         "bundle-close" => match crate::bundles::close_request(&req_str) {
             Ok(reply) => {
+                if bundle_close_request_has_id(&req_str) {
+                    let _ = maybe_purge_after_bundle_close();
+                }
                 unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
                 0
             }
@@ -4044,11 +4127,23 @@ pub(crate) fn is_upfront_managed_dll(pack_path: &str) -> bool {
     )
 }
 
+/// Returns whether a `manifest.game_assemblies` entry can be loaded directly from APK memory via
+/// `unbound_android_read_game_dll` into `AssemblyLoadContext.LoadFromStream`, skipping flash
+/// extraction on cold boot. Non-DLL entries (if any ever appear) still extract to disk.
+pub(crate) fn can_load_game_assembly_from_apk_memory(pack_path: &str) -> bool {
+    std::path::Path::new(pack_path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+}
+
 #[derive(Default)]
 struct LazyDllRegistry {
     data_dir: PathBuf,
+    data_dir_norm: String,
     managed_by_lower: HashMap<String, String>,
     facades_by_lower: HashMap<String, String>,
+    game_by_pack_path: HashMap<String, String>,
+    game_by_name_lower: HashMap<String, String>,
 }
 
 static LAZY_DLLS: OnceLock<Mutex<LazyDllRegistry>> = OnceLock::new();
@@ -4057,11 +4152,47 @@ fn lazy_dlls() -> &'static Mutex<LazyDllRegistry> {
     LAZY_DLLS.get_or_init(|| Mutex::new(LazyDllRegistry::default()))
 }
 
+fn normalize_slash_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn resolve_game_dll_pack_path(reg: &LazyDllRegistry, key: &str) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = normalize_slash_path(trimmed);
+    if !reg.data_dir_norm.is_empty() {
+        let prefix = format!("{}/", reg.data_dir_norm.trim_end_matches('/'));
+        if let Some(rel) = norm.strip_prefix(&prefix)
+            && let Some(found) = reg.game_by_pack_path.get(rel)
+        {
+            return Some(found.clone());
+        }
+    }
+    let rel_no_leading = norm.trim_start_matches("./");
+    if let Some(found) = reg.game_by_pack_path.get(rel_no_leading) {
+        return Some(found.clone());
+    }
+    let base_name = std::path::Path::new(rel_no_leading)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_no_leading);
+    let stem_lower = base_name
+        .to_ascii_lowercase()
+        .trim_end_matches(".dll")
+        .to_string();
+    reg.game_by_name_lower.get(&stem_lower).cloned()
+}
+
 pub(crate) fn register_lazy_dll_tables(data_dir: PathBuf, manifest: &AndroidPackManifest) {
     let mut reg = lazy_dlls().lock().unwrap_or_else(|e| e.into_inner());
+    reg.data_dir_norm = normalize_slash_path(&data_dir.to_string_lossy());
     reg.data_dir = data_dir;
     reg.managed_by_lower.clear();
     reg.facades_by_lower.clear();
+    reg.game_by_pack_path.clear();
+    reg.game_by_name_lower.clear();
     for rel in &manifest.managed_assemblies {
         if let Some(stem) = std::path::Path::new(rel)
             .file_stem()
@@ -4078,6 +4209,27 @@ pub(crate) fn register_lazy_dll_tables(data_dir: PathBuf, manifest: &AndroidPack
         {
             reg.facades_by_lower
                 .insert(stem.to_ascii_lowercase(), rel.clone());
+        }
+    }
+    for a in &manifest.game_assemblies {
+        if a.pack_path.is_empty() {
+            continue;
+        }
+        let norm_rel = normalize_slash_path(&a.pack_path);
+        reg.game_by_pack_path
+            .insert(norm_rel.clone(), a.pack_path.clone());
+        if !a.name.is_empty() {
+            reg.game_by_name_lower
+                .entry(a.name.to_ascii_lowercase())
+                .or_insert_with(|| a.pack_path.clone());
+        }
+        if let Some(stem) = std::path::Path::new(&norm_rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        {
+            reg.game_by_name_lower
+                .entry(stem.to_ascii_lowercase())
+                .or_insert_with(|| a.pack_path.clone());
         }
     }
 }
@@ -4164,6 +4316,43 @@ pub unsafe extern "C" fn unbound_android_read_facade_dll(
     let (data_dir, rel) = {
         let reg = lazy_dlls().lock().unwrap_or_else(|e| e.into_inner());
         let Some(rel) = reg.facades_by_lower.get(key).cloned() else {
+            return 0;
+        };
+        (reg.data_dir.clone(), rel)
+    };
+    let local = data_dir.join(&rel);
+    let Some(bytes) = read_asset_bytes(&rel, &local) else {
+        return 0;
+    };
+    unsafe {
+        *out_buf = NativeBuffer::from_vec(bytes);
+    }
+    1
+}
+
+/// Reads a compiled game or managed-plugin DLL (`game/<name>.dll`) directly from APK memory
+/// (or from disk if already extracted) without writing it to `/data`. Returns `1` on success,
+/// `0` if not registered or unavailable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_read_game_dll(
+    key: *const u8,
+    key_len: i32,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_buf.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_buf = NativeBuffer::empty();
+    }
+    if key.is_null() || key_len <= 0 {
+        return 0;
+    }
+    let key_str =
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(key, key_len as usize) });
+    let (data_dir, rel) = {
+        let reg = lazy_dlls().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rel) = resolve_game_dll_pack_path(&reg, &key_str) else {
             return 0;
         };
         (reg.data_dir.clone(), rel)
@@ -5201,7 +5390,7 @@ mod android_coreclr {
 
         let stamp_path = data_dir.join(".build_stamp");
         let expected_stamp = format!(
-            "v4:{}:{}:{}:{}",
+            "v5:{}:{}:{}:{}",
             manifest.build_id,
             manifest.managed_assemblies.len(),
             manifest.managed_facades.len(),
@@ -5251,8 +5440,15 @@ mod android_coreclr {
             let mut upfront = upfront_large;
             // Facade DLLs are loaded directly from APK memory via `unbound_android_read_facade_dll`.
             deferred += manifest.managed_facades.len();
+            // Game and managed-plugin DLLs are read directly from APK memory via
+            // `unbound_android_read_game_dll` into `AssemblyLoadContext.LoadFromStream`, avoiding
+            // writing ~86–160 DLLs to flash storage on cold boot.
             for a in &manifest.game_assemblies {
-                upfront.push(a.pack_path.as_str());
+                if super::can_load_game_assembly_from_apk_memory(&a.pack_path) {
+                    deferred += 1;
+                } else {
+                    upfront.push(a.pack_path.as_str());
+                }
             }
             // Scenes and non-upfront assets (`.utex`, `.umesh`, `.prefab`, `.mat`, `.asset`,
             // `.wav`, `.bundle`, etc.) are read directly from APK or lazily extracted on demand.
@@ -7847,7 +8043,139 @@ no colon here
         unsafe { unbound_android_free_buffer(f_out) };
         assert_eq!(fbytes, b"FACADE");
 
+        // Verify game assembly APK-memory eligibility filter and `unbound_android_read_game_dll`.
+        assert!(can_load_game_assembly_from_apk_memory(
+            "game/Assembly-CSharp.dll"
+        ));
+        assert!(can_load_game_assembly_from_apk_memory(
+            "game/Plugins/Foo.DLL"
+        ));
+        assert!(!can_load_game_assembly_from_apk_memory("game/libnative.so"));
+        assert!(!can_load_game_assembly_from_apk_memory(
+            "game/Assembly-CSharp.pdb"
+        ));
+        assert!(!can_load_game_assembly_from_apk_memory("game/noext"));
+
+        std::fs::create_dir_all(tmp.join("game/v1")).unwrap();
+        std::fs::create_dir_all(tmp.join("game/v2")).unwrap();
+        std::fs::write(tmp.join("game/Assembly-CSharp.dll"), b"GAMEDLL").unwrap();
+        std::fs::write(tmp.join("game/v1/DupPlugin.dll"), b"PLUG_V1").unwrap();
+        std::fs::write(tmp.join("game/v2/DupPlugin.dll"), b"PLUG_V2").unwrap();
+        let game_manifest = AndroidPackManifest {
+            game_assemblies: vec![
+                crate::asset_pack::PackedAssemblyEntry {
+                    name: "Assembly-CSharp".into(),
+                    pack_path: "game/Assembly-CSharp.dll".into(),
+                    plugin_guid: None,
+                    identity_name: Some("Assembly-CSharp".into()),
+                    identity_version: Some("0.0.0.0".into()),
+                    is_reference_assembly: false,
+                    scripts: Vec::new(),
+                    has_prebaked_plugin_scripts: false,
+                    plugin_scripts: Vec::new(),
+                },
+                crate::asset_pack::PackedAssemblyEntry {
+                    name: "DupPlugin".into(),
+                    pack_path: "game/v1/DupPlugin.dll".into(),
+                    plugin_guid: Some("11111111111111111111111111111111".into()),
+                    identity_name: Some("DupPlugin".into()),
+                    identity_version: Some("1.0.0.0".into()),
+                    is_reference_assembly: false,
+                    scripts: Vec::new(),
+                    has_prebaked_plugin_scripts: false,
+                    plugin_scripts: Vec::new(),
+                },
+                crate::asset_pack::PackedAssemblyEntry {
+                    name: "DupPlugin".into(),
+                    pack_path: "game/v2/DupPlugin.dll".into(),
+                    plugin_guid: Some("22222222222222222222222222222222".into()),
+                    identity_name: Some("DupPlugin".into()),
+                    identity_version: Some("2.0.0.0".into()),
+                    is_reference_assembly: false,
+                    scripts: Vec::new(),
+                    has_prebaked_plugin_scripts: false,
+                    plugin_scripts: Vec::new(),
+                },
+            ],
+            ..AndroidPackManifest::default()
+        };
+        register_lazy_dll_tables(tmp.clone(), &game_manifest);
+
+        let read_game = |key: &str| -> Option<Vec<u8>> {
+            let mut g_out = NativeBuffer::empty();
+            let gok = unsafe {
+                unbound_android_read_game_dll(key.as_ptr(), key.len() as i32, &mut g_out)
+            };
+            if gok == 0 {
+                if !g_out.data.is_null() {
+                    unsafe { unbound_android_free_buffer(g_out) };
+                }
+                return None;
+            }
+            let bytes =
+                unsafe { std::slice::from_raw_parts(g_out.data, g_out.length as usize).to_vec() };
+            unsafe { unbound_android_free_buffer(g_out) };
+            Some(bytes)
+        };
+
+        // Full virtual path under data_dir, relative pack_path, and simple assembly name all work.
+        let full_game_path = tmp
+            .join("game/Assembly-CSharp.dll")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            read_game(&full_game_path).as_deref(),
+            Some(b"GAMEDLL".as_slice())
+        );
+        assert_eq!(
+            read_game("game/Assembly-CSharp.dll").as_deref(),
+            Some(b"GAMEDLL".as_slice())
+        );
+        assert_eq!(
+            read_game("Assembly-CSharp").as_deref(),
+            Some(b"GAMEDLL".as_slice())
+        );
+
+        // Duplicate plugin assembly names disambiguate cleanly via full virtual path / pack_path.
+        let v1_full = tmp
+            .join("game/v1/DupPlugin.dll")
+            .to_string_lossy()
+            .into_owned();
+        let v2_full = tmp
+            .join("game/v2/DupPlugin.dll")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(read_game(&v1_full).as_deref(), Some(b"PLUG_V1".as_slice()));
+        assert_eq!(read_game(&v2_full).as_deref(), Some(b"PLUG_V2".as_slice()));
+
+        // Unregistered / path-traversal keys are rejected cleanly.
+        assert_eq!(read_game("../managed/System.Private.Xml.dll"), None);
+        assert_eq!(read_game("NonExistentAssembly"), None);
+
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundle_close_purge_throttle_coalesces_bursts_and_allows_periodic_reclaim() {
+        let throttle = BundleClosePurgeThrottle::new();
+        // First close acquires immediately even at timestamp 0.
+        assert!(throttle.try_acquire(0, BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS));
+        // Rapid bulk closes within the 250ms window are coalesced.
+        assert!(!throttle.try_acquire(1, BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS));
+        assert!(!throttle.try_acquire(249, BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS));
+        // Close once the interval elapses acquires again.
+        assert!(throttle.try_acquire(250, BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS));
+        assert!(!throttle.try_acquire(400, BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS));
+        // Explicit trim_native_caches recording a purge suppresses an immediate follow-up purge.
+        throttle.record_purge(500);
+        assert!(!throttle.try_acquire(600, BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS));
+        assert!(throttle.try_acquire(750, BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS));
+
+        // Only bundle-close requests with a non-zero bundle id trigger allocator purge.
+        assert!(bundle_close_request_has_id(r#"{"id":42}"#));
+        assert!(!bundle_close_request_has_id(r#"{"id":0}"#));
+        assert!(!bundle_close_request_has_id(r#"{}"#));
+        assert!(!bundle_close_request_has_id("not-json"));
     }
 
     #[test]
