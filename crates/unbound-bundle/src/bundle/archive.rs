@@ -524,13 +524,19 @@ impl Archive {
     }
 }
 
-/// Parsed mode for a `bundle:[header:|ids:|closure:]<id>/<file>[#...]` document request key.
+/// Parsed mode for a `bundle:[header:|ids:|closure:|prepare:]<id>/<file>[#...]` document request key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DocumentsRequest {
     Full,
     Header,
     Ids(Vec<i64>),
-    Closure { seeds: Vec<i64>, skip: Vec<i64> },
+    Closure {
+        seeds: Vec<i64>,
+        skip: Vec<i64>,
+        /// Speculative reads can be cancelled or overtaken by a synchronous load.
+        /// Only a consuming request may advance the per-file decoded set.
+        speculative: bool,
+    },
 }
 
 /// Parses a bundle document request key (with or without a leading `bundle:` prefix) shared
@@ -546,7 +552,10 @@ pub fn parse_documents_key(key: &str) -> Result<(u64, &str, DocumentsRequest)> {
     let key = key.strip_prefix("bundle:").unwrap_or(key);
     let (mode, rest) = if let Some(rest) = key.strip_prefix("header:") {
         (DocumentsRequest::Header, rest)
-    } else if let Some(rest) = key.strip_prefix("closure:") {
+    } else if let Some(rest) = key
+        .strip_prefix("closure:")
+        .or_else(|| key.strip_prefix("prepare:"))
+    {
         let (target, spec) = rest
             .rsplit_once('#')
             .context("a bundle closure key is bundle:closure:<id>/<file>#<seeds>[|<skip>]")?;
@@ -555,6 +564,7 @@ pub fn parse_documents_key(key: &str) -> Result<(u64, &str, DocumentsRequest)> {
             DocumentsRequest::Closure {
                 seeds: parse_id_list(seeds_str)?,
                 skip: parse_id_list(skip_str)?,
+                speculative: key.starts_with("prepare:"),
             },
             target,
         )
@@ -627,7 +637,11 @@ impl OpenBundle {
                     .documents_for_ids_with_texture_mode(file, &ids, texture_mode)
             }
             DocumentsRequest::Full => self.archive.documents_with_texture_mode(file, texture_mode),
-            DocumentsRequest::Closure { seeds, skip } => {
+            DocumentsRequest::Closure {
+                seeds,
+                skip,
+                speculative,
+            } => {
                 if seeds.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -661,7 +675,7 @@ impl OpenBundle {
                         )?
                     }
                 };
-                if !docs.is_empty() {
+                if !speculative && !docs.is_empty() {
                     let mut seen = decoded_lock.write().unwrap_or_else(|e| e.into_inner());
                     for doc in &docs {
                         seen.insert(doc.file_id);

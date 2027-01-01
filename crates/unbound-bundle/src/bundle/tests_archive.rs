@@ -650,3 +650,44 @@ fn lzma_bundle_achieves_real_lz77_compression_and_decodes_in_both_backends() {
     .expect("pure-Rust lzma-rs decoder must decode UnityFS LZMA1 block produced by liblzma");
     assert_eq!(pure_rust_out, payload);
 }
+
+#[test]
+fn speculative_worker_decode_does_not_consume_bundle_objects() {
+    use super::{OpenBundle, parse_documents_key};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/projects/assetbundles/Reference/bundles/lz4/things");
+    let archive = Archive::open_file(&path, 0, 0).unwrap();
+    let file = archive
+        .nodes
+        .iter()
+        .find(|n| n.flags & NODE_SERIALIZED != 0)
+        .unwrap()
+        .path
+        .clone();
+    let texture = archive
+        .documents(&file)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.class_id == 28)
+        .unwrap();
+    let bundle = OpenBundle::new(Archive::open_file(&path, 0, 0).unwrap());
+    let read = |mode: &str| {
+        let key = format!("bundle:{mode}:1/{file}#{}", texture.file_id);
+        let (_, target, request) = parse_documents_key(&key).unwrap();
+        bundle.documents_for_request(target, request, true).unwrap()
+    };
+    let caller = std::thread::current().id();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert_ne!(caller, std::thread::current().id());
+                let prepared = read("prepare");
+                assert!(prepared.iter().any(|d| d.file_id == texture.file_id));
+                // Simulate cancellation by dropping the prepared texture and stream data.
+            })
+            .join()
+            .unwrap();
+    });
+    assert!(read("closure").iter().any(|d| d.file_id == texture.file_id));
+    assert!(read("closure").is_empty());
+}
