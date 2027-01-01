@@ -471,6 +471,7 @@ impl UnityRenderer {
             targets: RenderTargetState {
                 screens: [None, None, None, None],
                 screen_depth: None,
+                screen_depth_needs_clear: false,
                 direct_swapchain: None,
                 last_screen_was_direct_swapchain: false,
                 screen_readback_seen: false,
@@ -713,6 +714,7 @@ impl UnityRenderer {
         self.resources.integer_array_defaults.clear();
         self.targets.screens = [None, None, None, None];
         self.targets.screen_depth = None;
+        self.targets.screen_depth_needs_clear = false;
         self.targets.direct_swapchain = None;
         self.targets.last_screen_was_direct_swapchain = false;
         self.targets.feedback_copies.clear();

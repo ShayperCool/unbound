@@ -941,6 +941,9 @@ struct RenderTargetState {
     screens: [Option<ScreenTarget>; 4],
     /// Shared screen depth buffer reused by both `screens` and `direct_swapchain`.
     screen_depth: Option<ScreenDepth>,
+    /// True after a brand-new `screen_depth` texture is allocated (startup or resize) until a
+    /// screen pass clears it to the far plane.
+    screen_depth_needs_clear: bool,
     /// Transient swapchain target bound for a single eligible frame when rendering directly to
     /// the swapchain without an intermediate offscreen `ScreenTarget::texture`.
     direct_swapchain: Option<DirectSwapchainTarget>,

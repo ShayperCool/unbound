@@ -5016,29 +5016,35 @@ SubShader {
         };
 
         struct DeformCapture {
-            gate: Arc<(Mutex<bool>, Condvar)>,
-            gate_reached: Arc<std::sync::Barrier>,
+            gate: Arc<(Mutex<usize>, Condvar)>,
             captured: Arc<Mutex<Vec<(u64, Vec<[f32; 3]>, usize)>>>,
+            captured_cv: Arc<Condvar>,
         }
 
         impl Rendering for DeformCapture {
             fn apply(&mut self, upload: Upload) {
                 if let Upload::UploadMeshDeformedNative { handle, snapshot } = upload {
                     let ptr = Arc::as_ptr(&snapshot) as usize;
-                    self.captured
-                        .lock()
-                        .unwrap()
-                        .push((handle, snapshot.positions.clone(), ptr));
+                    let positions = snapshot.positions.clone();
+                    // Drop `snapshot` BEFORE notifying the caller so `Arc::strong_count` is
+                    // guaranteed to be 1 before Frame 4 acquires a writable front buffer.
+                    drop(snapshot);
+                    let mut cap = self.captured.lock().unwrap();
+                    cap.push((handle, positions, ptr));
+                    drop(cap);
+                    self.captured_cv.notify_all();
                 }
             }
             fn execute(&mut self, commands: CommandBatch) {
                 for cmd in commands.commands() {
-                    if matches!(cmd, Command::ColorSpace(77)) {
-                        self.gate_reached.wait();
+                    if let &Command::ColorSpace(gate_id) = cmd
+                        && gate_id >= 70
+                    {
+                        let needed = (gate_id - 70) as usize;
                         let (lock, cv) = &*self.gate;
-                        let mut go = lock.lock().unwrap();
-                        while !*go {
-                            go = cv.wait(go).unwrap();
+                        let mut released = lock.lock().unwrap();
+                        while *released < needed {
+                            released = cv.wait(released).unwrap();
                         }
                     }
                 }
@@ -5048,70 +5054,85 @@ SubShader {
             }
         }
 
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let gate_reached = Arc::new(std::sync::Barrier::new(2));
+        let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
         let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_cv = Arc::new(Condvar::new());
 
         let backend = Backend::<DeformCapture>::default();
         backend.install(DeformCapture {
             gate: Arc::clone(&gate),
-            gate_reached: Arc::clone(&gate_reached),
             captured: Arc::clone(&captured),
+            captured_cv: Arc::clone(&captured_cv),
         });
         assert!(!backend.is_direct());
 
-        // Hold "Unbound Render" at the gate so Frame N's deformed upload stays queued while
-        // the caller thread runs Frame N+1's skinning write into the exact same `output_id`.
-        backend.submit(vec![Command::ColorSpace(77)].into());
-        gate_reached.wait();
+        // Block "Unbound Render" at gate 1 so Frame 1's deformed upload stays queued while
+        // Frames 2 and 3 skin into the exact same `output_id`.
+        backend.submit(vec![Command::ColorSpace(71)].into());
 
-        // Frame N: skin Pose A (+10, +20, +30) and submit threaded native deformed upload.
+        // Frame 1: skin Pose A (+10, +20, +30) and submit threaded native deformed upload,
+        // followed by gate 2 so we can drain Frame 1 while keeping Frames 2 & 3 in flight!
         run_skin(10.0, 20.0, 30.0);
         assert!(
             backend.try_upload_mesh_deformed_native(42, output_id),
             "threaded backend must accept try_upload_mesh_deformed_native without Vec fallback"
         );
+        backend.submit(vec![Command::ColorSpace(72)].into());
 
-        // Control: Frame N+1 AND Frame N+2 overwrite the SAME `output_id` with Pose B and Pose C
-        // BEFORE Frame N has even been dequeued or uploaded on "Unbound Render" (covers
+        // Control: Frame 2 AND Frame 3 overwrite the SAME `output_id` with Pose B and Pose C
+        // BEFORE Frame 1 has even been dequeued on "Unbound Render" (covers
         // `MAX_IN_FLIGHT_FRAMES == 2` where 2 frames are queued while a 3rd skins)!
         run_skin(99.0, 88.0, 77.0);
         assert!(backend.try_upload_mesh_deformed_native(42, output_id));
         run_skin(44.0, 55.0, 66.0);
         assert!(backend.try_upload_mesh_deformed_native(42, output_id));
 
-        // Release render thread and flush all 3 overlapping frames.
+        // Release ONLY gate 1 so Frame 1's upload completes and drops its `Arc`, while
+        // Frames 2 & 3 remain blocked behind gate 2 (still concurrently in flight!).
         {
             let (lock, cv) = &*gate;
-            *lock.lock().unwrap() = true;
+            *lock.lock().unwrap() = 1;
+            cv.notify_all();
+        }
+        {
+            let mut cap = captured.lock().unwrap();
+            while cap.is_empty() {
+                cap = captured_cv.wait(cap).unwrap();
+            }
+        }
+
+        // Steady-state recycling check WITH 2 FRAMES STILL IN FLIGHT: Frame 4 must recycle
+        // Frame 1's exact snapshot Arc without allocating a 4th buffer!
+        run_skin(5.0, 6.0, 7.0);
+        assert!(backend.try_upload_mesh_deformed_native(42, output_id));
+
+        // Release gate 2 and flush all remaining frames.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = 2;
             cv.notify_all();
         }
         backend.flush();
 
-        // Steady-state recycling check: subsequent frame reuses an already-allocated snapshot Arc.
-        run_skin(5.0, 6.0, 7.0);
-        assert!(backend.try_upload_mesh_deformed_native(42, output_id));
-        backend.flush();
-
         let cap = captured.lock().unwrap().clone();
         assert_eq!(cap.len(), 4);
-        // Frame N received exact Pose A (uncorrupted by Frame N+1/N+2 concurrent overwrites).
+        // Frame 1 received exact Pose A (uncorrupted by Frame 2/3 concurrent overwrites).
         assert_eq!(cap[0].0, 42);
         assert_eq!(cap[0].1, vec![[11.0, 20.0, 30.0], [10.0, 22.0, 30.0]]);
-        // Frame N+1 received exact Pose B in a distinct snapshot Arc.
+        // Frame 2 received exact Pose B in a distinct snapshot Arc.
         assert_eq!(cap[1].0, 42);
         assert_eq!(cap[1].1, vec![[100.0, 88.0, 77.0], [99.0, 90.0, 77.0]]);
-        // Frame N+2 received exact Pose C in a third distinct snapshot Arc.
+        // Frame 3 received exact Pose C in a third distinct snapshot Arc.
         assert_eq!(cap[2].0, 42);
         assert_eq!(cap[2].1, vec![[45.0, 55.0, 66.0], [44.0, 57.0, 66.0]]);
         assert_ne!(cap[0].2, cap[1].2);
         assert_ne!(cap[1].2, cap[2].2);
         assert_ne!(cap[0].2, cap[2].2);
-        // Steady-state frame reused one of the existing snapshot buffers.
+        // Frame 4 (skinned while Frames 2 & 3 were STILL in flight!) recycled Frame 1's exact Arc.
         assert_eq!(cap[3].1, vec![[6.0, 6.0, 7.0], [5.0, 8.0, 7.0]]);
-        assert!(
-            cap[3].2 == cap[0].2 || cap[3].2 == cap[1].2 || cap[3].2 == cap[2].2,
-            "steady-state frame must recycle snapshot Arc"
+        assert_eq!(
+            cap[3].2, cap[0].2,
+            "steady-state frame with 2 frames in flight must recycle Frame 1's exact snapshot Arc"
         );
 
         unbound_world::skinning::reset_retained_store();

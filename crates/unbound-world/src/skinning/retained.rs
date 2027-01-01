@@ -47,12 +47,14 @@ pub struct DeformedOutputSnapshot {
 
 pub(super) struct NativeSkinOutput {
     /// Active front buffer containing the most recently skinned frame. Shared via `Arc` with
-    /// in-flight render-thread uploads (`MAX_IN_FLIGHT_FRAMES = 1`) so uploads read zero-copy
+    /// in-flight render-thread uploads (`MAX_IN_FLIGHT_FRAMES = 2`) so uploads read zero-copy
     /// without locking `SKIN_STORE`.
     pub(super) front: Arc<DeformedOutputSnapshot>,
-    /// Recycled spare buffer swapped into `front` on the next skin pass whenever the render
-    /// thread still holds an `Arc` clone of `front`.
-    pub(super) back: Option<Arc<DeformedOutputSnapshot>>,
+    /// Recycled spare buffers swapped into `front` on the next skin pass whenever the render
+    /// thread still holds an `Arc` clone of `front`. Two spares + `front` = 3 slots
+    /// (`MAX_IN_FLIGHT_FRAMES + 1`), keeping steady-state skinning allocation-free even with
+    /// 2 frames concurrently in flight on the render queue.
+    pub(super) spares: [Option<Arc<DeformedOutputSnapshot>>; 2],
     pub(super) bounds: NativeSkinBounds,
 }
 
@@ -60,29 +62,31 @@ impl NativeSkinOutput {
     pub(super) fn new() -> Self {
         Self {
             front: Arc::new(DeformedOutputSnapshot::default()),
-            back: None,
+            spares: [None, None],
             bounds: NativeSkinBounds::default(),
         }
     }
 
     /// Acquires exclusive mutable access to the active output buffer via Acquire-synchronized
-    /// `Arc::get_mut`. If a render thread still holds `front`, swaps in the recycled `back`
-    /// buffer (or allocates once on the first overlapping frame) so Frame N+1's skinning write
-    /// never races with Frame N's GPU upload.
+    /// `Arc::get_mut`. If a render thread still holds `front`, swaps in a recycled spare buffer
+    /// (or allocates up to 3 total buffers across the first overlapping frames) so Frame N+1 /
+    /// Frame N+2 skinning writes never race with in-flight GPU uploads.
     fn acquire_writable_front(&mut self) -> &mut DeformedOutputSnapshot {
         if Arc::get_mut(&mut self.front).is_some() {
             return Arc::get_mut(&mut self.front).expect("front Arc verified unique");
         }
-        if self.back.as_mut().and_then(Arc::get_mut).is_some() {
-            let spare = self.back.take().expect("back present");
-            let in_flight = std::mem::replace(&mut self.front, spare);
-            self.back = Some(in_flight);
-            return Arc::get_mut(&mut self.front).expect("swapped back Arc verified unique");
+        for slot in &mut self.spares {
+            if slot.as_mut().and_then(Arc::get_mut).is_some() {
+                let spare = slot.take().expect("spare present");
+                let in_flight = std::mem::replace(&mut self.front, spare);
+                *slot = Some(in_flight);
+                return Arc::get_mut(&mut self.front).expect("swapped spare Arc verified unique");
+            }
         }
         let fresh = Arc::new(DeformedOutputSnapshot::default());
         let in_flight = std::mem::replace(&mut self.front, fresh);
-        if self.back.is_none() {
-            self.back = Some(in_flight);
+        if let Some(empty) = self.spares.iter_mut().find(|s| s.is_none()) {
+            *empty = Some(in_flight);
         }
         Arc::get_mut(&mut self.front).expect("fresh Arc is unique")
     }
@@ -741,4 +745,58 @@ pub(crate) fn retained_store_capacity_bytes() -> usize {
         + store.scratch_jobs.capacity() * std::mem::size_of::<NativeSkinJob>()
         + store.scratch_terms.capacity() * std::mem::size_of::<NativeBlendShapeTerm>()
         + store.scratch_bounds.capacity() * std::mem::size_of::<NativeSkinBounds>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_skin_output_three_slot_pool_recycles_with_two_frames_in_flight() {
+        let mut out = NativeSkinOutput::new();
+
+        // Frame 1 writes and hands off snapshot 1 to render queue.
+        out.acquire_writable_front().positions.push([1.0, 0.0, 0.0]);
+        let snap1 = Arc::clone(&out.front);
+        let ptr1 = Arc::as_ptr(&snap1) as usize;
+
+        // Frame 2 writes while Frame 1 is still in flight.
+        out.acquire_writable_front().positions.push([2.0, 0.0, 0.0]);
+        let snap2 = Arc::clone(&out.front);
+        let ptr2 = Arc::as_ptr(&snap2) as usize;
+        assert_ne!(ptr2, ptr1);
+
+        // Frame 3 writes while BOTH Frame 1 and Frame 2 are in flight (`MAX_IN_FLIGHT_FRAMES = 2`).
+        out.acquire_writable_front().positions.push([3.0, 0.0, 0.0]);
+        let snap3 = Arc::clone(&out.front);
+        let ptr3 = Arc::as_ptr(&snap3) as usize;
+        assert_ne!(ptr3, ptr1);
+        assert_ne!(ptr3, ptr2);
+
+        // Frame 1 finishes on the render thread while Frames 2 & 3 remain in flight!
+        drop(snap1);
+
+        // Frame 4 must recycle Frame 1's exact Arc without allocating a 4th buffer.
+        let buf4 = out.acquire_writable_front();
+        buf4.positions.clear();
+        buf4.positions.push([4.0, 0.0, 0.0]);
+        let snap4 = Arc::clone(&out.front);
+        let ptr4 = Arc::as_ptr(&snap4) as usize;
+        assert_eq!(
+            ptr4, ptr1,
+            "Frame 4 must recycle Frame 1's buffer while Frames 2 and 3 stay in flight"
+        );
+        // Frames 2 & 3 snapshots remain completely untouched.
+        assert_eq!(snap2.positions, vec![[2.0, 0.0, 0.0]]);
+        assert_eq!(snap3.positions, vec![[3.0, 0.0, 0.0]]);
+
+        // Frame 2 finishes while Frames 3 & 4 stay in flight -> Frame 5 recycles Frame 2's buffer.
+        drop(snap2);
+        out.acquire_writable_front();
+        let ptr5 = Arc::as_ptr(&out.front) as usize;
+        assert_eq!(
+            ptr5, ptr2,
+            "Frame 5 must recycle Frame 2's buffer while Frames 3 and 4 stay in flight"
+        );
+    }
 }

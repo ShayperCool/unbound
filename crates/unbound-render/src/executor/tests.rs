@@ -6050,6 +6050,92 @@ Shader "Test/DirectSwapchainGrab" {
     };
 
     // 1. Direct-to-swapchain parity in BOTH Gamma (0) and Linear (1) color spaces.
+    //    First, verify COLOR-only clear on a freshly allocated `screen_depth` under non-reversed-Z
+    //    (`depth(1.0) == 1.0`): without initial far-plane depth clear, `ZTest LEqual` at z = 0.5
+    //    would fail against uninitialized `0.0` depth!
+    {
+        let prev_reversed_z = renderer.gpu.conventions.reversed_z;
+        renderer.gpu.conventions.reversed_z = false;
+        let color_only_batch: CommandBatch = vec![
+            Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection: IDENTITY,
+                flags: 0,
+                clip_planes: None,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: 1,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::EndFrame,
+        ]
+        .into();
+        let plan = renderer
+            .plan_direct_swapchain(&color_only_batch, 1)
+            .expect("COLOR-only fullscreen clear frame must plan direct-to-swapchain");
+        let direct_tex = renderer
+            .gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("mock swapchain fresh depth"),
+                size: wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: plan.expected_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        renderer.set_direct_swapchain_target(Some(DirectSwapchainTarget {
+            view: direct_tex.create_view(&Default::default()),
+            format: plan.expected_format,
+            size: (8, 8),
+        }));
+        renderer.execute(color_only_batch);
+        let px = readback_tex(&renderer, &direct_tex);
+        // Gradient quad (`frag` outputs `b = 0.35` -> ~89) must pass `ZTest LEqual` at z = 0.5
+        // rather than failing against uninitialized 0.0 depth (which would leave black `b = 0`).
+        assert!(
+            px[2] > 60,
+            "fresh screen_depth on COLOR-only direct frame must clear to far plane so ZTest LEqual passes (got pixel {:?})",
+            &px[0..4]
+        );
+        renderer.gpu.conventions.reversed_z = prev_reversed_z;
+    }
+
     let mut direct_pixels = [Vec::new(), Vec::new()];
     for color_space in [0i32, 1i32] {
         let batch = make_frame(color_space, 1);
@@ -6099,6 +6185,18 @@ Shader "Test/DirectSwapchainGrab" {
             .is_none(),
         "GrabPass on screen 0 must fall back to offscreen"
     );
+    // 2a-2. Bottom-up screen conventions (`!top_down(true)`, e.g. desktop OpenGL Core).
+    {
+        let prev_top_down = renderer.gpu.conventions.screen_top_down;
+        renderer.gpu.conventions.screen_top_down = false;
+        assert!(
+            renderer
+                .plan_direct_swapchain(&make_frame(0, 1), 1)
+                .is_none(),
+            "bottom-up screen conventions must not use direct-to-swapchain"
+        );
+        renderer.gpu.conventions.screen_top_down = prev_top_down;
+    }
     // 2b. Missing full-screen color clear (CameraClearFlags.Depth / Nothing).
     let no_color_clear: CommandBatch = vec![
         Command::BeginFrame {
@@ -6152,7 +6250,9 @@ Shader "Test/DirectSwapchainGrab" {
     .into();
     assert!(renderer.plan_direct_swapchain(&partial_clear, 1).is_none());
 
-    // 2d. `fixed_game_view`, `ViewportTag(true)`, `NO_SRGB_WRITE`, `CopyTexture` from screen 0.
+    // 2d. `fixed_game_view`, `ViewportTag(true)`, `NO_SRGB_WRITE`, `CopyTexture` from screen 0,
+    //     `ResolveTexture` touching 0, `ResolveFramebuffer` with `screen_rect`, MRT `extra`
+    //     referencing screen 0, and mid-batch `RenderPipeline` switch.
     let fixed_view: CommandBatch = vec![
         Command::BeginFrame {
             screen_width: 8,
@@ -6275,6 +6375,144 @@ Shader "Test/DirectSwapchainGrab" {
             .is_none()
     );
 
+    for (tex, dst) in [(0u64, 99u64), (99u64, 0u64)] {
+        let resolve_screen: CommandBatch = vec![
+            Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.0; 4],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::ResolveTexture {
+                texture: tex,
+                destination: dst,
+            },
+            Command::EndFrame,
+        ]
+        .into();
+        assert!(
+            renderer.plan_direct_swapchain(&resolve_screen, 1).is_none(),
+            "ResolveTexture touching screen 0 must fall back to offscreen"
+        );
+    }
+
+    let resolve_fb_rect: CommandBatch = vec![
+        Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        },
+        Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        },
+        Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        },
+        Command::ResolveFramebuffer {
+            source: 50,
+            destination: 60,
+            retained: false,
+            screen_camera: false,
+            screen_rect: Some([0, 0, 8, 8]),
+        },
+        Command::EndFrame,
+    ]
+    .into();
+    assert!(
+        renderer
+            .plan_direct_swapchain(&resolve_fb_rect, 1)
+            .is_none(),
+        "ResolveFramebuffer with screen_rect reads screen 0 and must fall back"
+    );
+
+    {
+        let mut mrt_extra_screen = CommandBatch::default();
+        mrt_extra_screen.push(Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        mrt_extra_screen.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        mrt_extra_screen.push(Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        });
+        let extra = mrt_extra_screen.push_targets(&[0]);
+        mrt_extra_screen.push(Command::SetTarget {
+            color: 30,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra,
+        });
+        mrt_extra_screen.push(Command::EndFrame);
+        assert!(
+            renderer
+                .plan_direct_swapchain(&mrt_extra_screen, 1)
+                .is_none(),
+            "MRT SetTarget with screen 0 in extra attachments must fall back"
+        );
+    }
+
+    let rp_switch: CommandBatch = vec![
+        Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        },
+        Command::RenderPipeline(PropName::intern("UniversalPipeline")),
+        Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        },
+        Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        },
+        Command::EndFrame,
+    ]
+    .into();
+    assert!(
+        renderer.plan_direct_swapchain(&rp_switch, 1).is_none(),
+        "mid-batch RenderPipeline rebuild can switch materials to GrabPass and must fall back"
+    );
+
     // 3. Offscreen baseline comparison (Gamma & Linear) -> exact 0-LSB 2x2 tile parity!
     for color_space in [0i32, 1i32] {
         renderer.execute(make_frame(color_space, 1));
@@ -6292,8 +6530,108 @@ Shader "Test/DirectSwapchainGrab" {
         );
     }
 
+    // 3b. Stale ring-slot guard: after offscreen frames populate `screens[]`, run 4 direct
+    //     frames (wrapping the 4-slot ring) and verify a subsequent fallback frame does NOT seed
+    //     from stale offscreen pixels and does NOT read stale pixels before touching the screen.
+    for _ in 0..4 {
+        let batch = make_frame(0, 1);
+        let plan = renderer
+            .plan_direct_swapchain(&batch, 1)
+            .expect("direct frame after offscreen frame must still plan");
+        let direct_tex = renderer
+            .gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("mock swapchain wrap"),
+                size: wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: plan.expected_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        renderer.set_direct_swapchain_target(Some(DirectSwapchainTarget {
+            view: direct_tex.create_view(&Default::default()),
+            format: plan.expected_format,
+            size: (8, 8),
+        }));
+        renderer.execute(batch);
+    }
+    assert!(
+        renderer.previous_screen().is_none(),
+        "previous_screen() must return None after direct-to-swapchain frames"
+    );
+    // Execute a fallback Depth-only frame (no color clear): must start transparent black, NOT
+    // seed stale gradient pixels from the old offscreen slot 5 frames earlier!
+    renderer.execute(no_color_clear);
+    {
+        let slot = renderer.targets.screen_slot;
+        let fallback_tex = renderer.targets.screens[slot]
+            .as_ref()
+            .expect("fallback offscreen screen slot allocated")
+            .texture
+            .clone();
+        let fallback_px = readback_tex(&renderer, &fallback_tex);
+        assert!(
+            fallback_px.iter().all(|&b| b == 0),
+            "fallback frame after direct-to-swapchain must start transparent black, not stale offscreen pixels (first pixel {:?})",
+            &fallback_px[0..4]
+        );
+    }
+
+    // Also verify pre-touch `read_pixels(0)` right after a direct-to-swapchain frame returns None
+    // (does not read a stale offscreen slot or fabricate transparent black).
+    {
+        let batch = make_frame(0, 1);
+        let plan = renderer.plan_direct_swapchain(&batch, 1).unwrap();
+        let direct_tex = renderer
+            .gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("mock swapchain pre-touch"),
+                size: wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: plan.expected_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        renderer.set_direct_swapchain_target(Some(DirectSwapchainTarget {
+            view: direct_tex.create_view(&Default::default()),
+            format: plan.expected_format,
+            size: (8, 8),
+        }));
+        renderer.execute(batch);
+        // Begin a new frame without touching screen yet (`screen_touched == false`).
+        renderer.execute(
+            vec![Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            }]
+            .into(),
+        );
+        assert!(
+            renderer.read_pixels(0, [0, 0, 8, 8], false).is_none(),
+            "pre-touch read_pixels(0) right after a direct-to-swapchain frame must return None"
+        );
+        renderer.execute(vec![Command::EndFrame].into());
+    }
+
     // 4. Screen readback (`read_pixels(0)`) works after offscreen fallback and permanently blocks
     //    future direct-to-swapchain planning for this renderer instance.
+    renderer.execute(make_frame(0, 1));
     let read_px = renderer
         .read_pixels(0, [0, 0, 8, 8], false)
         .expect("offscreen ReadPixels(0) must succeed");

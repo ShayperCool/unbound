@@ -73,6 +73,7 @@ impl UnityRenderer {
         end_frames: usize,
     ) -> Option<DirectSwapchainPlan> {
         if end_frames != 1
+            || !self.gpu.conventions.top_down(true)
             || self.has_pending_work()
             || self.targets.in_screen_frame
             || self.targets.screen_stand_in != 0
@@ -120,7 +121,7 @@ impl UnityRenderer {
                         return None;
                     }
                 }
-                Command::Plugin(_) => return None,
+                Command::Plugin(_) | Command::RenderPipeline(_) => return None,
                 &Command::ScreenStandIn(handle) => {
                     if handle != 0 {
                         return None;
@@ -151,13 +152,26 @@ impl UnityRenderer {
                 | &Command::CopyDepth {
                     source,
                     destination,
-                }
-                | &Command::ResolveFramebuffer {
-                    source,
-                    destination,
-                    ..
                 } => {
                     if source == 0 || destination == 0 {
+                        return None;
+                    }
+                }
+                &Command::ResolveTexture {
+                    texture,
+                    destination,
+                } => {
+                    if texture == 0 || destination == 0 {
+                        return None;
+                    }
+                }
+                &Command::ResolveFramebuffer {
+                    source,
+                    destination,
+                    screen_rect,
+                    ..
+                } => {
+                    if source == 0 || destination == 0 || screen_rect.is_some() {
                         return None;
                     }
                 }
@@ -174,12 +188,16 @@ impl UnityRenderer {
                     slice,
                     extra,
                 } => {
+                    let extra_targets = batch.targets(extra);
+                    if extra_targets.contains(&0) {
+                        return None;
+                    }
                     if color == 0 {
                         let (w, h, _) = begin_spec?;
                         if saw_end
                             || no_srgb_write
                             || gamma_fb_srgb
-                            || !batch.targets(extra).is_empty()
+                            || !extra_targets.is_empty()
                             || mip != 0
                             || slice != 0
                             || (depth != 0 && depth != commands::NO_TEXTURE)
@@ -245,8 +263,7 @@ impl UnityRenderer {
                         return None;
                     }
                 }
-                Command::ResolveTexture { .. }
-                | Command::GenerateMips { .. }
+                Command::GenerateMips { .. }
                 | Command::MeshInstance { .. }
                 | Command::InstanceMultiplier(_)
                 | Command::DotsDraw(_)
@@ -259,7 +276,6 @@ impl UnityRenderer {
                 | Command::DrawShape { .. }
                 | Command::Global(_, _)
                 | Command::Keyword(_, _)
-                | Command::RenderPipeline(_)
                 | Command::PassTags(_)
                 | Command::DepthBias { .. }
                 | Command::StateOverride(_)
@@ -312,6 +328,7 @@ impl UnityRenderer {
                     depth_sample: s.depth_sample.clone(),
                     depth_texture: s.depth_texture.clone(),
                 });
+            let created_fresh = shared.is_none();
             let depth = shared.unwrap_or_else(|| {
                 let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("unbound screen depth"),
@@ -341,6 +358,9 @@ impl UnityRenderer {
                 }
             });
             self.targets.screen_depth = Some(depth);
+            if created_fresh {
+                self.targets.screen_depth_needs_clear = true;
+            }
         }
         self.targets.screen_depth.as_ref().unwrap()
     }
@@ -1027,6 +1047,13 @@ impl UnityRenderer {
                     // Direct-to-swapchain frames are guaranteed by `plan_direct_swapchain` to
                     // start with a full-screen color clear, so no previous-frame seed is needed.
                     pass.seed = None;
+                    // A freshly allocated `screen_depth` (first frame or after resize) starts
+                    // zeroed in wgpu, which is the near plane on non-reversed-Z GLES. Clear it
+                    // to the far plane once so a COLOR-only clear camera matches offscreen parity.
+                    if self.targets.screen_depth_needs_clear {
+                        pass.depth_clear = Some((self.gpu.conventions.depth(1.0), 0));
+                        self.targets.screen_depth_needs_clear = false;
+                    }
                 } else {
                     // The frame's screen starts as the previous frame left it, color and depth (the
                     // depth buffer is the ring's): the Editor's Game view keeps them, so a first
@@ -1038,17 +1065,24 @@ impl UnityRenderer {
                     if pass.seed.is_none() {
                         pass.color_load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
                         pass.depth_clear = Some((self.gpu.conventions.depth(1.0), 0));
+                        self.targets.screen_depth_needs_clear = false;
                     }
                 }
             }
             self.targets.screen_touched = true;
             self.targets.screen_in_pending_batch = true;
+            if self.targets.direct_swapchain.is_none() {
+                self.targets.last_screen_was_direct_swapchain = false;
+            }
         }
         pass
     }
 
     /// The previous frame's screen texture, when it has the current screen's size.
     pub(super) fn previous_screen(&self) -> Option<wgpu::Texture> {
+        if self.targets.last_screen_was_direct_swapchain {
+            return None;
+        }
         let previous = self.targets.prev_screen_slot.unwrap_or_else(|| {
             (self.targets.screen_slot + self.targets.screens.len() - 1) % self.targets.screens.len()
         });

@@ -2495,7 +2495,7 @@ impl UnityRenderer {
             });
         }
         let used_direct_swapchain = self.targets.direct_swapchain.take().is_some();
-        if used_direct_swapchain && self.state.target.as_ref().is_some_and(|t| t.screen) {
+        if used_direct_swapchain {
             // Release any `wgpu::TextureView` referencing the acquired `SurfaceTexture` before
             // the presenter calls `queue.present(surface_texture)`.
             self.state.target = None;
@@ -2519,6 +2519,9 @@ impl UnityRenderer {
                 cache.maybe_periodic_flush();
             }
             self.targets.last_screen_was_direct_swapchain = used_direct_swapchain;
+            if used_direct_swapchain {
+                self.targets.prev_screen_slot = None;
+            }
             self.frame.frame_stats.render_thread_ms =
                 self.frame.frame_started.elapsed().as_secs_f32() * 1000.0;
             if !used_direct_swapchain {
