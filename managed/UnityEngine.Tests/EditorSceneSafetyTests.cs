@@ -319,6 +319,10 @@ namespace UnityEngine.Tests
                     Assert.Equal(1, Gui(11)[4]);
                     Assert.False(Session.IsPlaying);
                     Assert.True(Session.PlayRestorePending);
+                    using var status = new BinaryReader(new MemoryStream(EditorGuiNativeBridge.ReadStatusBytesForTests()));
+                    status.ReadUInt32();
+                    Assert.Equal("ExitingPlay", Read(status));
+                    Assert.Equal(3, status.ReadByte()); // Match the suspended frame's Play and Pause bits.
                     Assert.Empty(SceneRegistry.Loaded);
                     Assert.Equal(2, Directory.GetFiles(root, "*.unity", SearchOption.AllDirectories).Length);
                     Assert.Equal(1, Gui(45)[4]);

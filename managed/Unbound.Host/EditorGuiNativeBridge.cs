@@ -2835,7 +2835,7 @@ public static unsafe partial class EditorGuiNativeBridge
                 WriteUtf8(w, CurrentPhaseString());
                 byte flags = 0;
                 if (EditorSession.IsPlaying || EditorSession.PlayRestorePending) flags |= 1;
-                if (EditorApplication.isPaused) flags |= 2;
+                if (EditorApplication.isPaused || EditorSession.PlayRestorePending) flags |= 2;
                 w.Write(flags);
                 w.Write((ulong)EditorSession.SessionGeneration);
                 WriteBinVal(w, BinVal.Arr(scenesList));
