@@ -249,5 +249,86 @@ namespace UnityEngine.Tests
             Physics2D.Simulate(Dt);
             Assert.True(Physics2DWorld.s_SyncSkippedRuns > skipAfterSim);
         }
+
+        [Fact]
+        public void Physics3D_UnrelatedCameraAndUiMovesSkipFullSync_AndPhysicsControlsSync()
+        {
+            var parent = MakeGo("IdleParent3D", Origin3D + new Vector3(0f, 30f, 0f));
+            var child = MakeGo("IdleChild3D", Vector3.zero);
+            child.transform.SetParent(parent.transform, worldPositionStays: false);
+            child.AddComponent<BoxCollider>().size = Vector3.one;
+
+            var kinGo = MakeGo("IdleKinBody3D", Origin3D + new Vector3(10f, 30f, 0f));
+            var kinRb = kinGo.AddComponent<Rigidbody>();
+            kinRb.isKinematic = true;
+            kinGo.AddComponent<BoxCollider>().size = Vector3.one;
+
+            var dynGo = MakeGo("IdleDynBody3D", Origin3D + new Vector3(20f, 30f, 0f));
+            var dynRb = dynGo.AddComponent<Rigidbody>();
+            dynRb.useGravity = false;
+            dynGo.AddComponent<BoxCollider>().size = Vector3.one;
+
+            var camGo = MakeGo("UnrelatedCam", new Vector3(0f, 5f, -20f));
+            camGo.AddComponent<Camera>();
+            var uiGo = new GameObject("UnrelatedUi", typeof(RectTransform));
+            m_Made.Add(uiGo);
+            var uiRect = (RectTransform)uiGo.transform;
+
+            // Warm up watch tables and initial physics sync.
+            Physics.SyncTransforms();
+
+            long full0 = PhysicsWorld.s_SyncFullRuns;
+            long skip0 = PhysicsWorld.s_SyncSkippedRuns;
+            long prop0 = PhysicsWorld.s_SyncPropagateAllCalls;
+            long push0 = PhysicsWorld.s_SyncNativeTransformPushes;
+            long globalVer0 = Transform.GlobalChangeVersion;
+
+            // Moving unrelated camera & UI RectTransform increments GlobalChangeVersion every frame,
+            // yet must NOT trigger full physics sync, PropagateAll, or native body/collider pushes.
+            for (int f = 1; f <= 5; f++)
+            {
+                camGo.transform.position = new Vector3(f * 0.5f, 5f, -20f);
+                camGo.transform.rotation = Quaternion.Euler(0f, f * 3f, 0f);
+                uiRect.anchoredPosition = new Vector2(f * 4f, -f * 2f);
+                Physics.SyncTransforms();
+                Assert.True(Physics.Raycast(Origin3D + new Vector3(0f, 30f, -5f), Vector3.forward, out _, 10f));
+            }
+            Assert.True(Transform.GlobalChangeVersion > globalVer0);
+            Assert.Equal(full0, PhysicsWorld.s_SyncFullRuns);
+            Assert.Equal(prop0, PhysicsWorld.s_SyncPropagateAllCalls);
+            Assert.Equal(push0, PhysicsWorld.s_SyncNativeTransformPushes);
+            Assert.True(PhysicsWorld.s_SyncSkippedRuns - skip0 >= 5);
+
+            // Unrelated GameObject creation bumps TransformWorldNative.TopologyVersion, rebuilding
+            // watch tables safely without triggering PropagateAll or pushing unchanged bodies.
+            var transient = MakeGo("UnrelatedTransientProp", new Vector3(100f, 0f, 0f));
+            transient.transform.position = new Vector3(101f, 0f, 0f);
+            Physics.SyncTransforms();
+            Assert.Equal(full0, PhysicsWorld.s_SyncFullRuns);
+            Assert.Equal(prop0, PhysicsWorld.s_SyncPropagateAllCalls);
+            Assert.Equal(push0, PhysicsWorld.s_SyncNativeTransformPushes);
+
+            // Control 1: moving a static collider's parent hierarchy still syncs accurately to PhysX.
+            parent.transform.position = Origin3D + new Vector3(0f, 42f, 0f);
+            Assert.False(Physics.Raycast(Origin3D + new Vector3(0f, 30f, -5f), Vector3.forward, out _, 10f));
+            Assert.True(Physics.Raycast(Origin3D + new Vector3(0f, 42f, -5f), Vector3.forward, out _, 10f));
+            Assert.True(PhysicsWorld.s_SyncFullRuns > full0);
+            Assert.True(PhysicsWorld.s_SyncPropagateAllCalls > prop0);
+            Assert.True(PhysicsWorld.s_SyncNativeTransformPushes > push0);
+
+            // Control 2: teleporting a kinematic Rigidbody syncs accurately.
+            long pushBeforeKin = PhysicsWorld.s_SyncNativeTransformPushes;
+            kinGo.transform.position = Origin3D + new Vector3(15f, 42f, 0f);
+            Physics.SyncTransforms();
+            Assert.True(Physics.Raycast(Origin3D + new Vector3(15f, 42f, -5f), Vector3.forward, out _, 10f));
+            Assert.True(PhysicsWorld.s_SyncNativeTransformPushes > pushBeforeKin);
+
+            // Control 3: teleporting a dynamic Rigidbody syncs accurately.
+            long pushBeforeDyn = PhysicsWorld.s_SyncNativeTransformPushes;
+            dynGo.transform.position = Origin3D + new Vector3(28f, 42f, 0f);
+            Physics.SyncTransforms();
+            Assert.True(Physics.Raycast(Origin3D + new Vector3(28f, 42f, -5f), Vector3.forward, out _, 10f));
+            Assert.True(PhysicsWorld.s_SyncNativeTransformPushes > pushBeforeDyn);
+        }
     }
 }

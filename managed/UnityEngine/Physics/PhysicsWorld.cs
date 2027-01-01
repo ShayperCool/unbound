@@ -73,6 +73,13 @@ namespace Unbound.Runtime
         /// Each is its own native world. Components join the physics scene of their GameObject's
         /// scene; only the default one is simulated automatically.
         /// </summary>
+        internal struct TransformWatch
+        {
+            internal TransformHierarchyHeader* Header;
+            internal int Slot;
+            internal int LastVersion;
+        }
+
         internal sealed class Space
         {
             internal uint World;
@@ -91,12 +98,20 @@ namespace Unbound.Runtime
             internal readonly HashSet<Rigidbody> InitiallyKinematic = new HashSet<Rigidbody>();
             internal readonly List<Collider> Colliders = new List<Collider>();
             internal readonly List<WheelCollider> Wheels = new List<WheelCollider>();
+            internal TransformWatch[] RbWatches = Array.Empty<TransformWatch>();
+            internal int RbWatchCount;
+            internal TransformWatch[] ColWatches = Array.Empty<TransformWatch>();
+            internal int ColWatchCount;
+            internal long LastWatchTopologyVersion = -1;
+            internal bool WatchDirty = true;
+            internal bool HasPendingBodyPostSync;
             internal long LastContactScanVersion = -1;
             internal bool LastSelectiveContactReports;
             internal long LastLayerSyncVersion = -1;
             internal long LastMaterialSyncVersion = -1;
             internal long LastTransformSyncVersion = -1;
             internal long LastAnimatedPhysicsStamp = -1;
+            internal long ConsumedAnimatedPhysicsStamp = -1;
             internal long LastMassSyncVersion = -1;
             internal readonly Dictionary<EventPairKey, int> Pairs = new Dictionary<EventPairKey, int>();
             internal readonly List<int> PairOrder = new List<int>();
@@ -162,6 +177,8 @@ namespace Unbound.Runtime
         internal static long s_MigrationScans;
         internal static long s_SyncFullRuns;
         internal static long s_SyncSkippedRuns;
+        internal static long s_SyncPropagateAllCalls;
+        internal static long s_SyncNativeTransformPushes;
         internal static long WheelTopologyVersion => s_WheelTopologyVersion;
         internal static void NotifyContactTopologyChanged() => s_ContactTopologyVersion++;
         internal static void NotifyWheelTopologyChanged() => s_WheelTopologyVersion++;
@@ -545,7 +562,13 @@ namespace Unbound.Runtime
             s_Default.LastMaterialSyncVersion = -1;
             s_Default.LastTransformSyncVersion = -1;
             s_Default.LastAnimatedPhysicsStamp = -1;
+            s_Default.ConsumedAnimatedPhysicsStamp = -1;
             s_Default.LastMassSyncVersion = -1;
+            s_Default.RbWatchCount = 0;
+            s_Default.ColWatchCount = 0;
+            s_Default.LastWatchTopologyVersion = -1;
+            s_Default.WatchDirty = true;
+            s_Default.HasPendingBodyPostSync = false;
             s_ContactTopologyVersion++;
             s_WheelTopologyVersion++;
             s_Default.HasGravity = false;
@@ -678,6 +701,8 @@ namespace Unbound.Runtime
             if (rb.m_IsKinematic) s_InitiallyKinematic.Add(rb);
             s_Rigidbodies.Add(rb);
             rb.m_TransformVersion = -1;
+            s_Space.WatchDirty = true;
+            s_Space.HasPendingBodyPostSync = true;
             s_StructureDirty = true;
             s_AttachmentDirty = true;
             s_ContactTopologyVersion++;
@@ -709,6 +734,7 @@ namespace Unbound.Runtime
             rb.m_Registered = false;
             s_Rigidbodies.Remove(rb);
             s_InitiallyKinematic.Remove(rb);
+            s_Space.WatchDirty = true;
             // Its colliders find another body (or become static) at the next flush.
             foreach (var c in s_Colliders)
             {
@@ -745,6 +771,7 @@ namespace Unbound.Runtime
             c.m_AddedMatrix = t.localToWorldMatrix;
             c.m_AddedVersion = t.m_Version;
             s_Colliders.Add(c);
+            s_Space.WatchDirty = true;
             if (c is WheelCollider wc)
             {
                 s_Space.Wheels.Add(wc);
@@ -791,6 +818,7 @@ namespace Unbound.Runtime
             c.m_Registered = false;
             if (s_Colliders.Remove(c))
             {
+                s_Space.WatchDirty = true;
                 if (c is TerrainCollider)
                     s_Space.TerrainColliderCount = Math.Max(0, s_Space.TerrainColliderCount - 1);
                 else if (c is WheelCollider wc)
@@ -899,6 +927,7 @@ namespace Unbound.Runtime
         {
             s_StructureDirty = false;
             s_Space.LastTransformSyncVersion = -1;
+            s_Space.WatchDirty = true;
             s_ContactTopologyVersion++;
             FlushArticulations();
             // Triangle meshes can simulate on a static or kinematic actor, but not a dynamic
@@ -1099,6 +1128,8 @@ namespace Unbound.Runtime
             rb.m_PreviousRotation = rb.m_CurrentRotation = rotation;
             rb.m_InterpolationDisabled = true;
             rb.m_MassDirty = true;
+            s_Space.WatchDirty = true;
+            s_Space.HasPendingBodyPostSync = true;
             NotifyMassDirty();
             // Its colliders attach in this flush.
             foreach (var c in s_Colliders)
@@ -1466,6 +1497,45 @@ namespace Unbound.Runtime
             };
         }
 
+        static void RebuildWatchTables(Space space, long topoVer)
+        {
+            var rbs = CollectionsMarshal.AsSpan(space.Rigidbodies);
+            int rbCount = rbs.Length;
+            if (space.RbWatches.Length < rbCount)
+                space.RbWatches = new TransformWatch[Math.Max(rbCount, Math.Max(16, space.RbWatches.Length * 2))];
+            for (int i = 0; i < rbCount; i++)
+            {
+                var rb = rbs[i];
+                var t = rb.m_GameObject.m_Transform;
+                space.RbWatches[i] = new TransformWatch
+                {
+                    Header = t.m_Header,
+                    Slot = t.m_Slot,
+                    LastVersion = rb.m_TransformVersion,
+                };
+            }
+            space.RbWatchCount = rbCount;
+
+            var cols = CollectionsMarshal.AsSpan(space.Colliders);
+            int colCount = cols.Length;
+            if (space.ColWatches.Length < colCount)
+                space.ColWatches = new TransformWatch[Math.Max(colCount, Math.Max(16, space.ColWatches.Length * 2))];
+            for (int i = 0; i < colCount; i++)
+            {
+                var c = cols[i];
+                var t = c.m_GameObject.m_Transform;
+                space.ColWatches[i] = new TransformWatch
+                {
+                    Header = t.m_Header,
+                    Slot = t.m_Slot,
+                    LastVersion = c.m_TransformVersion,
+                };
+            }
+            space.ColWatchCount = colCount;
+            space.LastWatchTopologyVersion = topoVer;
+            space.WatchDirty = false;
+        }
+
         /// <summary>The transform sync of the current physics scene.</summary>
         static void SyncCurrent()
         {
@@ -1480,39 +1550,75 @@ namespace Unbound.Runtime
             long massVerSnapshot = s_MassVersion;
             bool checkLayers = s_Space.LastLayerSyncVersion != layerVerSnapshot;
             bool checkMaterials = s_Space.LastMaterialSyncVersion != matVerSnapshot;
+            bool checkMass = s_Space.LastMassSyncVersion != massVerSnapshot;
             bool hasTerrains = s_Space.TerrainColliderCount > 0;
+            bool needPostSync = checkMass
+                || s_Space.HasPendingBodyPostSync
+                || s_InitiallyKinematic.Count > 0;
+            bool needNonTransformWork = checkLayers
+                || checkMaterials
+                || hasTerrains
+                || needPostSync
+                || s_StructureDirty
+                || s_Space.ArticulationMassDirty;
             if (s_Space.LastTransformSyncVersion == transformVerSnapshot
-                && s_Space.LastAnimatedPhysicsStamp == animStampSnapshot
-                && !checkLayers
-                && !checkMaterials
-                && s_Space.LastMassSyncVersion == massVerSnapshot
-                && !s_StructureDirty
-                && !s_Space.ArticulationMassDirty
-                && !hasTerrains
-                && s_InitiallyKinematic.Count == 0)
+                && !needNonTransformWork)
             {
+                s_Space.ConsumedAnimatedPhysicsStamp = animStampSnapshot;
+                s_Space.LastAnimatedPhysicsStamp = animStampSnapshot;
                 s_SyncSkippedRuns++;
                 return;
             }
-            s_SyncFullRuns++;
 
-            TransformWorldNative.PropagateAll(Compat.TransformLocalPoseMatrixMeasured, includeRect: false);
+            long topoVer = TransformWorldNative.TopologyVersion;
+            if (s_Space.WatchDirty
+                || s_Space.LastWatchTopologyVersion != topoVer
+                || s_Space.RbWatchCount != s_Rigidbodies.Count
+                || s_Space.ColWatchCount != s_Colliders.Count)
+            {
+                RebuildWatchTables(s_Space, topoVer);
+            }
+
+            bool propagated = false;
+            bool anyWork = needNonTransformWork;
+            long prevAnimStamp = s_Space.ConsumedAnimatedPhysicsStamp;
 
             int batchCount = 0;
+            var rbWatches = s_Space.RbWatches;
             var rigidbodies = CollectionsMarshal.AsSpan(s_Rigidbodies);
             for (int i = 0; i < rigidbodies.Length; i++)
             {
+                ref var w = ref rbWatches[i];
+                var h = w.Header;
+                int ver = h != null ? h->Versions[w.Slot] : rigidbodies[i].m_GameObject.m_Transform.m_Version;
+                if (ver == w.LastVersion) continue;
                 var rb = rigidbodies[i];
-                if (rb.m_Body == 0) continue;
-                var t = rb.m_GameObject.m_Transform;
-                // Every sync consumes the stamps so far, so an older animated write on a new
+                if (rb.m_Body == 0)
+                {
+                    needPostSync = true;
+                    anyWork = true;
+                    continue;
+                }
+                if (ver == rb.m_TransformVersion)
+                {
+                    w.LastVersion = ver;
+                    continue;
+                }
+                if (!propagated)
+                {
+                    TransformWorldNative.PropagateAll(Compat.TransformLocalPoseMatrixMeasured, includeRect: false);
+                    s_SyncPropagateAllCalls++;
+                    propagated = true;
+                }
+                anyWork = true;
+                // Every sync consumes the stamps so far (tracked in O(1) via
+                // ConsumedAnimatedPhysicsStamp), so an older animated write on a new
                 // ancestor never turns a later script move into a kinematic move.
-                long animatedSince = rb.m_AnimatedPhysicsSeen;
-                rb.m_AnimatedPhysicsSeen = AnimatedPhysicsWrites.s_LastStamp;
-                var h = t.m_Header;
-                int ver = h != null ? h->Versions[t.m_Slot] : t.m_Version;
-                if (ver == rb.m_TransformVersion) continue;
+                long animatedSince = Math.Max(rb.m_AnimatedPhysicsSeen, prevAnimStamp);
+                rb.m_AnimatedPhysicsSeen = animStampSnapshot;
                 rb.m_TransformVersion = ver;
+                w.LastVersion = ver;
+                var t = rb.m_GameObject.m_Transform;
                 Vector3 position;
                 Quaternion rotation;
                 if (h != null)
@@ -1520,6 +1626,8 @@ namespace Unbound.Runtime
                     if ((h->NodeFlags[t.m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
                         t.EnsureWorld();
                     h = t.m_Header;
+                    w.Header = h;
+                    w.Slot = t.m_Slot;
                     position = h->WorldPos[t.m_Slot];
                     rotation = h->WorldRot[t.m_Slot];
                 }
@@ -1531,6 +1639,7 @@ namespace Unbound.Runtime
                 if (SamePose(position, rotation, rb.m_SyncPosition, rb.m_SyncRotation)) continue;
                 rb.m_SyncPosition = position;
                 rb.m_SyncRotation = rotation;
+                s_SyncNativeTransformPushes++;
                 if (rb.m_IsKinematic && AnimatedPhysicsWrites.MovedSince(t, animatedSince))
                 {
                     if (h != null)
@@ -1561,12 +1670,30 @@ namespace Unbound.Runtime
 
             batchCount = 0;
             bool fastColliderCheck = !checkLayers && !checkMaterials && !hasTerrains;
-            for (int i = 0; i < s_Colliders.Count; i++)
+            var colWatches = s_Space.ColWatches;
+            var colliders = CollectionsMarshal.AsSpan(s_Colliders);
+            for (int i = 0; i < colliders.Length; i++)
             {
-                var c = s_Colliders[i];
-                var go = c.m_GameObject;
-                if (!fastColliderCheck)
+                ref var w = ref colWatches[i];
+                var h = w.Header;
+                Collider c;
+                if (fastColliderCheck)
                 {
+                    int ver = h != null ? h->Versions[w.Slot] : colliders[i].m_GameObject.m_Transform.m_Version;
+                    if (ver == w.LastVersion) continue;
+                    c = colliders[i];
+                    if (ver == c.m_TransformVersion)
+                    {
+                        w.LastVersion = ver;
+                        continue;
+                    }
+                    c.m_TransformVersion = ver;
+                    w.LastVersion = ver;
+                }
+                else
+                {
+                    c = colliders[i];
+                    var go = c.m_GameObject;
                     if (checkLayers && go.m_Layer != c.m_Layer)
                     {
                         c.m_Layer = go.m_Layer;
@@ -1575,19 +1702,32 @@ namespace Unbound.Runtime
                     if (checkMaterials && c.m_UsedMaterial != null && c.m_UsedMaterial.m_ChangeVersion != c.m_MaterialVersion)
                         UpdateMaterial(c);
                     if (hasTerrains && c is TerrainCollider terrain) terrain.UpdateTreeMaterial();
+                    int ver = h != null ? h->Versions[w.Slot] : go.m_Transform.m_Version;
+                    if (ver == w.LastVersion) continue;
+                    if (ver == c.m_TransformVersion)
+                    {
+                        w.LastVersion = ver;
+                        continue;
+                    }
+                    c.m_TransformVersion = ver;
+                    w.LastVersion = ver;
                 }
-                var t = go.m_Transform;
-                var h = t.m_Header;
-                int ver = h != null ? h->Versions[t.m_Slot] : t.m_Version;
-                if (ver == c.m_TransformVersion) continue;
-                c.m_TransformVersion = ver;
+                if (!propagated)
+                {
+                    TransformWorldNative.PropagateAll(Compat.TransformLocalPoseMatrixMeasured, includeRect: false);
+                    s_SyncPropagateAllCalls++;
+                    propagated = true;
+                }
+                anyWork = true;
                 if (c is CharacterController controller)
                 {
+                    s_SyncNativeTransformPushes++;
                     controller.SyncFromTransform();
                     continue;
                 }
                 if (Compat.ArticulationPhysicsMeasured && c.m_Shape == 0 && c.m_StaticBody == 0 && IsNonConvexCollider(c))
                     continue;
+                var t = c.m_GameObject.m_Transform;
                 var rb = FindRigidbody(c);
                 var art = ArticulationForCollider(c, rb);
                 if (art != null) rb = null;
@@ -1595,7 +1735,10 @@ namespace Unbound.Runtime
                 {
                     FlushSoaSyncBatch(batchCount);
                     batchCount = 0;
+                    s_SyncNativeTransformPushes++;
                     Rebuild(c, syncTransform: true);
+                    w.LastVersion = c.m_TransformVersion;
+                    needPostSync = true;
                     continue;
                 }
                 if (art != null)
@@ -1605,7 +1748,10 @@ namespace Unbound.Runtime
                     {
                         FlushSoaSyncBatch(batchCount);
                         batchCount = 0;
+                        s_SyncNativeTransformPushes++;
                         Rebuild(c, syncTransform: true);
+                        w.LastVersion = c.m_TransformVersion;
+                        needPostSync = true;
                     }
                 }
                 else if (rb == null)
@@ -1614,7 +1760,10 @@ namespace Unbound.Runtime
                     {
                         FlushSoaSyncBatch(batchCount);
                         batchCount = 0;
+                        s_SyncNativeTransformPushes++;
                         Rebuild(c, syncTransform: true);
+                        w.LastVersion = c.m_TransformVersion;
+                        needPostSync = true;
                         continue;
                     }
                     if (h != null && t.m_Parent == null)
@@ -1622,8 +1771,11 @@ namespace Unbound.Runtime
                         if ((h->NodeFlags[t.m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
                             t.EnsureWorld();
                         h = t.m_Header;
+                        w.Header = h;
+                        w.Slot = t.m_Slot;
                         if (SameScaleShapeMatrix(c.m_ShapeMatrix, h->LocalScale[t.m_Slot]))
                         {
+                            s_SyncNativeTransformPushes++;
                             EnqueueSoaSync(ref batchCount, c.m_StaticBody, h, t.m_Slot, flags: 1);
                             continue;
                         }
@@ -1634,9 +1786,13 @@ namespace Unbound.Runtime
                     {
                         FlushSoaSyncBatch(batchCount);
                         batchCount = 0;
+                        s_SyncNativeTransformPushes++;
                         Rebuild(c, syncTransform: true);
+                        w.LastVersion = c.m_TransformVersion;
+                        needPostSync = true;
                         continue;
                     }
+                    s_SyncNativeTransformPushes++;
                     if (h != null)
                         EnqueueSoaSync(ref batchCount, c.m_StaticBody, h, t.m_Slot, flags: 1);
                     else
@@ -1652,22 +1808,33 @@ namespace Unbound.Runtime
                     {
                         FlushSoaSyncBatch(batchCount);
                         batchCount = 0;
+                        s_SyncNativeTransformPushes++;
                         Rebuild(c, syncTransform: true);
+                        w.LastVersion = c.m_TransformVersion;
+                        needPostSync = true;
                     }
                 }
             }
             FlushSoaSyncBatch(batchCount);
-            bool hasInitiallyKinematic = s_InitiallyKinematic.Count > 0;
-            for (int i = 0; i < s_Rigidbodies.Count; i++)
+            if (needPostSync)
             {
-                var rb = s_Rigidbodies[i];
-                if (rb.m_Body == 0) CreateBody(rb);
-                // New kinematic bodies become kinematic once their shapes are in (Unity creates the
-                // body, attaches the colliders, then applies isKinematic: PhysX orders the pairs by it).
-                if (rb.m_KinematicPending || hasInitiallyKinematic) ApplyPendingKinematic(rb);
-                if (rb.m_MassDirty) rb.ApplyMass();
+                bool hasInitiallyKinematic = s_InitiallyKinematic.Count > 0;
+                for (int i = 0; i < s_Rigidbodies.Count; i++)
+                {
+                    var rb = s_Rigidbodies[i];
+                    if (rb.m_Body == 0) CreateBody(rb);
+                    // New kinematic bodies become kinematic once their shapes are in (Unity creates the
+                    // body, attaches the colliders, then applies isKinematic: PhysX orders the pairs by it).
+                    if (rb.m_KinematicPending || hasInitiallyKinematic) ApplyPendingKinematic(rb);
+                    if (rb.m_MassDirty) rb.ApplyMass();
+                }
+                s_Space.HasPendingBodyPostSync = false;
             }
-            UpdateArticulationMass();
+            if (s_Space.ArticulationMassDirty)
+                UpdateArticulationMass();
+            s_Space.ConsumedAnimatedPhysicsStamp = animStampSnapshot;
+            if (anyWork) s_SyncFullRuns++;
+            else s_SyncSkippedRuns++;
             if (!s_StructureDirty)
             {
                 s_Space.LastTransformSyncVersion = transformVerSnapshot;
