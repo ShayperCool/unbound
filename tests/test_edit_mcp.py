@@ -820,7 +820,7 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
             "tool_call",
         ):
             assert eager_tool in compact_set, f"Missing eager tool '{eager_tool}' in compact tools/list"
-        for deferred_tool in ("navmesh_bake", "terrain_create", "prefab_create", "material_create", "build"):
+        for deferred_tool in ("navmesh_bake", "terrain_create", "prefab_create", "material_create", "build", "checkpoint"):
             assert deferred_tool not in compact_set, f"Deferred tool '{deferred_tool}' must not be eagerly listed in compact mode"
         print(f"      Compact tools/list verified: {len(compact_names)} tools, {compact_bytes} bytes.")
 
@@ -844,9 +844,9 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
         directory = client.call_tool("tool_search", {})
         assert directory["mode"] == "directory"
         assert directory["totalUnderlyingTools"] == 148
-        assert directory["totalDomainTools"] == 13
+        assert directory["totalDomainTools"] == 14
         domain_ids = {d["domain"] for d in directory["domains"]}
-        for d in ("session", "settings", "build", "prefab", "navmesh", "terrain", "material", "asset", "physics", "audio", "animator", "sprite_2d", "scriptable_object"):
+        for d in ("session", "settings", "build", "checkpoint", "prefab", "navmesh", "terrain", "material", "asset", "physics", "audio", "animator", "sprite_2d", "scriptable_object"):
             assert d in domain_ids, f"Missing domain '{d}' from tool_search directory"
 
         build_search = client.call_tool("tool_search", {"query": "build"})
@@ -1091,7 +1091,7 @@ def run_e2e(
         full_bytes = len(json.dumps(tools_list, separators=(",", ":")).encode("utf-8"))
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 163, f"Expected 163 tools in --mcp-tools=full mode (148 + 13 domain + 2 meta), got {len(tool_names)}"
+        assert len(tool_names) == 164, f"Expected 164 tools in --mcp-tools=full mode (148 + 14 domain + 2 meta), got {len(tool_names)}"
         if compact_bytes is not None:
             ratio = full_bytes / compact_bytes
             assert ratio >= 8.0, f"Expected >8x compact savings, got compact={compact_bytes}B full={full_bytes}B ({ratio:.2f}x)"
@@ -1100,6 +1100,7 @@ def run_e2e(
             "tool_search",
             "tool_call",
             "settings",
+            "checkpoint",
             "build",
             "prefab",
             "navmesh",
