@@ -9,6 +9,7 @@ using UnityEditor.SceneManagement;
 using UnityEngine.SceneManagement;
 using Xunit;
 using Session = Unbound.Editor.EditorSession;
+using View = Unbound.Editor.EditModeView;
 
 namespace UnityEngine.Tests
 {
@@ -114,6 +115,95 @@ namespace UnityEngine.Tests
             w.Write(path != null);
             if (path != null) Str(w, path);
         });
+
+        [Fact]
+        public unsafe void NavigationPreservesSavedAndUntitledScenesAndBothHistoryStacks()
+        {
+            var (saved, marker) = Dirty("First");
+            Assert.True(EditorSceneManager.SaveScene(saved, "Assets/First.unity"));
+            var (untitled, _) = Dirty("Other");
+            Assert.False(saved.isDirty);
+            Assert.True(untitled.isDirty);
+            var camera = View.EnsureCamera();
+            var position = camera.transform.position;
+            var rotation = camera.transform.rotation;
+            var pivot = View.Pivot;
+            View.CancelInteraction();
+            Undo.ClearForDomainReload();
+            try
+            {
+                Undo.RecordObject(marker.transform, "Move");
+                marker.transform.position = Vector3.right;
+                Undo.FlushUndoRecordObjects();
+                Assert.True(saved.isDirty);
+                Assert.True(EditorSceneManager.SaveScene(saved));
+                Assert.False(saved.isDirty);
+                Assert.True(untitled.isDirty);
+                Undo.IncrementCurrentGroup();
+                Undo.SetCurrentGroupName("Other edit");
+                Undo.PerformUndo();
+                var undo = Undo.UndoRecords;
+                var redo = Undo.RedoRecords;
+                Assert.Equal("Move", undo.Latest);
+                Assert.Equal("Other edit", redo.Latest);
+                int group = Undo.GetCurrentGroup();
+                int cleanRevision = saved.dirtyID, dirtyRevision = untitled.dirtyID;
+                EditorGuiNativeBridge.ReadStatusBytesForTests();
+                Assert.Equal(80, sizeof(EditorGuiNativeBridge.NativeCameraMotion));
+                var frame = new FrameInput { MouseButtons = 2, PointerKnown = 1, FixedStep = 0.033 };
+                long allocations = 0;
+                for (int i = 0; i < 80; i++)
+                {
+                    frame.MouseX = 400 + i;
+                    Input.BeginFrame(&frame);
+                    long before = GC.GetAllocatedBytesForCurrentThread();
+                    View.ProcessInput(&frame);
+                    bool incremental = EditorGuiNativeBridge.TryReadCameraMotion(out var motion);
+                    if (i >= 8) allocations += GC.GetAllocatedBytesForCurrentThread() - before;
+                    Assert.True(incremental);
+                    Assert.Equal(camera.transform.position, motion.Position);
+                    Assert.Equal(camera.transform.rotation, motion.Rotation);
+                    Assert.Equal(View.Pivot, motion.Pivot);
+                }
+                Assert.Equal(0, allocations);
+                Assert.NotEqual(rotation, camera.transform.rotation);
+                Assert.Equal((group, undo, redo), (Undo.GetCurrentGroup(), Undo.UndoRecords, Undo.RedoRecords));
+                Assert.Equal((false, true, cleanRevision, dirtyRevision),
+                    (saved.isDirty, untitled.isDirty, saved.dirtyID, untitled.dirtyID));
+
+                // A clean-to-dirty transition on an inactive scene must refresh the full status.
+                EditorSceneManager.MarkSceneDirty(saved);
+                Assert.False(EditorGuiNativeBridge.TryReadCameraMotion(out _));
+                EditorGuiNativeBridge.ReadStatusBytesForTests();
+                Assert.True(EditorGuiNativeBridge.TryReadCameraMotion(out _));
+                Assert.True(EditorSceneManager.SaveScene(saved));
+                Assert.False(EditorGuiNativeBridge.TryReadCameraMotion(out _));
+                EditorGuiNativeBridge.ReadStatusBytesForTests();
+                Assert.True(SceneManager.SetActiveScene(saved));
+                Assert.False(EditorGuiNativeBridge.TryReadCameraMotion(out _));
+                EditorGuiNativeBridge.ReadStatusBytesForTests();
+                Undo.PerformRedo();
+                Assert.False(EditorGuiNativeBridge.TryReadCameraMotion(out _));
+                EditorGuiNativeBridge.ReadStatusBytesForTests();
+                Undo.PerformUndo();
+                Undo.PerformUndo();
+                Assert.Equal(Vector3.zero, marker.transform.position);
+                Assert.False(EditorGuiNativeBridge.TryReadCameraMotion(out _));
+                Undo.PerformRedo();
+                Assert.Equal(Vector3.right, marker.transform.position);
+                Assert.True(untitled.isDirty);
+            }
+            finally
+            {
+                FrameInput release = default;
+                Input.BeginFrame(&release);
+                View.CancelInteraction();
+                camera.transform.SetPositionAndRotation(position, rotation);
+                View.SyncFromCameraTransform();
+                View.Pivot = pivot;
+                Undo.ClearForDomainReload();
+            }
+        }
 
         [Fact]
         public void UntitledCollision()

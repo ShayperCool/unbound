@@ -484,6 +484,20 @@ pub struct StageBreadcrumb {
     pub is_dirty: bool,
 }
 
+/// Latest Scene view movement. The GUI consumes the typed fields directly. Only a
+/// reader of a complete status snapshot needs them folded into the wire representation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraMotion {
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub euler_angles: [f32; 3],
+    pub pivot: [f32; 3],
+    pub orthographic_size: f32,
+    pub fly_speed: f32,
+    pub marquee_rect: [f32; 4],
+    pub marquee_active: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusSnapshot {
@@ -513,11 +527,15 @@ pub struct StatusSnapshot {
     pub virtual_clock_start: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_clock_utc: Option<String>,
+    #[serde(skip)]
+    pub virtual_clock_utc_ticks: Option<i64>,
     pub compile: CompileState,
     pub console: ConsoleCounts,
     pub open_scenes: serde_json::Value,
     pub undo: serde_json::Value,
     pub editor_camera: serde_json::Value,
+    #[serde(skip)]
+    pub camera_motion: Option<CameraMotion>,
     pub selected_ids: Vec<String>,
     pub active_selection_id: Option<String>,
     pub editor_tool: String,
@@ -561,11 +579,13 @@ impl Default for StatusSnapshot {
             virtual_wall_clock: false,
             virtual_clock_start: None,
             virtual_clock_utc: None,
+            virtual_clock_utc_ticks: None,
             compile: CompileState::default(),
             console: ConsoleCounts::default(),
             open_scenes: serde_json::Value::Array(Vec::new()),
             undo: serde_json::Value::Null,
             editor_camera: serde_json::Value::Null,
+            camera_motion: None,
             selected_ids: Vec::new(),
             active_selection_id: None,
             editor_tool: "move".to_string(),
@@ -586,6 +606,7 @@ impl Default for StatusSnapshot {
 pub struct SharedState {
     snapshot: RwLock<StatusSnapshot>,
     snapshot_revision: AtomicU64,
+    camera_revision: AtomicU64,
     console: Mutex<ConsoleBuffer>,
     shutdown_requested: AtomicBool,
     phase_lock: Mutex<SessionPhase>,
@@ -608,6 +629,7 @@ impl SharedState {
         Self {
             snapshot: RwLock::new(snapshot),
             snapshot_revision: AtomicU64::new(1),
+            camera_revision: AtomicU64::new(0),
             console: Mutex::new(ConsoleBuffer::default()),
             shutdown_requested: AtomicBool::new(false),
             phase_lock: Mutex::new(initial_phase),
@@ -615,7 +637,7 @@ impl SharedState {
         }
     }
 
-    /// Monotonic revision incremented on every status snapshot mutation (`set_phase` /
+    /// Monotonic revision incremented on non-camera status mutations (`set_phase` /
     /// `update_snapshot`), allowing callers to skip cloning [`StatusSnapshot`] when unchanged.
     pub fn snapshot_revision(&self) -> u64 {
         self.snapshot_revision.load(Ordering::Acquire)
@@ -679,6 +701,32 @@ impl SharedState {
         }
     }
 
+    /// Publishing navigation does not invalidate the GUI's full status snapshot.
+    pub fn publish_camera_motion(
+        &self,
+        motion: CameraMotion,
+        gpu_frames: u64,
+        utc_ticks: Option<i64>,
+    ) {
+        let mut snap = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+        snap.camera_motion = Some(motion);
+        snap.gpu_frames_rendered = gpu_frames;
+        snap.virtual_clock_utc_ticks = utc_ticks;
+        self.camera_revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn camera_motion_since(&self, revision: &mut u64) -> Option<CameraMotion> {
+        let current = self.camera_revision.load(Ordering::Acquire);
+        if *revision == current {
+            return None;
+        }
+        *revision = current;
+        self.snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .camera_motion
+    }
+
     pub fn snapshot(&self) -> StatusSnapshot {
         let mut snap = self
             .snapshot
@@ -686,6 +734,20 @@ impl SharedState {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         snap.console = self.console_counts();
+        if let Some(ticks) = snap.virtual_clock_utc_ticks.take() {
+            snap.virtual_clock_utc = Some(crate::format_utc_ticks_iso8601(ticks));
+        }
+        if let Some(camera) = snap.camera_motion.take() {
+            let out = &mut snap.editor_camera;
+            out["position"] = camera.position.into();
+            out["rotation"] = camera.rotation.into();
+            out["eulerAngles"] = camera.euler_angles.into();
+            out["pivot"] = camera.pivot.into();
+            out["orthographicSize"] = camera.orthographic_size.into();
+            out["flySpeed"] = camera.fly_speed.into();
+            out["marqueeRect"] = camera.marquee_rect.into();
+            out["marqueeActive"] = camera.marquee_active.into();
+        }
         snap
     }
 

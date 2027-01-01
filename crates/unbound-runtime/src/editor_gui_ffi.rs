@@ -751,6 +751,20 @@ pub struct NativeStageBreadcrumb {
     pub is_dirty: bool,
 }
 
+/// Stack-only navigation update from EditorGuiNativeBridge.NativeCameraMotion.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeCameraMotion {
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub euler_angles: [f32; 3],
+    pub pivot: [f32; 3],
+    pub orthographic_size: f32,
+    pub fly_speed: f32,
+    pub marquee_rect: [f32; 4],
+    pub marquee_active: i32,
+}
+
 /// Decoded binary editor status snapshot returned by `EditorGuiNativeBridge.ReadStatus` (`"UBS1"`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NativeStatusSnapshot {
@@ -1091,6 +1105,7 @@ pub struct EditorGuiFfi {
     dispatch_custom_window_events: DispatchWindowEventsFn,
     read_runtime_stats: ReadRuntimeStatsFn,
     read_status: ReadBuf0Fn,
+    read_camera_motion: unsafe extern "system" fn(*mut NativeCameraMotion) -> i32,
     execute_gui_op: DispatchEventsFn,
     capture_checkpoint: CaptureCheckpointFn,
     restore_checkpoint: RestoreCheckpointFn,
@@ -1120,6 +1135,7 @@ impl EditorGuiFfi {
                     .function(BRIDGE_TYPE, "DispatchCustomWindowEvents")?,
                 read_runtime_stats: runtime.function(BRIDGE_TYPE, "ReadRuntimeStats")?,
                 read_status: runtime.function(BRIDGE_TYPE, "ReadStatus")?,
+                read_camera_motion: runtime.function(BRIDGE_TYPE, "ReadCameraMotion")?,
                 execute_gui_op: runtime.function(BRIDGE_TYPE, "ExecuteGuiOp")?,
                 capture_checkpoint: runtime.function(BRIDGE_TYPE, "CapturePlayModeCheckpoint")?,
                 restore_checkpoint: runtime.function(BRIDGE_TYPE, "RestorePlayModeCheckpoint")?,
@@ -1438,6 +1454,12 @@ impl EditorGuiFfi {
             bail!("EditorGuiNativeBridge.ReadRuntimeStats returned {rc}");
         }
         Ok(stats)
+    }
+
+    /// None requests the normal status refresh when non-camera state also changed.
+    pub fn read_camera_motion(&self) -> Option<NativeCameraMotion> {
+        let mut motion = NativeCameraMotion::default();
+        (unsafe { (self.read_camera_motion)(&mut motion) } == 0).then_some(motion)
     }
 
     pub fn read_status(&self) -> Result<NativeStatusSnapshot> {

@@ -285,6 +285,18 @@ impl EditorApp {
             self.state.status = snap;
         }
 
+        if let Some(motion) = self
+            .bridge
+            .shared()
+            .camera_motion_since(&mut self.last_camera_rev)
+        {
+            self.state.scene_cam_pos = motion.position;
+            self.state.scene_cam_euler = motion.euler_angles;
+            self.state.scene_cam_pivot = motion.pivot;
+            self.state.scene_fly_speed = motion.fly_speed;
+            self.state.scene_marquee_rect = motion.marquee_active.then_some(motion.marquee_rect);
+        }
+
         // 2. Sync Console directly from SharedState (zero JSON, exact monotonic seq checks for
         //    Error Pause, and avoid cloning 2000 entries when the Console tab is hidden).
         let latest_seq = self.bridge.shared().latest_console_seq();

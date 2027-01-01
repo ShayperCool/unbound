@@ -653,3 +653,38 @@ fn mcp_transform_set_parses_and_encodes_same_binary_op_as_gui() {
         "invalid_argument"
     );
 }
+
+#[test]
+fn camera_motion_matches_binary_status_finite_values_and_layout() {
+    use unbound_runtime::editor_gui_ffi::NativeCameraMotion;
+
+    assert_eq!(size_of::<NativeCameraMotion>(), 80);
+    assert_eq!(std::mem::offset_of!(NativeCameraMotion, marquee_active), 76);
+    let motion = super::session::camera_motion(NativeCameraMotion {
+        position: [1., f32::NAN, 3.],
+        rotation: [0., 0., 0., 1.],
+        euler_angles: [0., 10., 20.],
+        pivot: [1., 2., f32::NEG_INFINITY],
+        orthographic_size: 4.,
+        fly_speed: f32::INFINITY,
+        marquee_rect: [0., 0., 0.25, 0.5],
+        marquee_active: 1,
+    });
+    let shared = SharedState::new();
+    shared.publish_camera_motion(motion, 41, Some(unbound_mcp::DOTNET_UNIX_EPOCH_TICKS));
+    let snapshot = shared.snapshot();
+    assert_eq!(snapshot.gpu_frames_rendered, 41);
+    assert_eq!(
+        snapshot.virtual_clock_utc.as_deref(),
+        Some("1970-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        snapshot.editor_camera,
+        serde_json::json!({
+            "position": [1., 0., 3.], "rotation": [0., 0., 0., 1.],
+            "eulerAngles": [0., 10., 20.], "pivot": [1., 2., 0.],
+            "orthographicSize": 4., "flySpeed": 0.,
+            "marqueeRect": [0., 0., 0.25, 0.5], "marqueeActive": true
+        })
+    );
+}

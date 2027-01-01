@@ -125,10 +125,7 @@ impl EditSession {
         let virtual_clock_start = self
             .virtual_clock_start_ticks
             .map(unbound_mcp::format_utc_ticks_iso8601);
-        let virtual_clock_utc = self
-            .game
-            .virtual_wall_clock_utc_ticks()
-            .map(unbound_mcp::format_utc_ticks_iso8601);
+        let virtual_clock_utc_ticks = self.game.virtual_wall_clock_utc_ticks();
         self.mcp.shared().update_snapshot(|snap| {
             snap.render_mode = render_mode;
             snap.fixed_fps = fixed_fps;
@@ -137,7 +134,7 @@ impl EditSession {
             snap.gpu_frames_rendered = gpu_frames_rendered;
             snap.virtual_wall_clock = virtual_wall_clock;
             snap.virtual_clock_start = virtual_clock_start;
-            snap.virtual_clock_utc = virtual_clock_utc;
+            snap.virtual_clock_utc_ticks = virtual_clock_utc_ticks;
         });
     }
 
@@ -652,6 +649,24 @@ impl EditSession {
         }
     }
 
+    fn sync_navigation(&mut self) {
+        let Some(motion) = self
+            .game
+            .editor_gui_ffi()
+            .ok()
+            .and_then(|ffi| ffi.read_camera_motion())
+        else {
+            // A pick, gizmo drag, shortcut or scene transition also changed the status.
+            self.sync_status_from_managed();
+            return;
+        };
+        self.mcp.shared().publish_camera_motion(
+            camera_motion(motion),
+            self.game.gpu_submitted_frames(),
+            self.game.virtual_wall_clock_utc_ticks(),
+        );
+    }
+
     pub(super) fn sync_status_from_managed(&mut self) {
         let Ok(ffi) = self.game.editor_gui_ffi() else {
             return;
@@ -677,6 +692,7 @@ impl EditSession {
             snap.open_scenes = status.open_scenes;
             snap.undo = status.undo;
             snap.editor_camera = status.editor_camera;
+            snap.camera_motion = None;
             snap.selected_ids = status.selected_ids;
             snap.active_selection_id = status.active_selection_id;
             snap.editor_tool = status.editor_tool;
@@ -708,11 +724,25 @@ impl EditSession {
             snap.virtual_clock_start = self
                 .virtual_clock_start_ticks
                 .map(unbound_mcp::format_utc_ticks_iso8601);
-            snap.virtual_clock_utc = self
-                .game
-                .virtual_wall_clock_utc_ticks()
-                .map(unbound_mcp::format_utc_ticks_iso8601);
+            snap.virtual_clock_utc_ticks = self.game.virtual_wall_clock_utc_ticks();
         });
+    }
+}
+
+pub(super) fn camera_motion(
+    motion: unbound_runtime::editor_gui_ffi::NativeCameraMotion,
+) -> unbound_mcp::state::CameraMotion {
+    // Match SafeFinite on the complete binary status path.
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    unbound_mcp::state::CameraMotion {
+        position: motion.position.map(finite),
+        rotation: motion.rotation.map(finite),
+        euler_angles: motion.euler_angles.map(finite),
+        pivot: motion.pivot.map(finite),
+        orthographic_size: finite(motion.orthographic_size),
+        fly_speed: finite(motion.fly_speed),
+        marquee_rect: motion.marquee_rect.map(finite),
+        marquee_active: motion.marquee_active != 0,
     }
 }
 
@@ -766,7 +796,7 @@ impl unbound_app::FrameDriver for EditSession {
                     && self.last_edit_interaction_sync.elapsed() >= Duration::from_millis(33))
             {
                 self.last_edit_interaction_sync = Instant::now();
-                self.sync_status_from_managed();
+                self.sync_navigation();
                 if released && let Some(bridge) = self.gui_bridge.as_ref() {
                     bridge.bump_inspector_revision();
                 }

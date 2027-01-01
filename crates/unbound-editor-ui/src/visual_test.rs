@@ -5506,3 +5506,60 @@ fn inspector_noir_skinned_and_material() {
         output.textures_delta.clear();
     }
 }
+
+#[test]
+fn navigation_reuses_full_status_until_a_scene_change() {
+    use unbound_mcp::state::CameraMotion;
+
+    let mut app = fixture();
+    let shared = app.bridge.shared().clone();
+    for depth in [0, 1, 100, 1000, 10000] {
+        shared.update_snapshot(|snap| {
+            snap.camera_motion = None;
+            snap.editor_camera = json!({"showGrid": true, "position": [0., 0., 0.]});
+            snap.undo = json!({"undoCount": depth, "redoCount": 2});
+            snap.open_scenes = json!([{"isDirty": false}, {"isDirty": true}]);
+        });
+        app.sync_shared_and_responses(false);
+        let baseline = shared.snapshot_revision();
+        let inspector = app.bridge.inspector_revision();
+        for step in 1..=64 {
+            let camera = CameraMotion {
+                position: [step as f32, 1., 2.],
+                euler_angles: [30., 0., 0.],
+                pivot: [1., 2., 3.],
+                fly_speed: 4.,
+                marquee_active: step % 2 == 0,
+                marquee_rect: [0.1, 0.2, 0.3, 0.4],
+                ..Default::default()
+            };
+            shared.publish_camera_motion(camera, step, None);
+            app.sync_shared_and_responses(false);
+            assert_eq!(app.state.scene_cam_pos, camera.position);
+            assert_eq!(app.state.scene_cam_euler, camera.euler_angles);
+            assert_eq!(app.state.scene_cam_pivot, camera.pivot);
+            assert_eq!(app.state.scene_fly_speed, camera.fly_speed);
+            assert_eq!(
+                app.state.scene_marquee_rect,
+                camera.marquee_active.then_some(camera.marquee_rect)
+            );
+        }
+        assert_eq!(shared.snapshot_revision(), baseline);
+        assert_eq!(app.last_status_snapshot_rev, baseline);
+        assert_eq!(app.bridge.inspector_revision(), inspector);
+        let current = shared.snapshot();
+        assert_eq!(current.undo, json!({"undoCount": depth, "redoCount": 2}));
+        assert_eq!(current.open_scenes, app.state.status.open_scenes);
+        assert_eq!(current.editor_camera["position"][0], 64.);
+        assert_eq!(current.editor_camera["showGrid"], true);
+    }
+    // A pending update from the previous scene cannot overwrite the new camera.
+    shared.publish_camera_motion(CameraMotion::default(), 65, None);
+    shared.update_snapshot(|snap| {
+        snap.session_generation += 1;
+        snap.camera_motion = None;
+        snap.editor_camera = json!({"position": [5., 6., 7.]});
+    });
+    app.sync_shared_and_responses(false);
+    assert_eq!(app.state.scene_cam_pos, [5., 6., 7.]);
+}

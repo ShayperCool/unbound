@@ -2784,11 +2784,16 @@ public static unsafe partial class EditorGuiNativeBridge
         *outLen = 0;
         try
         {
+            s_NavigationContext = null;
+            s_StatusScenes.Clear();
+            s_StatusStages.Clear();
+            s_StatusSelection.Clear();
             var scenesList = new List<BinVal>();
             var activeScene = SceneRegistry.Active;
             foreach (var s in SceneRegistry.Loaded)
             {
                 if (s == null || SceneRegistry.IsDontDestroyOnLoad(s)) continue;
+                s_StatusScenes.Add(new SceneStatus(s));
                 scenesList.Add(BinVal.Obj(new Dictionary<string, BinVal>
                 {
                     ["handle"] = BinVal.I64(s.Handle.Value),
@@ -2802,25 +2807,28 @@ public static unsafe partial class EditorGuiNativeBridge
                 }));
             }
 
-            var undo = Undo.UndoRecords;
-            var redo = Undo.RedoRecords;
+            var camera = EditModeView.EnsureCamera();
+            var context = new NavigationContext(camera);
+            var undo = context.UndoSummary;
+            var redo = context.RedoSummary;
             var undoVal = BinVal.Obj(new Dictionary<string, BinVal>
             {
-                ["canUndo"] = BinVal.Bool(Undo.HasUndo()),
-                ["canRedo"] = BinVal.Bool(Undo.HasRedo()),
-                ["currentGroup"] = BinVal.I64(Undo.GetCurrentGroup()),
+                ["canUndo"] = BinVal.Bool(context.CanUndo),
+                ["canRedo"] = BinVal.Bool(context.CanRedo),
+                ["currentGroup"] = BinVal.I64(context.Group),
                 ["undoCount"] = BinVal.I64(undo.Count),
                 ["redoCount"] = BinVal.I64(redo.Count),
                 ["latestUndo"] = BinVal.Str(undo.Latest),
                 ["latestRedo"] = BinVal.Str(redo.Latest),
             });
 
-            var camVal = BuildEditorCameraBinVal();
+            var camVal = BuildEditorCameraBinVal(context, new NativeCameraMotion(camera));
 
             var selectedIds = new List<string>();
             var rawSel = Selection.CurrentIdsSpan;
             for (int i = 0; i < rawSel.Length; i++)
             {
+                s_StatusSelection.Add(rawSel[i]);
                 if (ObjectRegistry.FindById(rawSel[i]) is GameObject selGo && !selGo.m_Destroyed)
                     selectedIds.Add(MakeObjectHandle(selGo));
             }
@@ -2831,12 +2839,12 @@ public static unsafe partial class EditorGuiNativeBridge
             using (var w = new BinaryWriter(s_Scratch, Encoding.UTF8, leaveOpen: true))
             {
                 w.Write(MagicStatus);
-                WriteUtf8(w, CurrentPhaseString());
+                WriteUtf8(w, context.Phase);
                 byte flags = 0;
                 if (EditorSession.IsPlaying || EditorSession.PlayRestorePending) flags |= 1;
                 if (EditorApplication.isPaused || EditorSession.PlayRestorePending) flags |= 2;
                 w.Write(flags);
-                w.Write((ulong)EditorSession.SessionGeneration);
+                w.Write((ulong)context.Generation);
                 WriteBinVal(w, BinVal.Arr(scenesList));
                 WriteBinVal(w, undoVal);
                 WriteBinVal(w, camVal);
@@ -2844,8 +2852,8 @@ public static unsafe partial class EditorGuiNativeBridge
                 for (int i = 0; i < selectedIds.Count; i++)
                     WriteUtf8(w, selectedIds[i]);
                 WriteUtf8(w, activeHandle);
-                WriteUtf8(w, EditModeView.CurrentToolName());
-                WriteUtf8(w, EditModeView.CurrentPivotSpaceName());
+                WriteUtf8(w, context.Tool);
+                WriteUtf8(w, context.Space);
                 var snm = StageNavigationManager.instance;
                 var activePreview = !EditorSession.IsPlaying ? ActivePreviewStage : null;
                 if (activePreview != null && !string.IsNullOrEmpty(activePreview.assetPath))
@@ -2858,22 +2866,23 @@ public static unsafe partial class EditorGuiNativeBridge
                         if (ps.hasUnsavedChanges) prefabStageFlags |= 2;
                         if (ps.mode == PrefabStage.Mode.InContext) prefabStageFlags |= 4;
                     }
-                    if (snm.autoSave) prefabStageFlags |= 8;
+                    if (context.AutoSave) prefabStageFlags |= 8;
                     w.Write(prefabStageFlags);
                 }
                 else
                 {
                     WriteUtf8(w, "");
                     byte prefabStageFlags = 0;
-                    if (snm.autoSave) prefabStageFlags |= 8;
+                    if (context.AutoSave) prefabStageFlags |= 8;
                     w.Write(prefabStageFlags);
                 }
-                w.Write((byte)snm.contextRenderMode);
+                w.Write((byte)context.ContextMode);
                 var history = snm.stageHistory;
                 w.Write((uint)history.Count);
                 for (int i = 0; i < history.Count; i++)
                 {
                     var st = history[i];
+                    s_StatusStages.Add(new StageStatus(st));
                     string stPath = st?.assetPath ?? "";
                     string stName;
                     byte stFlags = 0;
@@ -2903,6 +2912,7 @@ public static unsafe partial class EditorGuiNativeBridge
                 w.Flush();
             }
             ExportBuffer(s_Scratch, outPtr, outLen);
+            s_NavigationContext = context;
             return 0;
         }
         catch (Exception e)
