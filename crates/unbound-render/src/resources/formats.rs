@@ -836,6 +836,8 @@ pub enum FormatFallback {
     Unknown(String),
     /// A format this device cannot keep for the texture's use.
     Unsupported(String),
+    /// A compressed format transcoded to another hardware compressed format on this device.
+    Transcoded(String),
 }
 
 /// The format a packet's texture is stored in and its bytes per texel on the GPU.
@@ -948,7 +950,9 @@ pub fn texture_storage(t: &owned::Texture, samples: u32, caps: &NormFormatCaps) 
 /// Logs a texture's format fallback, once per code and reason.
 pub(super) fn report_fallback(code: i32, fallback: &FormatFallback) {
     static REPORTED: Mutex<BTreeSet<(i32, String)>> = Mutex::new(BTreeSet::new());
-    let (FormatFallback::Unknown(why) | FormatFallback::Unsupported(why)) = fallback;
+    let (FormatFallback::Unknown(why)
+    | FormatFallback::Unsupported(why)
+    | FormatFallback::Transcoded(why)) = fallback;
     if !REPORTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -960,6 +964,9 @@ pub(super) fn report_fallback(code: i32, fallback: &FormatFallback) {
         FormatFallback::Unknown(why) => tracing::error!(
             "texture upload rejected ({why}): the texture is made as linear RGBA8 instead"
         ),
+        FormatFallback::Transcoded(why) => {
+            tracing::info!("Unbound: compressed texture transcoded (format code {code}): {why}");
+        }
         FormatFallback::Unsupported(why) if texture_format::astc_unity(code).is_some() => {
             tracing::warn!(
                 "Unbound: ASTC texture decoded to {}: {why}",
