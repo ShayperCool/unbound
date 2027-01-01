@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Threading;
@@ -68,6 +69,8 @@ namespace UnityEngine.Networking
         bool m_PreparedFormRewritten;
         string m_PreparedFormWarning;
         string m_OpenLogMessage;
+        List<(string File, List<YDocument> Docs)> m_PreparedHeaders;
+        string m_PreparedHeadersError;
 
         public DownloadHandlerAssetBundle(string url, uint crc)
         {
@@ -192,6 +195,28 @@ namespace UnityEngine.Networking
             var opened = OpenNative(requestJson, out _, offMainThread: true);
             if (opened == null) return;
 
+            List<(string File, List<YDocument> Docs)> preparedHeaders = null;
+            string preparedHeadersError = null;
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                ulong nativeId = opened.Value.GetProperty("id").GetUInt64();
+                var files = new List<string>();
+                foreach (var f in opened.Value.GetProperty("files").EnumerateArray())
+                    if (f.GetProperty("serialized").GetBoolean())
+                        files.Add(f.GetProperty("path").GetString());
+                preparedHeaders = AssetBundle.ReadHeaderDocumentsOffMainThread(nativeId, files, token);
+            }
+            catch (OperationCanceledException)
+            {
+                CloseNativeHandle(opened.Value);
+                throw;
+            }
+            catch (Exception e)
+            {
+                preparedHeadersError = e.Message;
+            }
+
             string formPath = null;
             long formRequired = 0;
             bool formRewritten = false;
@@ -233,6 +258,8 @@ namespace UnityEngine.Networking
                 else
                 {
                     m_Opened = opened;
+                    m_PreparedHeaders = preparedHeaders;
+                    m_PreparedHeadersError = preparedHeadersError;
                     m_PreparedFormPath = formPath;
                     m_PreparedFormRequired = formRequired;
                     m_PreparedFormRewritten = formRewritten;
@@ -290,6 +317,8 @@ namespace UnityEngine.Networking
             {
                 opened = m_Opened;
                 m_Opened = null;
+                m_PreparedHeaders = null;
+                m_PreparedHeadersError = null;
                 formPath = m_PreparedFormPath;
                 m_PreparedFormPath = null;
             }
@@ -549,7 +578,11 @@ namespace UnityEngine.Networking
             if (m_Opened is not { } opened) return null;
             long stageStart = StageProfile.BeginTimestamp();
             m_Opened = null;
-            m_AssetBundle = AssetBundle.FromOpened(opened, m_Url, out var error);
+            var preparedHeaders = m_PreparedHeaders;
+            var preparedHeadersError = m_PreparedHeadersError;
+            m_PreparedHeaders = null;
+            m_PreparedHeadersError = null;
+            m_AssetBundle = AssetBundle.FromOpened(opened, m_Url, out var error, preparedHeaders, preparedHeadersError);
             if (m_AssetBundle != null && m_Version != null)
             {
                 m_AssetBundle.m_CacheVersion = m_Version;
@@ -581,6 +614,8 @@ namespace UnityEngine.Networking
                 m_Stream.Dispose();
                 opened = m_Opened;
                 m_Opened = null;
+                m_PreparedHeaders = null;
+                m_PreparedHeadersError = null;
                 formPath = m_PreparedFormPath;
                 m_PreparedFormPath = null;
             }

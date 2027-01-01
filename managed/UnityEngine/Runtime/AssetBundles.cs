@@ -53,7 +53,9 @@ namespace UnityEngine
                 s_PendingFileLoads.Clear();
             }
             for (int i = 0; i < pending.Length; i++) pending[i].Discard();
-            foreach (var bundle in s_Loaded.ToArray()) bundle.Unload(unloadAllObjects);
+            var loaded = s_Loaded.ToArray();
+            for (int i = 0; i < loaded.Length; i++) loaded[i].UnloadInternal(unloadAllObjects, reclaimNative: false);
+            if (unloadAllObjects && loaded.Length > 0) ReclaimAfterUnload();
         }
 
         // ------------------------------------------------------------ loading
@@ -444,27 +446,10 @@ namespace UnityEngine
                 return new PreparedFileLoad { AndroidDirect = androidDirect, OpenError = e.Message };
             }
 
-            var fileSet = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
-            var headerDocs = new List<(string File, List<YDocument> Docs)>();
+            List<(string File, List<YDocument> Docs)> headerDocs;
             try
             {
-                foreach (var file in files)
-                {
-                    bool isScene = !file.EndsWith(".sharedAssets", StringComparison.OrdinalIgnoreCase)
-                        && (file.StartsWith("BuildPlayer-", StringComparison.Ordinal)
-                            || fileSet.Contains(file + ".sharedAssets"));
-                    if (isScene) continue;
-                    List<YDocument> docs;
-                    try
-                    {
-                        docs = Native.LoadDocuments($"bundle:header:{id}/{file}");
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        docs = Native.LoadDocuments($"bundle:{id}/{file}");
-                    }
-                    headerDocs.Add((file, docs));
-                }
+                headerDocs = ReadHeaderDocumentsOffMainThread(id, files);
             }
             catch (Exception e)
             {
@@ -479,6 +464,32 @@ namespace UnityEngine
                 Files = files,
                 HeaderDocs = headerDocs,
             };
+        }
+
+        internal static List<(string File, List<YDocument> Docs)> ReadHeaderDocumentsOffMainThread(
+            ulong id, List<string> files, System.Threading.CancellationToken token = default)
+        {
+            var fileSet = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
+            var headerDocs = new List<(string File, List<YDocument> Docs)>();
+            foreach (var file in files)
+            {
+                token.ThrowIfCancellationRequested();
+                bool isScene = !file.EndsWith(".sharedAssets", StringComparison.OrdinalIgnoreCase)
+                    && (file.StartsWith("BuildPlayer-", StringComparison.Ordinal)
+                        || fileSet.Contains(file + ".sharedAssets"));
+                if (isScene) continue;
+                List<YDocument> docs;
+                try
+                {
+                    docs = Native.LoadDocuments($"bundle:header:{id}/{file}");
+                }
+                catch (InvalidOperationException)
+                {
+                    docs = Native.LoadDocuments($"bundle:{id}/{file}");
+                }
+                headerDocs.Add((file, docs));
+            }
+            return headerDocs;
         }
 
         static AssetBundle FinalizePreparedFileLoadOnMainThread(PreparedFileLoad prepared, string path)
@@ -623,7 +634,8 @@ namespace UnityEngine
         /// answer). Null, with the reason logged and given in <paramref name="error"/>, when
         /// another bundle of the same files is loaded or its contents do not read; the archive is
         /// closed then.</summary>
-        internal static AssetBundle FromOpened(JsonElement info, string description, out string error)
+        internal static AssetBundle FromOpened(JsonElement info, string description, out string error,
+            List<(string File, List<YDocument> Docs)> preparedHeaders = null, string preparedHeadersError = null)
         {
             error = null;
             ulong id = info.GetProperty("id").GetUInt64();
@@ -639,13 +651,21 @@ namespace UnityEngine
                     Debug.LogError(error);
                     return null;
                 }
+            if (preparedHeadersError != null)
+            {
+                Native.Call("bundle-close", $"{{\"id\":{id}}}");
+                error = $"Failed to read the AssetBundle '{description}': {preparedHeadersError}";
+                Debug.LogError(error);
+                return null;
+            }
             AssetBundle bundle;
             using (Compat.SceneFileInstanceIdsMeasured ? ObjectRegistry.AsAssets() : default)
                 bundle = new AssetBundle { m_NativeId = id, IsPersistentAsset = Compat.SceneFileInstanceIdsMeasured };
             bundle.m_Files.AddRange(files);
             try
             {
-                bundle.ReadContents();
+                if (preparedHeaders != null) bundle.ApplyHeaderDocuments(preparedHeaders);
+                else bundle.ReadContents();
             }
             catch (Exception e)
             {
@@ -1118,7 +1138,10 @@ namespace UnityEngine
 
         // ------------------------------------------------------------ unloading
 
-        public void Unload(bool unloadAllLoadedObjects)
+        public void Unload(bool unloadAllLoadedObjects) =>
+            UnloadInternal(unloadAllLoadedObjects, reclaimNative: true);
+
+        void UnloadInternal(bool unloadAllLoadedObjects, bool reclaimNative)
         {
             if (m_NativeId == 0 || m_DrainingRequests) return;
             MainThreadCheck.Check("Unload");
@@ -1145,6 +1168,14 @@ namespace UnityEngine
             catch (Exception) { }
             m_NativeId = 0;
             DestroyImmediate(this, allowDestroyingAssets: true);
+            if (unloadAllLoadedObjects && reclaimNative) ReclaimAfterUnload();
+        }
+
+        static void ReclaimAfterUnload()
+        {
+            CookedMeshCache.PurgeDeadEntries();
+            GpuHandleLease.DrainPendingReleases(flushStream: true);
+            ObjectRegistry.Compact();
         }
 
         public AssetBundleUnloadOperation UnloadAsync(bool unloadAllLoadedObjects)
@@ -1391,6 +1422,23 @@ namespace Unbound.Runtime
         /// parsed again when asked for.</summary>
         static readonly Dictionary<(UnityEngine.AssetBundle, string), WeakReference<List<YDocument>>> s_Documents = new Dictionary<(UnityEngine.AssetBundle, string), WeakReference<List<YDocument>>>();
         static bool s_AnyBundleOpened;
+        const double DefaultSlowLoadWarnMs = 500.0;
+        internal static readonly long DefaultSlowLoadWarnTicks = (long)(System.Diagnostics.Stopwatch.Frequency * (DefaultSlowLoadWarnMs / 1000.0));
+        internal static long SlowLoadWarnThresholdTicks = DefaultSlowLoadWarnTicks;
+        static readonly double s_TicksToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+        internal static bool IsFullyLoaded(string guid) =>
+            guid != null && s_Files.TryGetValue(guid, out var entry) && entry.FullyLoaded;
+
+        static void WarnSlowLoad(Entry entry, string mode, int docCount, long nativeTicks, long buildTicks, long totalTicks)
+        {
+            string name = !string.IsNullOrEmpty(entry.Bundle?.m_Name) ? entry.Bundle.m_Name : entry.File;
+            double totalMs = totalTicks * s_TicksToMs;
+            double nativeMs = nativeTicks * s_TicksToMs;
+            double buildMs = buildTicks * s_TicksToMs;
+            UnityEngine.Debug.LogWarning(
+                $"Unbound: slow AssetBundle load '{name}' (mode={mode}, docs={docCount}, totalMs={totalMs:F1}, nativeMs={nativeMs:F1}, buildMs={buildMs:F1})");
+        }
 
         internal static int TrackedOrphanCount
         {
@@ -1634,8 +1682,21 @@ namespace Unbound.Runtime
                 return false;
             var missing = MissingIds(entry, ids);
             if (missing.Count == 0) return true;
+            long startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            long nativeTicks = 0;
             List<YDocument> docs;
-            try { docs = prepared ?? Native.LoadDocuments(DocumentKey(entry, missing, "closure")); }
+            try
+            {
+                if (prepared != null)
+                {
+                    docs = prepared;
+                }
+                else
+                {
+                    docs = Native.LoadDocuments(DocumentKey(entry, missing, "closure"));
+                    nativeTicks = System.Diagnostics.Stopwatch.GetTimestamp() - startTicks;
+                }
+            }
             catch (InvalidOperationException)
             {
                 entry.ClosureUnsupported = true;
@@ -1645,24 +1706,33 @@ namespace Unbound.Runtime
             {
                 var nonObj = entry.NonObjectIds ??= new HashSet<long>();
                 for (int i = 0; i < missing.Count; i++) nonObj.Add(missing[i]);
+                long emptyTotal = System.Diagnostics.Stopwatch.GetTimestamp() - startTicks;
+                if (emptyTotal >= SlowLoadWarnThresholdTicks)
+                    WarnSlowLoad(entry, "closure", 0, nativeTicks, 0, emptyTotal);
                 return true;
             }
-            if (entry.Loaded != null && entry.Loaded.Objects.Count > 0)
+            var existingObjs = entry.Loaded?.Objects;
+            var nonObjIds = entry.NonObjectIds;
+            if ((existingObjs != null && existingObjs.Count > 0) || (nonObjIds != null && nonObjIds.Count > 0))
             {
                 var filtered = new List<YDocument>(docs.Count);
                 for (int i = 0; i < docs.Count; i++)
-                    if (!entry.Loaded.Objects.ContainsKey(docs[i].FileId))
+                {
+                    long fid = docs[i].FileId;
+                    if ((existingObjs == null || !existingObjs.ContainsKey(fid))
+                        && (nonObjIds == null || !nonObjIds.Contains(fid)))
                         filtered.Add(docs[i]);
+                }
                 docs = filtered;
             }
+            long buildTicks = 0;
             if (docs.Count > 0)
             {
                 // ObjectGraphBuilder attaches components within this batch's GameObject set and
                 // builds Transform hierarchies against targetFile (entry.Loaded + newly built docs).
-                // Require self-containment within this batch for GameObject <-> Component ownership,
-                // while allowing Transform parent/child links to resolve against already-loaded
-                // objects in entry.Loaded.Objects without triggering a full-bundle fallback.
-                var existingObjs = entry.Loaded?.Objects;
+                // Allow references to already-loaded objects in entry.Loaded.Objects or known
+                // non-object IDs (header docs, missing/stripped scripts) without falling back to
+                // full-bundle decoding.
                 var presentIds = new HashSet<long>(docs.Count);
                 bool hasVfx = false;
                 for (int i = 0; i < docs.Count; i++)
@@ -1678,32 +1748,43 @@ namespace Unbound.Runtime
                         foreach (var compRef in ObjectGraphBuilder.ComponentReferences(doc.Body))
                         {
                             if (!compRef.IsLocal || compRef.FileId == 0) continue;
-                            if (!presentIds.Contains(compRef.FileId)) return false;
+                            if (!presentIds.Contains(compRef.FileId)
+                                && (existingObjs == null || !existingObjs.ContainsKey(compRef.FileId))
+                                && (nonObjIds == null || !nonObjIds.Contains(compRef.FileId)))
+                                return false;
                         }
                         continue;
                     }
                     var owner = doc.Body.Ref("m_GameObject");
                     if (!owner.IsNull)
                     {
-                        if (!owner.IsLocal || !presentIds.Contains(owner.FileId)) return false;
+                        if (!owner.IsLocal
+                            || (!presentIds.Contains(owner.FileId)
+                                && (existingObjs == null || !existingObjs.ContainsKey(owner.FileId))
+                                && (nonObjIds == null || !nonObjIds.Contains(owner.FileId))))
+                            return false;
                     }
                     if (doc.ClassId == EngineTypes.TransformId || doc.ClassId == EngineTypes.RectTransformId)
                     {
                         var father = ObjectGraphBuilder.ParentOf(doc.Body);
                         if (!father.IsNull && father.IsLocal
                             && !presentIds.Contains(father.FileId)
-                            && (existingObjs == null || !existingObjs.ContainsKey(father.FileId)))
+                            && (existingObjs == null || !existingObjs.ContainsKey(father.FileId))
+                            && (nonObjIds == null || !nonObjIds.Contains(father.FileId)))
                             return false;
                         foreach (var childRef in ObjectGraphBuilder.ChildReferences(doc.Body))
                         {
                             if (!childRef.IsNull && childRef.IsLocal
                                 && !presentIds.Contains(childRef.FileId)
-                                && (existingObjs == null || !existingObjs.ContainsKey(childRef.FileId)))
+                                && (existingObjs == null || !existingObjs.ContainsKey(childRef.FileId))
+                                && (nonObjIds == null || !nonObjIds.Contains(childRef.FileId)))
                                 return false;
                         }
                     }
                 }
+                long buildStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f, hasVfx), targetFile: entry.Loaded);
+                buildTicks = System.Diagnostics.Stopwatch.GetTimestamp() - buildStart;
                 if (prepared != null && Native.IsReady && Native.DocumentLoaderOverride == null
                     && entry.Bundle.m_NativeId != 0)
                 {
@@ -1711,6 +1792,16 @@ namespace Unbound.Runtime
                     var accepted = new List<long>(docs.Count);
                     foreach (var doc in docs) accepted.Add(doc.FileId);
                     Native.LoadDocuments(DocumentKey(entry, accepted, "accept"));
+                }
+                // Record any decoded documents that did not produce UnityEngine.Object instances
+                // (e.g. missing-script MonoBehaviours, stripped/unsupported components) so later
+                // incremental or concurrent speculative closures skip them instead of triggering
+                // a false-negative LoadFull fallback.
+                for (int i = 0; i < docs.Count; i++)
+                {
+                    long id = docs[i].FileId;
+                    if (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(id))
+                        (entry.NonObjectIds ??= new HashSet<long>()).Add(id);
                 }
             }
             // Remember requested IDs that do not produce UnityEngine.Object instances (such as
@@ -1722,6 +1813,9 @@ namespace Unbound.Runtime
                 if (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(id))
                     (entry.NonObjectIds ??= new HashSet<long>()).Add(id);
             }
+            long totalTicks = System.Diagnostics.Stopwatch.GetTimestamp() - startTicks;
+            if (totalTicks >= SlowLoadWarnThresholdTicks)
+                WarnSlowLoad(entry, "closure", docs.Count, nativeTicks, buildTicks, totalTicks);
             return true;
         }
 
@@ -1729,7 +1823,9 @@ namespace Unbound.Runtime
         {
             if (entry.FullyLoaded) return;
             entry.FullyLoaded = true;
+            long startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             var docs = Documents(entry.Bundle, entry.File);
+            long nativeTicks = System.Diagnostics.Stopwatch.GetTimestamp() - startTicks;
             if (entry.Loaded != null && entry.Loaded.Objects.Count > 0)
             {
                 var remaining = new List<YDocument>(docs.Count);
@@ -1738,15 +1834,21 @@ namespace Unbound.Runtime
                         remaining.Add(doc);
                 docs = remaining;
             }
+            long buildTicks = 0;
             if (docs.Count > 0)
             {
                 // Named as soon as the file's objects exist, before any of them is read or a
                 // script's callback can run an effect.
                 bool hasVfx = HasVisualEffectDocument(docs);
+                long buildStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f, hasVfx), targetFile: entry.Loaded);
+                buildTicks = System.Diagnostics.Stopwatch.GetTimestamp() - buildStart;
             }
             entry.UnloadedIds = null;
             s_Documents.Remove((entry.Bundle, entry.File));
+            long totalTicks = System.Diagnostics.Stopwatch.GetTimestamp() - startTicks;
+            if (totalTicks >= SlowLoadWarnThresholdTicks)
+                WarnSlowLoad(entry, "full", docs.Count, nativeTicks, buildTicks, totalTicks);
         }
 
         /// <summary>Reloads leaf assets previously evicted from a still-open bundle by

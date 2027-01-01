@@ -29,6 +29,9 @@ namespace UnityEngine.Tests
         static ulong s_NextId;
         static string[] s_OpenFiles;
         static Func<string, byte[]> s_LoadDocuments;
+        static bool s_FailBundleAudioPrepare;
+        static int s_BundleAudioPrepareCalls;
+        static int s_BundleAudioReleaseCalls;
         const string ResourceGuid = "011c6488b0444d2cb8e89e22375590f2";
         static int s_FindCalls, s_FindThread;
 
@@ -58,6 +61,10 @@ namespace UnityEngine.Tests
                 s_NextId = 9800;
                 s_OpenFiles = null;
                 s_LoadDocuments = null;
+                s_FailBundleAudioPrepare = false;
+                s_BundleAudioPrepareCalls = 0;
+                s_BundleAudioReleaseCalls = 0;
+                AssetBundle.ResetAudioPrepareSupportForTests();
             }
             catch
             {
@@ -81,6 +88,8 @@ namespace UnityEngine.Tests
                 if (bundle.m_NativeId >= 9800) bundle.Unload(true);
             s_OpenFiles = null;
             s_LoadDocuments = null;
+            s_FailBundleAudioPrepare = false;
+            AssetBundle.ResetAudioPrepareSupportForTests();
             UnloadUnused();
             Ready.SetValue(null, previousReady);
             Api.SetValue(null, previousApi);
@@ -117,6 +126,30 @@ namespace UnityEngine.Tests
             {
                 s_TrimNativeCachesCalls++;
                 result = "{\"freedBytes\":0}";
+            }
+            else if (operation == "bundle-audio-prepare")
+            {
+                System.Threading.Interlocked.Increment(ref s_BundleAudioPrepareCalls);
+                if (s_FailBundleAudioPrepare)
+                {
+                    var err = Encoding.UTF8.GetBytes("unknown rpc: bundle-audio-prepare");
+                    response->Data = (byte*)NativeMemory.Alloc((nuint)err.Length);
+                    response->Length = err.Length;
+                    err.CopyTo(new Span<byte>(response->Data, err.Length));
+                    return 1;
+                }
+            }
+            else if (operation == "bundle-audio-release")
+            {
+                System.Threading.Interlocked.Increment(ref s_BundleAudioReleaseCalls);
+                if (s_FailBundleAudioPrepare)
+                {
+                    var err = Encoding.UTF8.GetBytes("unknown rpc: bundle-audio-release");
+                    response->Data = (byte*)NativeMemory.Alloc((nuint)err.Length);
+                    response->Length = err.Length;
+                    err.CopyTo(new Span<byte>(response->Data, err.Length));
+                    return 1;
+                }
             }
             var outBytes = Encoding.UTF8.GetBytes(result);
             response->Data = (byte*)NativeMemory.Alloc((nuint)Math.Max(outBytes.Length, 1));
@@ -1172,10 +1205,366 @@ namespace UnityEngine.Tests
                 Assert.Same(parent.transform, child.transform.parent);
                 Assert.Equal(1, parent.transform.childCount);
                 Assert.Same(child.transform, parent.transform.GetChild(0));
+                Assert.False(BundleFiles.IsFullyLoaded("bundle:CAB-inc-hier"));
             }
             finally
             {
                 bundle.Unload(true);
+            }
+        }
+
+        [Fact]
+        public void IncrementalClosureSharingGameObjectComponentOrNonObjectAvoidsFullBundleFallback()
+        {
+            var header = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: incremental_comp_pkg
+  m_PreloadTable:
+  - {fileID: 801}
+  - {fileID: 802}
+  - {fileID: 803}
+  - {fileID: 804}
+  - {fileID: 805}
+  - {fileID: 806}
+  - {fileID: 807}
+  m_Container:
+  - first: assets/prefab_a.prefab
+    second:
+      preloadIndex: 0
+      preloadSize: 3
+      asset: {fileID: 801}
+  - first: assets/prefab_b.prefab
+    second:
+      preloadIndex: 3
+      preloadSize: 2
+      asset: {fileID: 804}
+  - first: assets/prefab_c.prefab
+    second:
+      preloadIndex: 5
+      preloadSize: 2
+      asset: {fileID: 806}
+"));
+            // Prefab A has a Transform (802) and a missing-script MonoBehaviour (803 -> NonObjectIds).
+            var goA = (1, 801L, "GameObject", TestYaml.DocumentBody(@"GameObject:
+  m_Name: PrefabA
+  m_Component:
+  - component: {fileID: 802}
+  - component: {fileID: 803}
+  m_IsActive: 1
+"));
+            var trA = (4, 802L, "Transform", TestYaml.DocumentBody(@"Transform:
+  m_GameObject: {fileID: 801}
+  m_Father: {fileID: 0}
+  m_Children: []
+"));
+            var missingScriptA = (114, 803L, "MonoBehaviour", TestYaml.DocumentBody(@"MonoBehaviour:
+  m_GameObject: {fileID: 801}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: ffffffffffffffffffffffffffffffff, type: 3}
+"));
+            // Prefab B is a child of PrefabA's Transform (802); its closure payload also overlaps
+            // with 801/802/803 (simulating a speculative prepare or overlapping closure).
+            var goB = (1, 804L, "GameObject", TestYaml.DocumentBody(@"GameObject:
+  m_Name: PrefabB
+  m_Component:
+  - component: {fileID: 805}
+  m_IsActive: 1
+"));
+            var trB = (4, 805L, "Transform", TestYaml.DocumentBody(@"Transform:
+  m_GameObject: {fileID: 804}
+  m_Father: {fileID: 802}
+  m_Children: []
+"));
+            // Prefab C references already-known NonObjectId 803 in m_Component plus its own Transform 807.
+            var goC = (1, 806L, "GameObject", TestYaml.DocumentBody(@"GameObject:
+  m_Name: PrefabC
+  m_Component:
+  - component: {fileID: 807}
+  - component: {fileID: 803}
+  m_IsActive: 1
+"));
+            var trC = (4, 807L, "Transform", TestYaml.DocumentBody(@"Transform:
+  m_GameObject: {fileID: 806}
+  m_Father: {fileID: 0}
+  m_Children: []
+"));
+            var heavyUnrelated = TextureDoc(899, "unrelated_heavy_texture");
+            var allDocs = new[] { header, goA, trA, missingScriptA, goB, trB, goC, trC, heavyUnrelated };
+
+            s_OpenFiles = new[] { "CAB-inc-comp" };
+            s_LoadDocuments = key =>
+            {
+                if (key.StartsWith("bundle:header:", StringComparison.Ordinal))
+                    return EncodeUyb1(header);
+                if (key.StartsWith("bundle:closure:", StringComparison.Ordinal))
+                {
+                    int hash = key.LastIndexOf('#');
+                    var seeds = new HashSet<long>(key.Substring(hash + 1).Split(',', StringSplitOptions.RemoveEmptyEntries).Select(long.Parse));
+                    var batch = new List<(int, long, string, YNode)>();
+                    if (seeds.Contains(801)) { batch.Add(goA); batch.Add(trA); batch.Add(missingScriptA); }
+                    if (seeds.Contains(804))
+                    {
+                        // Deliberately re-include already-loaded 801/802 AND missing-script 803
+                        // alongside 804/805 to verify LoadClosure filters existingObjs + NonObjectIds
+                        // instead of rejecting 803's owner 801 and falling back to LoadFull.
+                        batch.Add(goA); batch.Add(trA); batch.Add(missingScriptA);
+                        batch.Add(goB); batch.Add(trB);
+                    }
+                    if (seeds.Contains(806)) { batch.Add(goC); batch.Add(trC); }
+                    return EncodeUyb1(batch.ToArray());
+                }
+                return EncodeUyb1(allDocs);
+            };
+
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            try
+            {
+                var a = bundle.LoadAsset<GameObject>("assets/prefab_a.prefab");
+                Assert.NotNull(a);
+                Assert.Equal(1, a.m_MissingScriptCount);
+                Assert.False(BundleFiles.IsFullyLoaded("bundle:CAB-inc-comp"));
+
+                s_LoadKeys.Clear();
+                var b = bundle.LoadAsset<GameObject>("assets/prefab_b.prefab");
+                Assert.NotNull(b);
+                Assert.Same(a.transform, b.transform.parent);
+                Assert.False(BundleFiles.IsFullyLoaded("bundle:CAB-inc-comp"));
+                Assert.DoesNotContain(s_LoadKeys, k => k == $"bundle:{bundle.m_NativeId}/CAB-inc-comp");
+
+                s_LoadKeys.Clear();
+                var c = bundle.LoadAsset<GameObject>("assets/prefab_c.prefab");
+                Assert.NotNull(c);
+                Assert.False(BundleFiles.IsFullyLoaded("bundle:CAB-inc-comp"));
+                Assert.DoesNotContain(s_LoadKeys, k => k == $"bundle:{bundle.m_NativeId}/CAB-inc-comp");
+                Assert.False(BundleFiles.TryGetLoaded("bundle:CAB-inc-comp", 899, out _));
+            }
+            finally
+            {
+                bundle.Unload(true);
+            }
+        }
+
+        [Fact]
+        public void AsyncLoadWithAudioClipSucceedsWhenBundleAudioPrepareIsUnsupported()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var saved = (EditorSession.IsPlaying, Time.s_FrameCount);
+            var header = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: audio_async_pkg
+  m_Container:
+  - first: assets/clip_a.ogg
+    second:
+      asset: {fileID: 901}
+  - first: assets/clip_b.ogg
+    second:
+      asset: {fileID: 902}
+"));
+            static (int, long, string, YNode) AudioDoc(long id, string name, long offset) =>
+                (83, id, "AudioClip", TestYaml.DocumentBody($@"AudioClip:
+  m_Name: {name}
+  m_LoadType: 0
+  m_Channels: 1
+  m_Frequency: 44100
+  m_Length: 0.5
+  m_PreloadAudioData: 0
+  m_LoadInBackground: 0
+  m_Ambisonic: 0
+  m_CompressionFormat: 1
+  m_SubsoundIndex: 0
+  m_Resource:
+    m_Source: archive:/CAB-audio-async/CAB-audio-async.resource
+    m_Offset: {offset}
+    m_Size: 128
+"));
+            var clipA = AudioDoc(901, "clip_a", 0);
+            var clipB = AudioDoc(902, "clip_b", 128);
+            var allDocs = new[] { header, clipA, clipB };
+
+            s_OpenFiles = new[] { "CAB-audio-async" };
+            s_LoadDocuments = key =>
+            {
+                if (key.StartsWith("bundle:header:", StringComparison.Ordinal))
+                    return EncodeUyb1(header);
+                if (key.StartsWith("bundle:prepare:", StringComparison.Ordinal)
+                    || key.StartsWith("bundle:closure:", StringComparison.Ordinal))
+                {
+                    int hash = key.LastIndexOf('#');
+                    var seeds = new HashSet<long>(key.Substring(hash + 1).Split(',', StringSplitOptions.RemoveEmptyEntries).Select(long.Parse));
+                    return EncodeUyb1(allDocs.Where(d => seeds.Contains(d.Item2)).ToArray());
+                }
+                if (key.StartsWith("bundle:accept:", StringComparison.Ordinal))
+                    return EncodeUyb1();
+                return EncodeUyb1(allDocs);
+            };
+            s_FailBundleAudioPrepare = true;
+            s_BundleAudioPrepareCalls = 0;
+            AssetBundle.ResetAudioPrepareSupportForTests();
+
+            SceneManagement.SceneManagerInternal.ResetPending();
+            EditorSession.IsPlaying = true;
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            try
+            {
+                var reqA = bundle.LoadAssetAsync<AudioClip>("assets/clip_a.ogg");
+                Assert.True(System.Threading.SpinWait.SpinUntil(() =>
+                {
+                    Time.s_FrameCount++;
+                    SceneManagement.SceneManagerInternal.PreparePending();
+                    SceneManagement.SceneManagerInternal.ProcessPending();
+                    return reqA.isDone;
+                }, TimeSpan.FromSeconds(10)));
+                var loadedA = Assert.IsType<AudioClip>(reqA.asset);
+                Assert.Equal("clip_a", loadedA.name);
+                Assert.Equal(1, s_BundleAudioPrepareCalls);
+
+                // Second async AudioClip load must NOT retry the unsupported RPC or throw.
+                var reqB = bundle.LoadAssetAsync<AudioClip>("assets/clip_b.ogg");
+                Assert.True(System.Threading.SpinWait.SpinUntil(() =>
+                {
+                    Time.s_FrameCount++;
+                    SceneManagement.SceneManagerInternal.PreparePending();
+                    SceneManagement.SceneManagerInternal.ProcessPending();
+                    return reqB.isDone;
+                }, TimeSpan.FromSeconds(10)));
+                var loadedB = Assert.IsType<AudioClip>(reqB.asset);
+                Assert.Equal("clip_b", loadedB.name);
+                Assert.Equal(1, s_BundleAudioPrepareCalls);
+            }
+            finally
+            {
+                SceneManagement.SceneManagerInternal.ResetPending();
+                bundle.Unload(true);
+                s_FailBundleAudioPrepare = false;
+                AssetBundle.ResetAudioPrepareSupportForTests();
+                (EditorSession.IsPlaying, Time.s_FrameCount) = saved;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static ulong CreateAbandonedTextureLease()
+        {
+            var tex = new Texture2D(2, 2);
+            ulong handle = RenderHandles.Next();
+            tex.m_NativeHandle = handle;
+            return handle;
+        }
+
+        [Fact]
+        public void UnloadTrueReclaimsPendingGpuReleasesAndDeadCookedMeshes()
+        {
+            GpuHandleLease.DrainPendingReleases();
+            var drained = new List<(ulong Handle, GpuHandleKind Kind)>();
+            var prevHook = GpuHandleLease.OnDrainReleaseForTest;
+            GpuHandleLease.OnDrainReleaseForTest = (h, k) => drained.Add((h, k));
+            var header = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: reclaim_pkg
+  m_Container:
+  - first: assets/note.txt
+    second:
+      asset: {fileID: 950}
+"));
+            s_OpenFiles = new[] { "CAB-reclaim" };
+            s_LoadDocuments = MakeBundleDocProvider(header, new[] { header, TextDoc(950, "note", "ok") });
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            try
+            {
+                Assert.NotNull(bundle.LoadAsset<TextAsset>("assets/note.txt"));
+                ulong abandonedHandle = CreateAbandonedTextureLease();
+                for (int i = 0; i < 3; i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+                Assert.DoesNotContain((abandonedHandle, GpuHandleKind.Texture), drained);
+
+                bundle.Unload(true);
+                Assert.Contains((abandonedHandle, GpuHandleKind.Texture), drained);
+            }
+            finally
+            {
+                GpuHandleLease.OnDrainReleaseForTest = prevHook;
+                GpuHandleLease.DrainPendingReleases();
+                if (bundle != null && bundle.m_NativeId != 0) bundle.Unload(true);
+            }
+        }
+
+        sealed class CaptureWarningHandler : ILogHandler
+        {
+            readonly ILogHandler m_Inner;
+            public readonly List<string> Warnings = new List<string>();
+            public CaptureWarningHandler(ILogHandler inner) => m_Inner = inner;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Warning)
+                    Warnings.Add(args == null || args.Length == 0 ? format : string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args));
+                m_Inner?.LogFormat(logType, context, format, args);
+            }
+            public void LogException(Exception exception, Object context) => m_Inner?.LogException(exception, context);
+        }
+
+        [Fact]
+        public void SlowBundleLoadEmitsDiagnosticWarningOnlyAboveThreshold()
+        {
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CaptureWarningHandler(prevHandler);
+            Debug.unityLogger.logHandler = capture;
+            var warnings = capture.Warnings;
+            long prevThreshold = BundleFiles.SlowLoadWarnThresholdTicks;
+            var header = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: slow_diag_pkg
+  m_Container:
+  - first: assets/a.txt
+    second:
+      asset: {fileID: 960}
+  - first: assets/b.txt
+    second:
+      asset: {fileID: 961}
+"));
+            s_OpenFiles = new[] { "CAB-slow-diag" };
+            s_LoadDocuments = MakeBundleDocProvider(header, new[] { header, TextDoc(960, "a", "fast"), TextDoc(961, "b", "slow") });
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            try
+            {
+                // Default 500 ms threshold: fast load must emit 0 slow-load warnings.
+                BundleFiles.SlowLoadWarnThresholdTicks = BundleFiles.DefaultSlowLoadWarnTicks;
+                Assert.NotNull(bundle.LoadAsset<TextAsset>("assets/a.txt"));
+                Assert.DoesNotContain(warnings, w => w.Contains("slow AssetBundle load", StringComparison.Ordinal));
+
+                // Lower threshold to 0 ticks: closure load emits 1 structured diagnostic warning.
+                BundleFiles.SlowLoadWarnThresholdTicks = 0;
+                Assert.NotNull(bundle.LoadAsset<TextAsset>("assets/b.txt"));
+                var closureWarn = Assert.Single(warnings, w => w.Contains("slow AssetBundle load", StringComparison.Ordinal));
+                Assert.Contains("slow_diag_pkg", closureWarn, StringComparison.Ordinal);
+                Assert.Contains("mode=closure", closureWarn, StringComparison.Ordinal);
+                Assert.Contains("docs=", closureWarn, StringComparison.Ordinal);
+                Assert.Contains("nativeMs=", closureWarn, StringComparison.Ordinal);
+                Assert.Contains("buildMs=", closureWarn, StringComparison.Ordinal);
+
+                // Control: full-bundle fallback emits mode=full diagnostic warning.
+                warnings.Clear();
+                bundle.Unload(true);
+                s_OpenFiles = new[] { "CAB-slow-diag-full" };
+                s_LoadDocuments = key =>
+                {
+                    if (key.StartsWith("bundle:header:", StringComparison.Ordinal)) return EncodeUyb1(header);
+                    if (key.StartsWith("bundle:closure:", StringComparison.Ordinal)) return null; // unsupported -> LoadFull
+                    return EncodeUyb1(header, TextDoc(960, "a", "fast"));
+                };
+                bundle = AssetBundle.LoadFromMemory(bundleHeader);
+                Assert.NotNull(bundle);
+                Assert.NotNull(bundle.LoadAsset<TextAsset>("assets/a.txt"));
+                var fullWarn = Assert.Single(warnings, w => w.Contains("slow AssetBundle load", StringComparison.Ordinal));
+                Assert.Contains("mode=full", fullWarn, StringComparison.Ordinal);
+            }
+            finally
+            {
+                BundleFiles.SlowLoadWarnThresholdTicks = prevThreshold;
+                Debug.unityLogger.logHandler = prevHandler;
+                if (bundle != null && bundle.m_NativeId != 0) bundle.Unload(true);
             }
         }
     }

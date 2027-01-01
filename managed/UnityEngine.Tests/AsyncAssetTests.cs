@@ -261,6 +261,7 @@ namespace UnityEngine.Tests
         {
             var first = Start("resource");
             WhileBlocked(first);
+            var second = Start("single");
             var order = new List<string>();
             var low = Resources.LoadAsync("missing");
             var high = Resources.LoadAsync("missing");
@@ -268,6 +269,12 @@ namespace UnityEngine.Tests
             high.completed += _ => order.Add("high");
             m_Resume.Set();
             Assert.True(SpinWait.SpinUntil(() => first.RequireState().Preparation.Poll(), 10000));
+            // Advance once so second (a distinct ConflictKey) claims the second concurrent slot.
+            Time.s_FrameCount++;
+            SceneManagerInternal.PreparePending();
+            Assert.True(SpinWait.SpinUntil(() => second.RequireState().Preparation.Poll(), 10000));
+            Assert.True(AssetPreparation.Busy);
+            // With all MaxConcurrent slots occupied, queued low/high remain eligible for reprioritization.
             Time.s_FrameCount++;
             SceneManagerInternal.PreparePending();
             high.priority = int.MaxValue;
@@ -459,6 +466,106 @@ namespace UnityEngine.Tests
             Assert.All(reads, read => Assert.NotEqual(m_Main, read.Item2));
             Assert.Equal(100, op.allAssets.Length);
             Assert.Equal(subAssets ? m_Bundle.LoadAssetWithSubAssets("stone") : m_Bundle.LoadAllAssets(), op.allAssets);
+        }
+
+        [Fact]
+        public void BoundedConcurrentPreparationsRunInParallelForDistinctBundlesAndIntegrateInOrder()
+        {
+            const string fileA = "CAB-conc-a";
+            const string fileB = "CAB-conc-b";
+            const string fileC = "CAB-conc-c";
+            var bundleA = new AssetBundle { m_NativeId = 157, m_AssetFile = fileA };
+            var bundleB = new AssetBundle { m_NativeId = 158, m_AssetFile = fileB };
+            var bundleC = new AssetBundle { m_NativeId = 159, m_AssetFile = fileC };
+            bundleA.m_Files.Add(fileA);
+            bundleB.m_Files.Add(fileB);
+            bundleC.m_Files.Add(fileC);
+            bundleA.m_Container.Add(("assets/a.mat", 0, 0, 101));
+            bundleB.m_Container.Add(("assets/b.mat", 0, 0, 102));
+            bundleC.m_Container.Add(("assets/c.mat", 0, 0, 103));
+            BundleFiles.Register(bundleA, fileA);
+            BundleFiles.Register(bundleB, fileB);
+            BundleFiles.Register(bundleC, fileC);
+
+            using var bothEntered = new CountdownEvent(2);
+            using var releaseA = new ManualResetEventSlim(false);
+            using var releaseB = new ManualResetEventSlim(false);
+            var integrationOrder = new List<string>();
+            int activePeak = 0;
+
+            Native.DocumentLoaderOverride = key =>
+            {
+                int current = AssetPreparation.ActiveCount;
+                int prev;
+                do { prev = Volatile.Read(ref activePeak); }
+                while (current > prev && Interlocked.CompareExchange(ref activePeak, current, prev) != prev);
+
+                if (key.Contains(fileA, StringComparison.Ordinal))
+                {
+                    bothEntered.Signal();
+                    Assert.True(bothEntered.Wait(TimeSpan.FromSeconds(5)), "bundleA and bundleB must enter Prepare concurrently");
+                    Assert.True(releaseA.Wait(TimeSpan.FromSeconds(5)));
+                    return new() { Document(101) };
+                }
+                if (key.Contains(fileB, StringComparison.Ordinal))
+                {
+                    bothEntered.Signal();
+                    Assert.True(bothEntered.Wait(TimeSpan.FromSeconds(5)), "bundleA and bundleB must enter Prepare concurrently");
+                    Assert.True(releaseB.Wait(TimeSpan.FromSeconds(5)));
+                    return new() { Document(102) };
+                }
+                if (key.Contains(fileC, StringComparison.Ordinal))
+                    return new() { Document(103) };
+                return new();
+            };
+
+            try
+            {
+                // Exercise the real measured PlayMode SceneOperationQueue path:
+                // reqA claims slot 0, reqB speculatively pre-starts on slot 1, and reqC waits
+                // until a slot frees up while integration preserves deterministic A -> B -> C order.
+                var reqA = bundleA.LoadAssetAsync<Material>("assets/a.mat");
+                var reqB = bundleB.LoadAssetAsync<Material>("assets/b.mat");
+                var reqC = bundleC.LoadAssetAsync<Material>("assets/c.mat");
+                reqA.completed += _ => integrationOrder.Add("A");
+                reqB.completed += _ => integrationOrder.Add("B");
+                reqC.completed += _ => integrationOrder.Add("C");
+
+                Assert.True(bothEntered.Wait(TimeSpan.FromSeconds(5)), "2 distinct bundles must prepare concurrently");
+                Assert.Equal(AssetPreparation.MaxConcurrent, AssetPreparation.ActiveCount);
+                Assert.True(AssetPreparation.Busy);
+                // 3rd bundle must be held out of the 2-slot pool until one finishes.
+                Assert.False(reqC.RequireState().Preparation.Poll());
+
+                // Finish B BEFORE A on the worker thread; main-thread frames must NOT integrate B ahead of A.
+                releaseB.Set();
+                Assert.True(SpinWait.SpinUntil(() => reqB.RequireState().Preparation.IsReady, TimeSpan.FromSeconds(5)));
+                Frame();
+                Assert.False(reqA.isDone);
+                Assert.False(reqB.isDone);
+                Assert.Empty(integrationOrder);
+
+                releaseA.Set();
+                Pump(reqC);
+                Assert.True(reqA.isDone);
+                Assert.True(reqB.isDone);
+                Assert.True(reqC.isDone);
+                Assert.IsType<Material>(reqA.asset);
+                Assert.IsType<Material>(reqB.asset);
+                Assert.IsType<Material>(reqC.asset);
+                Assert.Equal(new[] { "A", "B", "C" }, integrationOrder);
+                Assert.Equal(AssetPreparation.MaxConcurrent, Volatile.Read(ref activePeak));
+                Assert.Equal(0, AssetPreparation.ActiveCount);
+                Assert.False(AssetPreparation.Busy);
+            }
+            finally
+            {
+                releaseA.Set();
+                releaseB.Set();
+                bundleA.Unload(true);
+                bundleB.Unload(true);
+                bundleC.Unload(true);
+            }
         }
     }
 }

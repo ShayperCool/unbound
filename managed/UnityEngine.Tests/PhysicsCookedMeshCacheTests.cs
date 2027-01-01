@@ -549,6 +549,53 @@ namespace UnityEngine.Tests
             Assert.Equal(2, CookedMeshCache.s_DestroyCount - destroysBefore);
         }
 
+        [Fact]
+        public void AssetBundleUnloadTruePurgesDeadCookedMeshesAndKeepsLiveMeshes()
+        {
+            var liveMesh = MakeCube(1f, "LiveBundleCachedMesh");
+            var livePos = Origin + new Vector3(-260f, 0f, 0f);
+            var liveGo = MakeGo("LiveBundleGo", livePos);
+            AttachMeshCollider(liveGo, liveMesh);
+
+            int destroysBefore = CookedMeshCache.s_DestroyCount;
+            CookAndDropTemporaryMesh(Origin + new Vector3(-280f, 0f, 0f));
+            Assert.Equal(2, CookedMeshCache.Count);
+
+            // Collect the temporary Mesh so its WeakReference in CookedMeshCache is dead,
+            // without calling CookedMeshCache.PurgeDeadEntries() directly.
+            for (int i = 0; i < 3; i++)
+            {
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+                GC.WaitForPendingFinalizers();
+            }
+            Assert.Equal(2, CookedMeshCache.Count);
+
+            var prevCall = Native.CallOverride;
+            Native.CallOverride = (_, _) => "{}";
+            try
+            {
+                // Control: Unload(false) must NOT purge dead cooked meshes.
+                var keepBundle = new AssetBundle { m_NativeId = 999001, m_AssetFile = "CAB-cook-keep" };
+                keepBundle.Unload(false);
+                Assert.Equal(2, CookedMeshCache.Count);
+
+                // Unload(true) must purge dead cooked meshes while keeping live meshes cached.
+                var unloadBundle = new AssetBundle { m_NativeId = 999002, m_AssetFile = "CAB-cook-purge" };
+                unloadBundle.Unload(true);
+                Assert.Equal(1, CookedMeshCache.Count);
+                Assert.Equal(1, CookedMeshCache.s_DestroyCount - destroysBefore);
+
+                int cooksBefore = CookedMeshCache.s_CookCount;
+                var liveGo2 = MakeGo("LiveBundleGo2", livePos + new Vector3(10f, 0f, 0f));
+                AttachMeshCollider(liveGo2, liveMesh);
+                Assert.Equal(0, CookedMeshCache.s_CookCount - cooksBefore);
+            }
+            finally
+            {
+                Native.CallOverride = prevCall;
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         static void CookAndDropTemporaryMesh(Vector3 pos)
         {

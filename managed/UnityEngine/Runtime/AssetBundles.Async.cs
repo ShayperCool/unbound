@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using Unbound.Runtime;
 
 namespace UnityEngine
@@ -19,11 +20,13 @@ namespace UnityEngine
             ThrowIfUnloaded();
             var request = new AssetBundleRequest();
             var node = (m_Requests ??= new()).AddLast(request);
+            var preparation = new PendingAsset(this, name, type, kind, node);
             AsyncOperation.BindState(request, new AssetBundleRequestState
             {
-                Preparation = new PendingAsset(this, name, type, kind, node)
+                Preparation = preparation
             });
             AsyncOperations.CompleteAsAssetLoad(request);
+            preparation.TryPreStart();
             return request;
         }
 
@@ -43,8 +46,12 @@ namespace UnityEngine
             finally { m_DrainingRequests = false; }
         }
 
+        internal static void ResetAudioPrepareSupportForTests() =>
+            Volatile.Write(ref PendingAsset.s_AudioPrepareUnsupported, false);
+
         sealed class PendingAsset : AssetPreparation
         {
+            internal static bool s_AudioPrepareUnsupported;
             // Bound retained documents and integration per pass. A local dependency
             // closure (including component ownership) must be built as one unit.
             const int RootsPerBatch = 64;
@@ -65,6 +72,8 @@ namespace UnityEngine
             internal PendingAsset(AssetBundle owner, string name, Type type, RequestKind kind,
                 LinkedListNode<AssetBundleRequest> node) =>
                 (m_Owner, m_Name, m_Type, m_Kind, m_Node) = (owner, name, type, kind, node);
+
+            protected override object ConflictKey => m_Owner;
 
             protected override bool NeedsWorker()
             {
@@ -120,20 +129,40 @@ namespace UnityEngine
 
             void PrepareAudio(List<YDocument> documents)
             {
-                if (documents == null) return;
+                if (documents == null || Volatile.Read(ref s_AudioPrepareUnsupported)) return;
                 foreach (var doc in documents)
                 {
-                    if (Cancelled) return;
+                    if (Cancelled || Volatile.Read(ref s_AudioPrepareUnsupported)) return;
                     if (doc.ClassId != 83 || AudioClip.BundleStreamKey(doc.Body, m_NativeId) is not { } key) continue;
-                    Native.Call("bundle-audio-prepare", key);
-                    (m_Audio ??= new()).Add(key);
+                    try
+                    {
+                        Native.Call("bundle-audio-prepare", key);
+                        (m_Audio ??= new()).Add(key);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        Volatile.Write(ref s_AudioPrepareUnsupported, true);
+                        return;
+                    }
                 }
             }
 
             protected override void Release()
             {
-                if (m_Audio == null) return;
-                foreach (var key in m_Audio) Native.Call("bundle-audio-release", key);
+                if (m_Audio == null || m_Audio.Count == 0) return;
+                if (Native.HasCall && Native.CallOverride == null
+                    && !Volatile.Read(ref s_AudioPrepareUnsupported))
+                {
+                    foreach (var key in m_Audio)
+                    {
+                        try { Native.Call("bundle-audio-release", key); }
+                        catch (InvalidOperationException)
+                        {
+                            Volatile.Write(ref s_AudioPrepareUnsupported, true);
+                            break;
+                        }
+                    }
+                }
                 m_Audio.Clear();
             }
 

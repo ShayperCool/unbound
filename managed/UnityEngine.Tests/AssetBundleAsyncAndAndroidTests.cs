@@ -363,5 +363,54 @@ namespace UnityEngine.Tests
             lock (lockObj) Assert.Contains(902UL, closed);
             Assert.Empty(AssetBundle.GetAllLoadedAssetBundles());
         }
+
+        [Fact]
+        public void DownloadHandlerAssetBundlePreloadsHeadersOffMainThread()
+        {
+            string bundlePath = Path.Combine(m_TempDir, "uwr_headers.bundle");
+            File.WriteAllBytes(bundlePath, "UnityFS\0dummyUwr"u8.ToArray());
+
+            int mainThreadId = Environment.CurrentManagedThreadId;
+            int headerThreadId = -1;
+            int headerCalls = 0;
+
+            Native.CallOverride = (method, req) =>
+            {
+                if (method == "bundle-open")
+                    return "{\"id\":951,\"files\":[{\"path\":\"CAB-uwr-hdr\",\"serialized\":true}],\"unityVersion\":\"6000.0.71f1\"}";
+                return "{}";
+            };
+            Native.DocumentLoaderOverride = key =>
+            {
+                if (key == "bundle:header:951/CAB-uwr-hdr")
+                {
+                    Interlocked.Increment(ref headerCalls);
+                    Volatile.Write(ref headerThreadId, Environment.CurrentManagedThreadId);
+                    return MakeHeaderDocs("uwr_offmain_headers");
+                }
+                return null;
+            };
+
+            using var req = UnityWebRequestAssetBundle.GetAssetBundle(new Uri(bundlePath).AbsoluteUri);
+            var op = req.SendWebRequest();
+            for (int i = 0; i < 200 && !op.isDone; i++)
+            {
+                Thread.Sleep(5);
+                req.DrainMainThread();
+            }
+            Assert.True(op.isDone);
+            Assert.Equal(UnityWebRequest.Result.Success, req.result);
+
+            // Header documents were already read on the worker thread before accessing assetBundle.
+            Assert.Equal(1, Volatile.Read(ref headerCalls));
+            Assert.NotEqual(mainThreadId, Volatile.Read(ref headerThreadId));
+
+            // Accessing assetBundle on the main thread consumes prepared headers with zero extra reads.
+            var bundle = DownloadHandlerAssetBundle.GetContent(req);
+            Assert.NotNull(bundle);
+            Assert.Equal("uwr_offmain_headers", bundle.name);
+            Assert.Equal(1, Volatile.Read(ref headerCalls));
+            bundle.Unload(true);
+        }
     }
 }

@@ -4,15 +4,22 @@ using UnityEngine;
 
 namespace Unbound.Runtime
 {
-    /// <summary>One speculative payload across both preloading queues. Retain the slot
-    /// through integration so a held activation cannot accumulate decoded files. A synchronous
-    /// getter can bypass the slot for one request while its caller waits. Only the worker
-    /// touches the payload until it publishes readiness. Never inline a task on the waiter.</summary>
+    /// <summary>Bounded speculative payloads (up to <see cref="MaxConcurrent"/> active across both
+    /// preloading queues). Retain each slot through integration so a held activation cannot
+    /// accumulate unbounded decoded files. A synchronous getter can bypass the slots for one
+    /// request while its caller waits. Only the worker touches the payload until it publishes
+    /// readiness. Never inline a task on the waiter.</summary>
     internal abstract class AssetPreparation : IThreadPoolWorkItem
     {
-        static AssetPreparation s_Active;
-        internal static bool Busy => Volatile.Read(ref s_Active) != null;
-        bool m_Started, m_Integrating;
+        internal const int MaxConcurrent = 2;
+        static readonly object s_SlotLock = new();
+        static readonly AssetPreparation[] s_Active = new AssetPreparation[MaxConcurrent];
+        static int s_ActiveCount;
+        internal static int ActiveCount => Volatile.Read(ref s_ActiveCount);
+        internal static bool Busy => Volatile.Read(ref s_ActiveCount) >= MaxConcurrent;
+        internal bool IsReady => m_Ready;
+        bool m_Started, m_Integrating, m_Speculative;
+        int m_HasSlot;
         volatile bool m_Ready, m_Cancelled;
         Exception m_Error;
 
@@ -22,13 +29,74 @@ namespace Unbound.Runtime
         protected abstract bool Integrate(AsyncOperationState state);
         protected virtual void Detach() { }
         protected virtual void Release() { }
+        /// <summary>Two preparations with equal non-null conflict keys serialize so duplicate or
+        /// same-bundle speculative loads do not decode the same assets concurrently before the
+        /// first one integrates. Distinct keys (such as different AssetBundles) prepare in
+        /// parallel up to <see cref="MaxConcurrent"/>.</summary>
+        protected virtual object ConflictKey => GetType();
         protected bool Cancelled => m_Cancelled;
+
+        bool TryAcquireSlot(bool speculative)
+        {
+            var key = ConflictKey;
+            lock (s_SlotLock)
+            {
+                int free = -1;
+                bool hasNonSpeculativePeer = false;
+                for (int i = 0; i < MaxConcurrent; i++)
+                {
+                    var active = s_Active[i];
+                    if (active == null)
+                    {
+                        if (free < 0) free = i;
+                        continue;
+                    }
+                    if (ReferenceEquals(active, this))
+                    {
+                        if (!speculative) m_Speculative = false;
+                        Volatile.Write(ref m_HasSlot, 1);
+                        return true;
+                    }
+                    if (key != null && Equals(active.ConflictKey, key))
+                        return false;
+                    if (!active.m_Speculative && active.GetType() == GetType())
+                        hasNonSpeculativePeer = true;
+                }
+                if (free < 0) return false;
+                if (speculative && !hasNonSpeculativePeer) return false;
+                m_Speculative = speculative;
+                s_Active[free] = this;
+                Volatile.Write(ref m_HasSlot, 1);
+                Volatile.Write(ref s_ActiveCount, s_ActiveCount + 1);
+                return true;
+            }
+        }
+
+        /// <summary>Opportunistically claims a spare worker slot while a non-speculative peer
+        /// of the same type is already active. Keeping at least one slot owned by a non-speculative
+        /// loader entry guarantees <see cref="Busy"/> drops to false once the loader drains it,
+        /// so queued priority-ordered requests can never deadlock waiting for a slot.</summary>
+        internal void TryPreStart()
+        {
+            if (m_Started || Cancelled || ActiveCount == 0 || Busy) return;
+            if (!TryAcquireSlot(speculative: true)) return;
+            StartWork();
+        }
 
         internal bool Poll(bool force = false)
         {
-            if (m_Started) return m_Ready;
-            var active = Interlocked.CompareExchange(ref s_Active, this, null);
-            if (active != null && active != this && !force) return false;
+            if (m_Started)
+            {
+                if (m_Speculative && Volatile.Read(ref m_HasSlot) != 0)
+                    lock (s_SlotLock) m_Speculative = false;
+                return m_Ready;
+            }
+            if (Volatile.Read(ref m_HasSlot) == 0 && !TryAcquireSlot(speculative: false) && !force) return false;
+            return StartWork();
+        }
+
+        bool StartWork()
+        {
             m_Started = true;
             try
             {
@@ -61,7 +129,22 @@ namespace Unbound.Runtime
 
         void ReleaseSlot()
         {
-            Interlocked.CompareExchange(ref s_Active, null, this);
+            if (Interlocked.Exchange(ref m_HasSlot, 0) == 1)
+            {
+                lock (s_SlotLock)
+                {
+                    m_Speculative = false;
+                    for (int i = 0; i < MaxConcurrent; i++)
+                    {
+                        if (ReferenceEquals(s_Active[i], this))
+                        {
+                            s_Active[i] = null;
+                            Volatile.Write(ref s_ActiveCount, s_ActiveCount - 1);
+                            break;
+                        }
+                    }
+                }
+            }
             Release();
         }
 
