@@ -81,6 +81,28 @@ public static class Probe
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    [Theory]
+    [InlineData("@", "CS2021")]
+    [InlineData("@\"\"", "CS2021")]
+    [InlineData("@missing.rsp", "CS2011")]
+    [InlineData("@C:missing.rsp", "CS2011", "CS2021")]
+    public void InvalidResponseNamesKeepRoslynDiagnostics(string argument, string id, string? windowsId = null)
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var file = Path.Combine(root, "Probe.cs");
+            File.WriteAllText(file, Source);
+            var request = Request(root, file, "@outer.rsp");
+            request.ProjectPath = root;
+            File.WriteAllText(Path.Combine(root, "outer.rsp"), argument);
+            var result = Assert.Single(new CompilerService().Compile(request).Assemblies);
+            string expected = OperatingSystem.IsWindows() ? windowsId ?? id : id;
+            Assert.Contains(result.Errors, e => e.Id == expected);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Fact]
     public void ResponseCyclesFailButRepeatedArgumentsKeepTheirOrder()
     {

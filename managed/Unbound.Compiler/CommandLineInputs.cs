@@ -39,6 +39,14 @@ public sealed partial class CompilerService
                 new string('\\', m.Groups[1].Length / 2) + (m.Groups[1].Length % 2 == 1 ? "\"" : ""),
                 RegexOptions.NonBacktracking);
             var path = name.TrimEnd();
+            // Path.GetFullPath would resolve an empty or drive-relative name against a
+            // directory. Leave these invalid arguments to Roslyn for its CS2021 diagnostic.
+            if (path.Length == 0 || (OperatingSystem.IsWindows() && path.Length >= 2
+                && path[1] == ':' && !Path.IsPathFullyQualified(path)))
+            {
+                Arguments.Add(argument);
+                return;
+            }
             try { path = Path.GetFullPath(path, baseDirectory); }
             catch (ArgumentException)
             {
