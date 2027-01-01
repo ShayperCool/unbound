@@ -275,17 +275,25 @@ internal static class HotReload
         // The Editor reloads the scripts after a compilation scripts asked for, also when nothing
         // compiled (tests/projects/compileevents).
         if (request.Reload) return Restart(response, "the scripts asked for a compilation", watch);
+        // Check the entire script graph before opening or advancing any delta session. A
+        // removed independent assembly need not change the output of any surviving script.
+        var results = compiled.Assemblies.ToDictionary(a => a.Name);
+        foreach (var name in Loaded.Keys)
+            if (!results.ContainsKey(name))
+                return Restart(response, $"{name} was removed", watch);
+        foreach (var name in results.Keys)
+            if (!Loaded.ContainsKey(name))
+                return Restart(response, $"{name} is a new assembly", watch);
         if (!MetadataUpdater.IsSupported)
             return Restart(response, "the runtime was started without modifiable assemblies", watch);
-        var results = compiled.Assemblies.ToDictionary(a => a.Name);
         var deltas = new List<(System.Reflection.Assembly Assembly, AssemblyDelta Delta)>();
         try
         {
             foreach (var spec in request.Compile.Assemblies)
             {
-                if (!results.TryGetValue(spec.Name, out var result) || result.Dll == null) continue;
-                if (!Loaded.TryGetValue(spec.Name, out var loadedDll))
-                    return Restart(response, $"{spec.Name} is a new assembly", watch);
+                var result = results[spec.Name];
+                if (result.Dll == null) continue;
+                var loadedDll = Loaded[spec.Name];
                 if (string.Equals(result.Dll, loadedDll, StringComparison.Ordinal) && !s_Enc.HasSession(spec.Name))
                     continue;
                 // The runtime patches only code compiled without optimizations.
