@@ -11,16 +11,14 @@ fn scene(owner: &Prefetch) -> u64 {
 }
 
 fn queue_doc(owner: &Prefetch, generation: u64, name: &str) -> bool {
-    owner.enqueue(
+    let mut batch = PrefetchBatch::new(generation);
+    batch.push(AndroidPrefetchTask::Doc {
         generation,
-        HashSet::from([name.into()]),
-        vec![AndroidPrefetchTask::Doc {
-            generation,
-            pack_path: name.into(),
-            local_file: PathBuf::from(name),
-            follow_depth: 1,
-        }],
-    )
+        pack_path: name.into(),
+        local_file: PathBuf::from(name),
+        follow_depth: 1,
+    });
+    owner.enqueue(batch, HashSet::from([name.into()]))
 }
 
 fn put_texture(owner: &Prefetch, generation: u64, guid: &str, data: Vec<u8>) {
@@ -61,7 +59,7 @@ fn late_prefetch_results_are_discarded_after_scene_switch() {
     let old = scene(&owner);
     // Pause a worker after dequeue, then finish the same resources for the new scene first.
     assert!(queue_doc(&owner, old, "shared.udoc"));
-    let in_flight = owner.next_task();
+    let in_flight = owner.state.lock().unwrap().queue.pop_front().unwrap();
     let slow_root = owner.request_scene();
     let current = scene(&owner);
     assert_eq!(owner.begin_scene(slow_root), None);
@@ -118,11 +116,15 @@ fn rapid_scene_switches_enforce_cancellation_and_memory_limits() {
         put_texture(&owner, current, "over", vec![4]);
         assert_eq!(owner.clear(previous), 0);
         {
-            let st = owner.state.lock().unwrap();
+            let mut st = owner.state.lock().unwrap();
             assert_eq!(st.queue.len(), 1);
             assert_eq!(st.queue[0].generation(), current);
             assert_eq!(st.dispatched_docs.len(), 1);
-            assert!(st.dispatched_docs.contains_key(&current));
+            assert!(!st.reserve_doc(current, "current.udoc"));
+            for index in 1..ANDROID_PREFETCH_MAX_DOCS {
+                assert!(st.reserve_doc(current, &format!("{index}.udoc")));
+            }
+            assert!(!st.reserve_doc(current, "over.udoc"));
             assert_eq!(st.doc_bytes, ANDROID_PREFETCH_DOCS_MAX_BYTES);
             assert_eq!(st.texture_bytes, ANDROID_PREFETCH_TEXTURE_MAX_BYTES);
             assert!(!st.docs.contains_key("over"));
@@ -219,7 +221,10 @@ fn android_follow_prefetch_orders_docs_audio_textures_and_respects_cancel_and_ca
 
     let generation = prefetch().next_asset_generation();
     let guids = [guid_tex_bytes, guid_audio_bytes, guid_doc_bytes];
-    let tasks = prefetch().collect_follow_tasks(generation, &guids, 1);
+    let mut tasks = VecDeque::new();
+    prefetch()
+        .collect_follow_tasks(generation, &guids, 1)
+        .enqueue_into(&mut tasks);
     assert_eq!(tasks.len(), 3);
     assert!(matches!(tasks[0], AndroidPrefetchTask::Doc { .. }));
     assert!(matches!(tasks[1], AndroidPrefetchTask::Audio { .. }));
@@ -529,29 +534,26 @@ fn scene_prefetch_walks_multi_hop_prefabs_umesh_prioritizes_docs_and_skips_consu
         generation: 1,
         asset: Arc::clone(&dummy_asset),
     });
-    enqueue_android_prefetch_into_queue(
-        &mut q,
-        vec![
-            AndroidPrefetchTask::Doc {
-                generation: 1,
-                pack_path: "assets/doc_a.udoc".into(),
-                local_file: tmp.join("assets/doc_a.udoc"),
-                follow_depth: 2,
-            },
-            AndroidPrefetchTask::Doc {
-                generation: 1,
-                pack_path: "assets/doc_b.udoc".into(),
-                local_file: tmp.join("assets/doc_b.udoc"),
-                follow_depth: 2,
-            },
-            AndroidPrefetchTask::UmeshDocs {
-                generation: 1,
-                pack_path: "assets/model.umesh".into(),
-                local_file: tmp.join("assets/model.umesh"),
-                follow_depth: 1,
-            },
-        ],
-    );
+    let mut batch = PrefetchBatch::new(1);
+    batch.push(AndroidPrefetchTask::Doc {
+        generation: 1,
+        pack_path: "assets/doc_a.udoc".into(),
+        local_file: tmp.join("assets/doc_a.udoc"),
+        follow_depth: 2,
+    });
+    batch.push(AndroidPrefetchTask::Doc {
+        generation: 1,
+        pack_path: "assets/doc_b.udoc".into(),
+        local_file: tmp.join("assets/doc_b.udoc"),
+        follow_depth: 2,
+    });
+    batch.push(AndroidPrefetchTask::UmeshDocs {
+        generation: 1,
+        pack_path: "assets/model.umesh".into(),
+        local_file: tmp.join("assets/model.umesh"),
+        follow_depth: 1,
+    });
+    batch.enqueue_into(&mut q);
     let order: Vec<&str> = q
         .iter()
         .map(|t| match t {

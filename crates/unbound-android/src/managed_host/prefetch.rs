@@ -116,23 +116,50 @@ pub(super) fn prefetch() -> &'static Prefetch {
     OWNER.get_or_init(Prefetch::default)
 }
 
-/// Inserts `.udoc` graph-discovery tasks at the front of `q` (preserving their batch order) so
-/// lightweight transitive dependency discovery never starves behind slow texture/model decodes,
-/// while appending heavier `.umesh`, audio, and texture tasks at the back.
-fn enqueue_android_prefetch_into_queue(
-    q: &mut VecDeque<AndroidPrefetchTask>,
-    tasks: Vec<AndroidPrefetchTask>,
-) {
-    let mut doc_tasks = Vec::new();
-    for task in tasks {
-        if matches!(task, AndroidPrefetchTask::Doc { .. }) {
-            doc_tasks.push(task);
-        } else {
-            q.push_back(task);
+struct PrefetchBatch {
+    generation: u64,
+    docs: Vec<AndroidPrefetchTask>,
+    meshes: Vec<AndroidPrefetchTask>,
+    audio: Vec<AndroidPrefetchTask>,
+    textures: Vec<AndroidPrefetchTask>,
+}
+
+impl PrefetchBatch {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            docs: Vec::new(),
+            meshes: Vec::new(),
+            audio: Vec::new(),
+            textures: Vec::new(),
         }
     }
-    for task in doc_tasks.into_iter().rev() {
-        q.push_front(task);
+
+    fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+            && self.meshes.is_empty()
+            && self.audio.is_empty()
+            && self.textures.is_empty()
+    }
+
+    fn push(&mut self, task: AndroidPrefetchTask) {
+        debug_assert_eq!(task.generation(), self.generation);
+        match task {
+            AndroidPrefetchTask::Doc { .. } => self.docs.push(task),
+            AndroidPrefetchTask::UmeshDocs { .. } => self.meshes.push(task),
+            AndroidPrefetchTask::Audio { .. } => self.audio.push(task),
+            AndroidPrefetchTask::Texture { .. } => self.textures.push(task),
+        }
+    }
+
+    /// Keep discovery ahead of heavy work while preserving order within each batch.
+    fn enqueue_into(self, queue: &mut VecDeque<AndroidPrefetchTask>) {
+        for doc in self.docs.into_iter().rev() {
+            queue.push_front(doc);
+        }
+        queue.extend(self.meshes);
+        queue.extend(self.audio);
+        queue.extend(self.textures);
     }
 }
 
@@ -245,36 +272,25 @@ impl Prefetch {
         freed
     }
 
-    fn enqueue(
-        &self,
-        generation: u64,
-        paths: HashSet<String>,
-        tasks: Vec<AndroidPrefetchTask>,
-    ) -> bool {
+    fn enqueue(&self, batch: PrefetchBatch, paths: HashSet<String>) -> bool {
         let Ok(mut st) = self.state.lock() else {
             return false;
         };
         // A scene switch can race both root discovery and follow-up work after a decode.
-        if generation <= st.cleared_through {
+        if batch.generation <= st.cleared_through {
             return false;
         }
-        debug_assert!(tasks.iter().all(|task| task.generation() == generation));
         if !paths.is_empty() {
-            st.dispatched_docs.insert(generation, paths);
+            st.dispatched_docs.insert(batch.generation, paths);
         }
-        enqueue_android_prefetch_into_queue(&mut st.queue, tasks);
+        batch.enqueue_into(&mut st.queue);
         self.ready.notify_all();
         true
     }
 
-    fn submit(
-        &'static self,
-        generation: u64,
-        paths: HashSet<String>,
-        tasks: Vec<AndroidPrefetchTask>,
-    ) -> bool {
-        if tasks.is_empty() {
-            return !self.cancelled(generation);
+    fn submit(&'static self, batch: PrefetchBatch, paths: HashSet<String>) -> bool {
+        if batch.is_empty() {
+            return !self.cancelled(batch.generation);
         }
         self.workers.get_or_init(|| {
             let count = std::thread::available_parallelism()
@@ -287,7 +303,7 @@ impl Prefetch {
                     .spawn(move || self.worker_loop());
             }
         });
-        self.enqueue(generation, paths, tasks)
+        self.enqueue(batch, paths)
     }
 
     fn next_task(&self) -> AndroidPrefetchTask {
@@ -407,7 +423,7 @@ impl Prefetch {
         {
             let follow_tasks =
                 self.collect_follow_tasks(generation, &guids, follow_depth.saturating_sub(1));
-            self.submit(generation, HashSet::new(), follow_tasks);
+            self.submit(follow_tasks, HashSet::new());
         }
         self.insert_doc(generation, pack_path, decoded);
     }
@@ -417,9 +433,10 @@ impl Prefetch {
         generation: u64,
         guids: &[[u8; 16]],
         next_follow_depth: u8,
-    ) -> Vec<AndroidPrefetchTask> {
+    ) -> PrefetchBatch {
+        let mut batch = PrefetchBatch::new(generation);
         if guids.is_empty() || self.cancelled(generation) {
-            return Vec::new();
+            return batch;
         }
         let mut candidate_hex: Vec<String> = guids
             .iter()
@@ -428,17 +445,12 @@ impl Prefetch {
         candidate_hex.sort();
         candidate_hex.dedup();
 
-        let mut doc_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-        let mut umesh_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-        let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-        let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-
         let Ok(table) = extracted_assets().lock() else {
-            return Vec::new();
+            return batch;
         };
         let mut st = self.state.lock().ok();
         if st.as_ref().is_some_and(|s| s.cleared_through >= generation) {
-            return Vec::new();
+            return batch;
         }
         for hex in candidate_hex {
             let Some(asset) = table.by_guid.get(&hex) else {
@@ -451,12 +463,12 @@ impl Prefetch {
                 }) {
                     continue;
                 }
-                tex_tasks.push(AndroidPrefetchTask::Texture {
+                batch.push(AndroidPrefetchTask::Texture {
                     generation,
                     asset: Arc::clone(asset),
                 });
             } else if asset.kind.eq_ignore_ascii_case("audio") {
-                audio_tasks.push(AndroidPrefetchTask::Audio {
+                batch.push(AndroidPrefetchTask::Audio {
                     generation,
                     asset: Arc::clone(asset),
                 });
@@ -470,7 +482,7 @@ impl Prefetch {
                     .as_mut()
                     .is_some_and(|s| s.reserve_doc(generation, &asset.pack_path))
                 {
-                    doc_tasks.push(AndroidPrefetchTask::Doc {
+                    batch.push(AndroidPrefetchTask::Doc {
                         generation,
                         pack_path: asset.pack_path.clone(),
                         local_file: asset.local_file.clone(),
@@ -487,7 +499,7 @@ impl Prefetch {
                     .as_mut()
                     .is_some_and(|s| s.reserve_doc(generation, &asset.pack_path))
                 {
-                    umesh_tasks.push(AndroidPrefetchTask::UmeshDocs {
+                    batch.push(AndroidPrefetchTask::UmeshDocs {
                         generation,
                         pack_path: asset.pack_path.clone(),
                         local_file: asset.local_file.clone(),
@@ -496,19 +508,7 @@ impl Prefetch {
                 }
             }
         }
-        drop(st);
-        drop(table);
-
-        // Queue `.udoc` docs first (pushed to queue front so dependency discovery completes before
-        // heavy decodes), followed by `.umesh` doc blobs, audio clip prefetch, then textures.
-        let mut all = Vec::with_capacity(
-            doc_tasks.len() + umesh_tasks.len() + audio_tasks.len() + tex_tasks.len(),
-        );
-        all.extend(doc_tasks);
-        all.extend(umesh_tasks);
-        all.extend(audio_tasks);
-        all.extend(tex_tasks);
-        all
+        batch
     }
 
     pub(super) fn mark_texture_consumed(&self, guid: &str) {
@@ -623,10 +623,7 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
         return Ok(SKIPPED.to_owned());
     };
 
-    let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-    let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-    let mut doc_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-    let mut umesh_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+    let mut batch = PrefetchBatch::new(generation);
     let mut tex_guids: Vec<String> = Vec::new();
     let mut other_guids: Vec<String> = Vec::new();
     let mut seen_doc_paths: HashSet<String> = HashSet::new();
@@ -638,12 +635,12 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
             };
             if asset.kind.eq_ignore_ascii_case("texture") {
                 tex_guids.push(hex);
-                tex_tasks.push(AndroidPrefetchTask::Texture {
+                batch.push(AndroidPrefetchTask::Texture {
                     generation,
                     asset: Arc::clone(asset),
                 });
             } else if asset.kind.eq_ignore_ascii_case("audio") {
-                audio_tasks.push(AndroidPrefetchTask::Audio {
+                batch.push(AndroidPrefetchTask::Audio {
                     generation,
                     asset: Arc::clone(asset),
                 });
@@ -657,7 +654,7 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
                 if seen_doc_paths.len() < ANDROID_PREFETCH_MAX_DOCS
                     && seen_doc_paths.insert(asset.pack_path.clone())
                 {
-                    doc_tasks.push(AndroidPrefetchTask::Doc {
+                    batch.push(AndroidPrefetchTask::Doc {
                         generation,
                         pack_path: asset.pack_path.clone(),
                         local_file: asset.local_file.clone(),
@@ -673,7 +670,7 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
                 if seen_doc_paths.len() < ANDROID_PREFETCH_MAX_DOCS
                     && seen_doc_paths.insert(asset.pack_path.clone())
                 {
-                    umesh_tasks.push(AndroidPrefetchTask::UmeshDocs {
+                    batch.push(AndroidPrefetchTask::UmeshDocs {
                         generation,
                         pack_path: asset.pack_path.clone(),
                         local_file: asset.local_file.clone(),
@@ -698,18 +695,9 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
     // Reverse worker texture order relative to `reported` so background workers decode from the
     // tail while managed `stepPreload` imports from the head, avoiding simultaneous duplicate
     // decode collisions on the first textures.
-    tex_tasks.reverse();
+    batch.textures.reverse();
 
-    // Queue `.udoc` docs FIRST (pushed to queue front so multi-hop discovery completes first),
-    // followed by `.umesh` doc blobs, audio clip prefetch, then heavy texture decodes.
-    let mut all_tasks = Vec::with_capacity(
-        doc_tasks.len() + umesh_tasks.len() + audio_tasks.len() + tex_tasks.len(),
-    );
-    all_tasks.extend(doc_tasks);
-    all_tasks.extend(umesh_tasks);
-    all_tasks.extend(audio_tasks);
-    all_tasks.extend(tex_tasks);
-    if !prefetch().submit(generation, seen_doc_paths, all_tasks) {
+    if !prefetch().submit(batch, seen_doc_paths) {
         return Ok(SKIPPED.to_owned());
     }
 
@@ -731,10 +719,7 @@ pub(super) fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<St
         return Ok(r#"{"generation":0}"#.to_string());
     }
     let generation = prefetch().next_asset_generation();
-    let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-    let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-    let mut doc_tasks: Vec<AndroidPrefetchTask> = Vec::new();
-    let mut umesh_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+    let mut batch = PrefetchBatch::new(generation);
     let mut seen: HashSet<String> = HashSet::with_capacity(req.guids.len());
     let mut seen_doc_paths: HashSet<String> = HashSet::new();
     if let Ok(table) = extracted_assets().lock() {
@@ -747,12 +732,12 @@ pub(super) fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<St
                 continue;
             };
             if asset.kind.eq_ignore_ascii_case("texture") {
-                tex_tasks.push(AndroidPrefetchTask::Texture {
+                batch.push(AndroidPrefetchTask::Texture {
                     generation,
                     asset: Arc::clone(asset),
                 });
             } else if asset.kind.eq_ignore_ascii_case("audio") {
-                audio_tasks.push(AndroidPrefetchTask::Audio {
+                batch.push(AndroidPrefetchTask::Audio {
                     generation,
                     asset: Arc::clone(asset),
                 });
@@ -764,7 +749,7 @@ pub(super) fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<St
                     .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
                 && seen_doc_paths.insert(asset.pack_path.clone())
             {
-                doc_tasks.push(AndroidPrefetchTask::Doc {
+                batch.push(AndroidPrefetchTask::Doc {
                     generation,
                     pack_path: asset.pack_path.clone(),
                     local_file: asset.local_file.clone(),
@@ -778,7 +763,7 @@ pub(super) fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<St
                     .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
                 && seen_doc_paths.insert(asset.pack_path.clone())
             {
-                umesh_tasks.push(AndroidPrefetchTask::UmeshDocs {
+                batch.push(AndroidPrefetchTask::UmeshDocs {
                     generation,
                     pack_path: asset.pack_path.clone(),
                     local_file: asset.local_file.clone(),
@@ -787,14 +772,7 @@ pub(super) fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<St
             }
         }
     }
-    let mut all_tasks = Vec::with_capacity(
-        doc_tasks.len() + umesh_tasks.len() + audio_tasks.len() + tex_tasks.len(),
-    );
-    all_tasks.extend(doc_tasks);
-    all_tasks.extend(umesh_tasks);
-    all_tasks.extend(audio_tasks);
-    all_tasks.extend(tex_tasks);
-    if all_tasks.is_empty() || !prefetch().submit(generation, seen_doc_paths, all_tasks) {
+    if batch.is_empty() || !prefetch().submit(batch, seen_doc_paths) {
         return Ok(r#"{"generation":0}"#.to_string());
     }
     Ok(serde_json::json!({ "generation": generation }).to_string())
