@@ -515,7 +515,6 @@ namespace UnityEngine
         {
             s_AutoSkyboxProbeCache.Clear();
             s_AutoSkyboxReflectionCache.Clear();
-            s_LastSkyMatKeyInstanceId = 0;
             PruneUnreferencedAutoSkyboxReflections();
         }
 
@@ -1161,11 +1160,6 @@ namespace UnityEngine
             new List<(AutoSkyboxProbeCacheKey, SphericalHarmonicsL2)>(MaxAutoSkyboxCacheEntries);
         static readonly List<(AutoSkyboxReflectionCacheKey Key, Cubemap Value)> s_AutoSkyboxReflectionCache =
             new List<(AutoSkyboxReflectionCacheKey, Cubemap)>(MaxAutoSkyboxCacheEntries);
-        static int s_LastSkyMatKeyInstanceId;
-        static int s_LastSkyMatKeyVersion;
-        static int s_LastSkyMatKeyTexSyncEpoch;
-        static int s_LastSkyMatKeyTexDestroyedEpoch;
-        static AutoSkyboxMaterialKey s_LastSkyMatKey;
         static readonly System.Collections.Generic.HashSet<Cubemap> s_OwnedAutoSkyboxReflections = new System.Collections.Generic.HashSet<Cubemap>();
         internal static Func<SphericalHarmonicsL2?> s_BakeAutoSkyboxProbeForTests;
         internal static Func<int, bool, Cubemap> s_BakeAutoSkyboxReflectionForTests;
@@ -1205,23 +1199,14 @@ namespace UnityEngine
         {
             if (sky == null || sky.m_Destroyed)
                 return default;
-            int id = sky.GetInstanceID();
-            int ver = sky.m_Version;
-            int texSync = Texture.s_SyncEpoch;
-            int texDest = Texture.s_DestroyedEpoch;
-            if (id == s_LastSkyMatKeyInstanceId
-                && ver == s_LastSkyMatKeyVersion
-                && texSync == s_LastSkyMatKeyTexSyncEpoch
-                && texDest == s_LastSkyMatKeyTexDestroyedEpoch
-                && !sky.HasParent)
-            {
-                return s_LastSkyMatKey;
-            }
 
-            // Reading sky.shader ensures Material Variant inheritance is synced before inspecting
-            // property dictionaries.
+            // Sync Material Variant inheritance explicitly before reading shader and property maps.
+            sky.Inherit();
             var shader = sky.shader;
             string shaderName = shader != null && !shader.m_Destroyed ? (shader.name ?? "") : "";
+            if (sky.m_Buffers.Count > 0 || sky.m_Arrays.Count > 0)
+                return new AutoSkyboxMaterialKey(cacheable: false, 0UL, 0UL, shaderName);
+
             ulong h1 = 14695981039346656037UL;
             ulong h2 = 0x243F6A8885A308D3UL;
             MixString(ref h1, ref h2, shaderName);
@@ -1308,9 +1293,10 @@ namespace UnityEngine
                     var tex = slot.Texture;
                     if (tex != null && !tex.m_Destroyed)
                     {
-                        if (tex is RenderTexture)
+                        if (tex is RenderTexture || (tex is Cubemap cube && !cube.IsPersistentAsset && cube.isReadable))
                         {
-                            // RenderTexture contents can change without bumping Material.m_Version.
+                            // RenderTexture and runtime-writable Cubemap contents can mutate in
+                            // place without bumping Material.m_Version or Texture.updateCount.
                             cacheable = false;
                             break;
                         }
@@ -1350,17 +1336,18 @@ namespace UnityEngine
                 for (int i = 0; i < kws.Length; i++)
                     MixString(ref h1, ref h2, kws[i]);
             }
-
-            var result = new AutoSkyboxMaterialKey(cacheable, h1, h2, shaderName);
-            if (!sky.HasParent)
+            if (cacheable && Shader.s_GlobalKeywords.Count > 0)
             {
-                s_LastSkyMatKeyInstanceId = id;
-                s_LastSkyMatKeyVersion = ver;
-                s_LastSkyMatKeyTexSyncEpoch = texSync;
-                s_LastSkyMatKeyTexDestroyedEpoch = texDest;
-                s_LastSkyMatKey = result;
+                var gKws = new string[Shader.s_GlobalKeywords.Count];
+                int idx = 0;
+                foreach (var kw in Shader.s_GlobalKeywords) gKws[idx++] = kw;
+                Array.Sort(gKws, StringComparer.Ordinal);
+                MixHash(ref h1, ref h2, 0x610BA107UL ^ (ulong)gKws.Length);
+                for (int i = 0; i < gKws.Length; i++)
+                    MixString(ref h1, ref h2, gKws[i]);
             }
-            return result;
+
+            return new AutoSkyboxMaterialKey(cacheable, h1, h2, shaderName);
         }
 
         static bool TryGetCachedAutoSkyboxProbe(in AutoSkyboxProbeCacheKey key, out SphericalHarmonicsL2 value)
@@ -1616,8 +1603,8 @@ namespace UnityEngine
                     finally
                     {
                         LightingGlobals.s_AutoSkyboxSunOverride = prevOverride;
+                        ClearAutoSkyboxSunSnapshotIfDone();
                     }
-                    ClearAutoSkyboxSunSnapshotIfDone();
                     if (bakedProbe.HasValue)
                     {
                         StoreCachedAutoSkyboxProbe(in probeKey, bakedProbe.Value);

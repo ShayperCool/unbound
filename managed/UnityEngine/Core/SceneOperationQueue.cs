@@ -128,14 +128,20 @@ namespace UnityEngine.SceneManagement
             Enqueue(operation, null, work, kind, async: true, frame);
             if (!generation.Retired && last != null && last.Forced)
             {
+                var added = m_Requests[m_Requests.Count - 1];
                 bool deferMobileUnload = kind == Kind.UnloadUnused
                     && (ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer)
                     && !Resources.IsMobileUnloadUnderMemoryPressure();
                 if (!deferMobileUnload)
                 {
-                    var added = m_Requests[m_Requests.Count - 1];
                     added.Forced = true;
                     added.ForcedFrame = last.ForcedFrame;
+                }
+                else
+                {
+                    // Pin position behind the forced LoadScene so same-frame higher-priority
+                    // async requests cannot leapfrog this BlocksLoader barrier via SortEligible.
+                    added.Started = true;
                 }
             }
         }

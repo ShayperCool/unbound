@@ -198,6 +198,41 @@ namespace Unbound.Tests
                     Assert.True(load2.isDone);
                     Assert.Equal(new[] { "load1", "unload1", "load2" }, events);
                 }
+
+                // Case E (Barrier control): A same-frame high-priority async request queued behind
+                // a mobile low-pressure LoadScene must NOT leapfrog the deferred UnloadUnused barrier
+                // via SortEligible on frame 1; unload completes first on frame 2, then the asset.
+                ProjectInfo.IsAndroidPlayer = true;
+                Resources.MobileUnloadPressureOverride = () => false;
+                {
+                    var events = new List<string>();
+                    var queue = new SceneOperationQueue(() => 0.0);
+                    var load = new AsyncOperation();
+                    var unload = new AsyncOperation();
+                    var hiPrioAsset = new AsyncOperation();
+                    queue.Enqueue(load, null, () => events.Add("load"), SceneOperationQueue.Kind.Load, async: false, frame: 0);
+                    queue.EnqueueAfterLast(unload, () => events.Add("unload"), SceneOperationQueue.Kind.UnloadUnused, frame: 0);
+                    queue.Enqueue(hiPrioAsset, null, () => events.Add("hiPrioAsset"), SceneOperationQueue.Kind.Asset, async: true, frame: 0);
+                    hiPrioAsset.priority = 10;
+
+                    queue.Prepare(1);
+                    queue.Process(1);
+                    Assert.True(load.isDone);
+                    Assert.False(unload.isDone);
+                    Assert.False(hiPrioAsset.isDone);
+                    Assert.Equal(new[] { "load" }, events);
+
+                    queue.Prepare(2);
+                    queue.Process(2);
+                    Assert.True(unload.isDone);
+                    Assert.False(hiPrioAsset.isDone);
+                    Assert.Equal(new[] { "load", "unload" }, events);
+
+                    queue.Prepare(3);
+                    queue.Process(3);
+                    Assert.True(hiPrioAsset.isDone);
+                    Assert.Equal(new[] { "load", "unload", "hiPrioAsset" }, events);
+                }
             }
             finally
             {
@@ -341,23 +376,59 @@ namespace Unbound.Tests
                 };
 
                 // 1. Singleton-material filtering: C has a unique material and deferred mesh;
-                //    A & B share matShared. Only A & B combine, and C is never hydrated.
+                //    A & B share matShared; D is multi-submesh with unique submesh 0 and shared
+                //    submesh 1 (matShared) so D MUST remain in the batch while C is dropped unhydrated.
                 var matShared = new Material { name = "SharedPairMat" };
                 var matUnique = new Material { name = "UniqueSingletonMat" };
+                var matMultiOnly = new Material { name = "MultiSub0UniqueMat" };
                 var pairMesh = MakeTriangleMesh("PairMesh");
                 var singletonDeferred = MakeDeferredTriangleMesh("SingletonDeferredMesh");
-                created.AddRange(new Object[] { matShared, matUnique, pairMesh, singletonDeferred });
+                var multiSubMesh = new Mesh { name = "MultiSubMesh" };
+                multiSubMesh.vertices = new[]
+                {
+                    new Vector3(0f, 0f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 1f, 0f),
+                    new Vector3(0f, 0f, 1f), new Vector3(1f, 0f, 1f), new Vector3(0f, 1f, 1f),
+                };
+                multiSubMesh.normals = new[]
+                {
+                    Vector3.forward, Vector3.forward, Vector3.forward,
+                    Vector3.forward, Vector3.forward, Vector3.forward,
+                };
+                multiSubMesh.uv = new[]
+                {
+                    Vector2.zero, Vector2.right, Vector2.up,
+                    Vector2.zero, Vector2.right, Vector2.up,
+                };
+                multiSubMesh.uv2 = new[]
+                {
+                    Vector2.zero, Vector2.right, Vector2.up,
+                    Vector2.zero, Vector2.right, Vector2.up,
+                };
+                multiSubMesh.tangents = new[]
+                {
+                    new Vector4(1f, 0f, 0f, 1f), new Vector4(1f, 0f, 0f, 1f), new Vector4(1f, 0f, 0f, 1f),
+                    new Vector4(1f, 0f, 0f, 1f), new Vector4(1f, 0f, 0f, 1f), new Vector4(1f, 0f, 0f, 1f),
+                };
+                multiSubMesh.subMeshCount = 2;
+                multiSubMesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+                multiSubMesh.SetTriangles(new[] { 3, 4, 5 }, 1);
+                created.AddRange(new Object[] { matShared, matUnique, matMultiOnly, pairMesh, singletonDeferred, multiSubMesh });
 
                 var goA = MakeBatchingStaticObject("PairA", pairMesh, matShared, Vector3.zero);
                 var goB = MakeBatchingStaticObject("PairB", pairMesh, matShared, new Vector3(2f, 0f, 0f));
                 var goC = MakeBatchingStaticObject("SingletonC", singletonDeferred, matUnique, new Vector3(4f, 0f, 0f));
-                created.AddRange(new Object[] { goA, goB, goC });
+                var goD = new GameObject("MultiSubD") { m_StaticEditorFlags = 4u };
+                goD.transform.position = new Vector3(6f, 0f, 0f);
+                goD.AddComponent<MeshFilter>().sharedMesh = multiSubMesh;
+                goD.AddComponent<MeshRenderer>().sharedMaterials = new[] { matMultiOnly, matShared };
+                created.AddRange(new Object[] { goA, goB, goC, goD });
 
                 StaticBatchingUtility.ResetDomainState();
                 StaticBatchingUtility.CombineSceneStaticIfNeeded();
                 Assert.Equal(0, hydratorCalls);
                 Assert.True(goA.GetComponent<MeshRenderer>().isPartOfStaticBatch);
                 Assert.True(goB.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.True(goD.GetComponent<MeshRenderer>().isPartOfStaticBatch);
                 Assert.False(goC.GetComponent<MeshRenderer>().isPartOfStaticBatch);
 
                 // Clean up part 1 before part 2.
@@ -365,38 +436,53 @@ namespace Unbound.Tests
                 Object.DestroyImmediate(goA);
                 Object.DestroyImmediate(goB);
                 Object.DestroyImmediate(goC);
+                Object.DestroyImmediate(goD);
 
                 // 2. Mobile SRP GPU-instanced skip: identical (mesh, material) groups with
-                //    enableInstancing=true skip CPU combining & hydration on Android SRP,
-                //    while enableInstancing=false control DOES combine.
+                //    enableInstancing=true AND an instancing-capable shader skip CPU combining &
+                //    hydration on Android SRP, whereas enableInstancing=false OR a shader without
+                //    instancing support (SupportsInstancingFast() == false) DOES combine.
                 ProjectInfo.IsAndroidPlayer = true;
                 ProjectInfo.IsDesktopPlayer = false;
                 var rpAsset = new DummyPipelineAsset();
-                created.Add(rpAsset);
+                var instShader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Tests/SrpAutoInst\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } HLSLPROGRAM\n#pragma vertex v\n#pragma fragment f\n#pragma multi_compile_instancing\nENDHLSL } } }");
+                var noInstShader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Tests/SrpNoAutoInst\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } HLSLPROGRAM\n#pragma vertex v\n#pragma fragment f\nENDHLSL } } }");
+                created.AddRange(new Object[] { rpAsset, instShader, noInstShader });
                 GraphicsSettings.defaultRenderPipeline = rpAsset;
 
-                var instMat = new Material { name = "InstancedSrpMat", enableInstancing = true };
-                var nonInstMat = new Material { name = "NonInstancedSrpMat", enableInstancing = false };
+                Assert.True(instShader.SupportsInstancingFast());
+                Assert.False(noInstShader.SupportsInstancingFast());
+
+                var instMat = new Material(instShader) { name = "InstancedSrpMat", enableInstancing = true };
+                var nonInstMat = new Material(instShader) { name = "NonInstancedSrpMat", enableInstancing = false };
+                var unsupportedInstMat = new Material(noInstShader) { name = "UnsupportedInstSrpMat", enableInstancing = true };
                 var instDeferred = MakeDeferredTriangleMesh("InstancedDeferredMesh");
                 var nonInstDeferred = MakeDeferredTriangleMesh("NonInstancedDeferredMesh");
-                created.AddRange(new Object[] { instMat, nonInstMat, instDeferred, nonInstDeferred });
+                var unsupportedInstDeferred = MakeDeferredTriangleMesh("UnsupportedInstDeferredMesh");
+                created.AddRange(new Object[] { instMat, nonInstMat, unsupportedInstMat, instDeferred, nonInstDeferred, unsupportedInstDeferred });
 
                 var inst1 = MakeBatchingStaticObject("Inst1", instDeferred, instMat, new Vector3(0f, 0f, 0f));
                 var inst2 = MakeBatchingStaticObject("Inst2", instDeferred, instMat, new Vector3(3f, 0f, 0f));
                 var nonInst1 = MakeBatchingStaticObject("NonInst1", nonInstDeferred, nonInstMat, new Vector3(6f, 0f, 0f));
                 var nonInst2 = MakeBatchingStaticObject("NonInst2", nonInstDeferred, nonInstMat, new Vector3(9f, 0f, 0f));
-                created.AddRange(new Object[] { inst1, inst2, nonInst1, nonInst2 });
+                var unsup1 = MakeBatchingStaticObject("Unsup1", unsupportedInstDeferred, unsupportedInstMat, new Vector3(12f, 0f, 0f));
+                var unsup2 = MakeBatchingStaticObject("Unsup2", unsupportedInstDeferred, unsupportedInstMat, new Vector3(15f, 0f, 0f));
+                created.AddRange(new Object[] { inst1, inst2, nonInst1, nonInst2, unsup1, unsup2 });
 
                 hydratorCalls = 0;
                 StaticBatchingUtility.ResetDomainState();
                 StaticBatchingUtility.CombineSceneStaticIfNeeded();
 
-                Assert.Equal(1, hydratorCalls); // Only nonInstDeferred hydrated; instDeferred stayed deferred.
+                Assert.Equal(2, hydratorCalls); // nonInstDeferred + unsupportedInstDeferred hydrated; instDeferred stayed deferred.
                 Assert.True(instDeferred.m_DeferredModel);
                 Assert.False(inst1.GetComponent<MeshRenderer>().isPartOfStaticBatch);
                 Assert.False(inst2.GetComponent<MeshRenderer>().isPartOfStaticBatch);
                 Assert.True(nonInst1.GetComponent<MeshRenderer>().isPartOfStaticBatch);
                 Assert.True(nonInst2.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.True(unsup1.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.True(unsup2.GetComponent<MeshRenderer>().isPartOfStaticBatch);
             }
             finally
             {
@@ -633,7 +719,7 @@ namespace Unbound.Tests
                 sky2.SetTexture("_MainTex", texA2);
                 Assert.NotEqual(sky1.GetInstanceID(), sky2.GetInstanceID());
 
-                ApplyAndSchedule("AutoSkyCache_L2", sky2, sun1);
+                var scene2Data = ApplyAndSchedule("AutoSkyCache_L2", sky2, sun1);
                 var sh2 = RenderSettings.ambientProbe;
                 var cube2 = ReflectionProbe.defaultTexture;
                 // Cache HIT despite distinct Material InstanceID, distinct Texture InstanceID, and SceneUnloaded!
@@ -644,22 +730,27 @@ namespace Unbound.Tests
                 Assert.False(cube2.m_Destroyed);
 
                 // Control 1: Changing a skybox material property (_SkyTint) invalidates the cache.
+                RenderSettings.SceneUnloaded(scene2Data);
                 sky2.SetColor("_SkyTint", new Color(0.9f, 0.2f, 0.1f, 1f));
-                ApplyAndSchedule("AutoSkyCache_L3", sky2, sun1);
+                var scene3Data = ApplyAndSchedule("AutoSkyCache_L3", sky2, sun1);
                 var sh3 = RenderSettings.ambientProbe;
                 var cube3 = ReflectionProbe.defaultTexture;
                 Assert.Equal(2, probeBakes);
                 Assert.Equal(2, reflBakes);
                 Assert.Equal(0.5f, sh3[0, 0]);
                 Assert.NotSame(cube2, cube3);
+                Assert.False(cube1.m_Destroyed); // Still within 2-entry LRU cap (cube1 + cube3).
 
-                // Control 2: Changing the skybox texture asset GUID invalidates the cache.
+                // Control 2: Changing the skybox texture asset GUID invalidates the cache AND
+                // evicts & destroys the oldest unreferenced LRU cubemap (cube1) on the 3rd entry!
+                RenderSettings.SceneUnloaded(scene3Data);
                 sky2.SetTexture("_MainTex", texB);
                 ApplyAndSchedule("AutoSkyCache_L4", sky2, sun1);
                 _ = RenderSettings.ambientProbe;
                 _ = ReflectionProbe.defaultTexture;
                 Assert.Equal(3, probeBakes);
                 Assert.Equal(3, reflBakes);
+                Assert.True(cube1.m_Destroyed);
 
                 // Control 3: Changing sun direction invalidates the cache.
                 sun1Go.transform.eulerAngles = new Vector3(15f, 120f, 0f);
@@ -669,13 +760,22 @@ namespace Unbound.Tests
                 Assert.Equal(4, probeBakes);
                 Assert.Equal(4, reflBakes);
 
-                // Control 4: RenderTexture skybox texture is marked non-cacheable (never served stale).
+                // Control 4: RenderTexture, runtime readable Cubemap, and SetFloatArray materials
+                // are marked non-cacheable (never served stale).
                 var rt = new RenderTexture(16, 16, 0);
-                created.Add(rt);
+                var runtimeCube = new Cubemap(8, TextureFormat.RGBA32, false) { name = "RuntimeCube" };
+                created.AddRange(new Object[] { rt, runtimeCube });
                 var rtSky = MakeSkyMaterial("RtSky");
                 rtSky.SetTexture("_MainTex", rt);
-                var rtKey = RenderSettings.ComputeAutoSkyboxMaterialKey(rtSky);
-                Assert.False(rtKey.Cacheable);
+                Assert.False(RenderSettings.ComputeAutoSkyboxMaterialKey(rtSky).Cacheable);
+
+                var cubeSky = MakeSkyMaterial("RuntimeCubeSky");
+                cubeSky.SetTexture("_Tex", runtimeCube);
+                Assert.False(RenderSettings.ComputeAutoSkyboxMaterialKey(cubeSky).Cacheable);
+
+                var arraySky = MakeSkyMaterial("ArraySky");
+                arraySky.SetFloatArray("_Weights", new[] { 1f, 2f });
+                Assert.False(RenderSettings.ComputeAutoSkyboxMaterialKey(arraySky).Cacheable);
 
                 ApplyAndSchedule("AutoSkyCache_L6", rtSky, sun1);
                 _ = RenderSettings.ambientProbe;
@@ -689,7 +789,68 @@ namespace Unbound.Tests
                 Assert.Equal(6, probeBakes);
                 Assert.Equal(6, reflBakes);
 
-                // Control 5: Application.lowMemory clears the auto-skybox cache immediately.
+                // Control 5: In-place Texture2D.Apply() / IncrementUpdateCount() on the SAME
+                // Material instance invalidates the cache (no stale memoization).
+                var mutTex = new Texture2D(4, 4, TextureFormat.RGBA32, false) { name = "MutableSkyTex" };
+                created.Add(mutTex);
+                var mutSky = MakeSkyMaterial("MutableTexSky");
+                mutSky.SetTexture("_MainTex", mutTex);
+                int beforeMut = probeBakes;
+                ApplyAndSchedule("AutoSkyCache_Mut1", mutSky, sun1);
+                _ = RenderSettings.ambientProbe;
+                _ = ReflectionProbe.defaultTexture;
+                Assert.Equal(beforeMut + 1, probeBakes);
+                mutTex.IncrementUpdateCount();
+                ApplyAndSchedule("AutoSkyCache_Mut2", mutSky, sun1);
+                _ = RenderSettings.ambientProbe;
+                _ = ReflectionProbe.defaultTexture;
+                Assert.Equal(beforeMut + 2, probeBakes);
+                Assert.Equal(beforeMut + 2, reflBakes);
+
+                // Control 6: Material Variant skybox syncs Inherit() when its parent mutates.
+                var parentSky = MakeSkyMaterial("ParentSky");
+                parentSky.SetFloat("_Exposure", 1.0f);
+                var variantSky = new Material(parentSky) { name = "VariantSky" };
+                created.Add(variantSky);
+                variantSky.parent = parentSky;
+                variantSky.RevertAllPropertyOverrides();
+                int beforeVar = probeBakes;
+                ApplyAndSchedule("AutoSkyCache_Var1", variantSky, sun1);
+                _ = RenderSettings.ambientProbe;
+                _ = ReflectionProbe.defaultTexture;
+                Assert.Equal(beforeVar + 1, probeBakes);
+
+                parentSky.SetFloat("_Exposure", 3.5f);
+                ApplyAndSchedule("AutoSkyCache_Var2", variantSky, sun1);
+                _ = RenderSettings.ambientProbe;
+                _ = ReflectionProbe.defaultTexture;
+                Assert.Equal(beforeVar + 2, probeBakes);
+                Assert.Equal(beforeVar + 2, reflBakes);
+
+                // Control 7: Global shader keyword toggle invalidates the cache.
+                const string testGlobalKw = "UNBOUND_TEST_SKYBOX_CACHE_KW";
+                var kwSky = MakeSkyMaterial("GlobalKwSky");
+                kwSky.SetFloat("_Exposure", 4.25f);
+                int beforeKw = probeBakes;
+                ApplyAndSchedule("AutoSkyCache_Kw1", kwSky, sun1);
+                _ = RenderSettings.ambientProbe;
+                _ = ReflectionProbe.defaultTexture;
+                Assert.Equal(beforeKw + 1, probeBakes);
+                try
+                {
+                    Shader.EnableKeyword(testGlobalKw);
+                    ApplyAndSchedule("AutoSkyCache_Kw2", kwSky, sun1);
+                    _ = RenderSettings.ambientProbe;
+                    _ = ReflectionProbe.defaultTexture;
+                    Assert.Equal(beforeKw + 2, probeBakes);
+                    Assert.Equal(beforeKw + 2, reflBakes);
+                }
+                finally
+                {
+                    Shader.DisableKeyword(testGlobalKw);
+                }
+
+                // Control 8: Application.lowMemory clears the auto-skybox cache immediately.
                 var validSky = MakeSkyMaterial("LowMemSky");
                 validSky.SetFloat("_Exposure", 2.0f);
                 ApplyAndSchedule("AutoSkyCache_L8", validSky, sun1);
@@ -721,9 +882,9 @@ namespace Unbound.Tests
                 RenderSettings.ambientMode = prevAmbientMode;
                 RenderSettings.defaultReflectionMode = prevReflMode;
                 RenderSettings.defaultReflectionResolution = prevReflRes;
-                RenderSettings.ClearDomainState();
                 foreach (var sc in createdScenes)
                     if (sc.IsValid()) SceneManager.UnloadSceneAsync(sc);
+                RenderSettings.ClearDomainState();
                 foreach (var obj in created)
                     if (obj != null && !obj.m_Destroyed) Object.DestroyImmediate(obj);
             }

@@ -479,7 +479,7 @@ namespace UnityEngine
                     var mr = cand.Renderer;
                     if (!mr.HasNoPropertyBlocks) continue;
                     var mats = mr.m_Materials;
-                    if (mats == null || mats.Length == 0 || mats[0] == null || !mats[0].enableInstancing) continue;
+                    if (mats == null || mats.Length == 0 || !CanAutoInstanceMaterial(mats[0])) continue;
                     var instKey = (cand.SourceMesh, cand.PrimaryMaterialId);
                     instCounts[instKey] = instCounts.TryGetValue(instKey, out int n) ? n + 1 : 1;
                 }
@@ -493,7 +493,7 @@ namespace UnityEngine
                         if (cand.LightmapIndex < 0 && cand.SourceMesh.m_SubMeshes.Count == 1 && cand.Renderer.HasNoPropertyBlocks)
                         {
                             var mats = cand.Renderer.m_Materials;
-                            if (mats != null && mats.Length > 0 && mats[0] != null && mats[0].enableInstancing
+                            if (mats != null && mats.Length > 0 && CanAutoInstanceMaterial(mats[0])
                                 && instCounts.TryGetValue((cand.SourceMesh, cand.PrimaryMaterialId), out int n) && n >= 2)
                             {
                                 alreadyInstanced = true;
@@ -897,7 +897,7 @@ namespace UnityEngine
             combined.ClearReleasedCpuState();
             combined.m_Dirty = true;
             var combinedBounds = new Bounds();
-            if (minX <= maxX)
+            if (minX <= maxX && minY <= maxY && minZ <= maxZ)
                 combinedBounds.SetMinMax(new Vector3(minX, minY, minZ), new Vector3(maxX, maxY, maxZ));
             combined.SetCanvasTransformedBounds(combinedBounds);
 
@@ -991,6 +991,10 @@ namespace UnityEngine
             invT.m22 = (m.m00 * m.m11 - m.m01 * m.m10) * invDet;
             return true;
         }
+
+        static bool CanAutoInstanceMaterial(Material mat) =>
+            mat != null && !mat.m_Destroyed && mat.enableInstancing
+            && mat.shader != null && !mat.shader.m_Destroyed && mat.shader.SupportsInstancingFast();
 
         static bool HasDisableBatchingMaterial(Material[] mats)
         {
