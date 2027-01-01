@@ -599,6 +599,7 @@ mod app_loop {
     #[unsafe(no_mangle)]
     pub fn android_main(app: AndroidApp) {
         crate::android_tracing::install();
+        crate::managed_host::configure_native_allocator();
         std::panic::set_hook(Box::new(|info| {
             let bt = format_android_backtrace();
             crate::android_log_error(&format!("Unbound panic: {info}\n{bt}"));
