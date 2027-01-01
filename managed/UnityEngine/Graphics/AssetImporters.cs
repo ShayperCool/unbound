@@ -226,90 +226,6 @@ namespace Unbound.Runtime
 
         internal static void EnsureRegistered() { }
 
-        sealed class SpriteJson
-        {
-            public long FileId { get; set; }
-            public string Name { get; set; }
-            /// <summary>The .meta's spriteID (the GUID of the sprite's Sprite Editor rect).</summary>
-            public string SpriteId { get; set; }
-            public float[] Rect { get; set; }
-            public float[] Pivot { get; set; }
-            public float[] Border { get; set; }
-            public float PixelsPerUnit { get; set; }
-            public int MeshType { get; set; }
-            /// <summary>Polygon sprite mode.</summary>
-            public bool Polygon { get; set; }
-            public MeshJson Mesh { get; set; }
-            public float[] TextureRectBounds { get; set; }
-            public float[][][] Physics { get; set; }
-            public float[][] Vertices { get; set; }
-            public int[] Indices { get; set; }
-            public List<WeightJson> Weights { get; set; }
-            public List<BoneJson> Bones { get; set; }
-            public List<SecondaryJson> SecondaryTextures { get; set; }
-        }
-
-        sealed class MeshJson
-        {
-            public float[][] Vertices { get; set; }
-            public float[][] Uv { get; set; }
-            public int[] Triangles { get; set; }
-        }
-
-        sealed class SecondaryJson
-        {
-            public string Name { get; set; }
-            public string Guid { get; set; }
-        }
-
-        sealed class WeightJson
-        {
-            public float[] Weights { get; set; }
-            public int[] Bones { get; set; }
-        }
-
-        sealed class BoneJson
-        {
-            public string Name { get; set; }
-            public string Guid { get; set; }
-            public float[] Position { get; set; }
-            public float[] Rotation { get; set; }
-            public float Length { get; set; }
-            public int ParentId { get; set; }
-            public uint Color { get; set; }
-        }
-
-        /// <summary>The authored mesh and skin of an imported sprite, when it has them.</summary>
-        static void ImportSkin(Sprite sprite, SpriteJson s)
-        {
-            var vertices = s.Vertices == null ? null : Array.ConvertAll(s.Vertices, v => new Vector2(v[0], v[1]));
-            var triangles = s.Indices == null ? null : Array.ConvertAll(s.Indices, i => (ushort)i);
-            var weights = s.Weights == null || s.Weights.Count == 0 ? null : s.Weights.ConvertAll(w => new BoneWeight
-            {
-                weight0 = w.Weights[0], weight1 = w.Weights[1], weight2 = w.Weights[2], weight3 = w.Weights[3],
-                boneIndex0 = w.Bones[0], boneIndex1 = w.Bones[1], boneIndex2 = w.Bones[2], boneIndex3 = w.Bones[3],
-            }).ToArray();
-            var bones = s.Bones == null ? null : s.Bones.ConvertAll(b => new UnityEngine.U2D.SpriteBone
-            {
-                name = b.Name,
-                guid = b.Guid,
-                position = new Vector3(b.Position[0], b.Position[1], b.Position[2]),
-                rotation = new Quaternion(b.Rotation[0], b.Rotation[1], b.Rotation[2], b.Rotation[3]),
-                length = b.Length,
-                parentId = b.ParentId,
-                color = new Color32((byte)b.Color, (byte)(b.Color >> 8), (byte)(b.Color >> 16), (byte)(b.Color >> 24)),
-            }).ToArray();
-            sprite.SetImportedMesh(vertices, triangles, weights, bones);
-        }
-
-        sealed class SpritesJson
-        {
-            public string Name { get; set; }
-            public List<SpriteJson> Sprites { get; set; }
-        }
-
-        static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-
         internal static string TextureImportFailureMessage(int status) =>
             status == Native.ImportTextureGitLfsPointer
                 ? "file is an unpulled Git LFS pointer (run 'git lfs pull')"
@@ -392,28 +308,7 @@ namespace Unbound.Runtime
         {
             var req = "{\"guid\":\"" + JsonEncodedText.Encode(key ?? "") + "\"}";
             var json = Native.Call("texture-sprites", req);
-            if (ProjectInfo.IsIosPlayer)
-                return ParseImportedSpritesAot(texture, name, json);
-            var sprites = JsonSerializer.Deserialize<SpritesJson>(json, s_Json);
-            var result = new List<(long, Sprite)>(sprites.Sprites.Count);
-            foreach (var s in sprites.Sprites)
-            {
-                var sprite = Sprite.FromImport(texture, string.IsNullOrEmpty(s.Name) ? name : s.Name,
-                    new Rect(s.Rect[0], s.Rect[1], s.Rect[2], s.Rect[3]),
-                    new Vector2(s.Pivot[0], s.Pivot[1]),
-                    new Vector4(s.Border[0], s.Border[1], s.Border[2], s.Border[3]),
-                    s.PixelsPerUnit, s.MeshType, Points(s.Mesh?.Vertices), Points(s.Mesh?.Uv),
-                    s.Mesh?.Triangles == null ? null : Array.ConvertAll(s.Mesh.Triangles, i => (ushort)i),
-                    s.TextureRectBounds is { Length: 4 } t ? new Rect(t[0], t[1], t[2], t[3]) : (Rect?)null,
-                    Paths(s.Physics));
-                ImportSkin(sprite, s);
-                if (!string.IsNullOrEmpty(s.SpriteId)) sprite.m_SpriteID = new AssetGuid(s.SpriteId);
-                sprite.m_IsPolygon = s.Polygon;
-                if (s.SecondaryTextures != null && s.SecondaryTextures.Count > 0)
-                    sprite.SetImportedSecondaryTextures(s.SecondaryTextures.ConvertAll(t => (t.Name, t.Guid)).ToArray());
-                result.Add((s.FileId, sprite));
-            }
-            return result;
+            return ParseImportedSpritesAot(texture, name, json);
         }
 
         internal static List<(long FileId, Sprite Sprite)> ParseImportedSpritesAot(Texture2D texture, string fallbackName, string json)
@@ -423,6 +318,7 @@ namespace Unbound.Runtime
             using var doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("sprites", out var arr) || arr.ValueKind != JsonValueKind.Array)
                 return result;
+            result.Capacity = arr.GetArrayLength();
             foreach (var s in arr.EnumerateArray())
             {
                 long fileId = s.TryGetProperty("fileId", out var fid) && fid.TryGetInt64(out var fv) ? fv : 21300000;
@@ -492,6 +388,7 @@ namespace Unbound.Runtime
                     meshTris,
                     texRectBounds,
                     physics);
+                ImportSkinAot(sprite, s);
                 if (s.TryGetProperty("spriteId", out var sid))
                 {
                     var sidStr = sid.GetString();
@@ -517,6 +414,74 @@ namespace Unbound.Runtime
             return result;
         }
 
+        /// <summary>The authored mesh and skin of an imported sprite parsed directly from
+        /// <see cref="JsonElement"/> without reflection-based deserialization.</summary>
+        static void ImportSkinAot(Sprite sprite, JsonElement s)
+        {
+            Vector2[] vertices = ParsePointsAot(s, "vertices");
+            ushort[] triangles = null;
+            if (s.TryGetProperty("indices", out var indEl) && indEl.ValueKind == JsonValueKind.Array)
+            {
+                triangles = new ushort[indEl.GetArrayLength()];
+                int idx = 0;
+                foreach (var item in indEl.EnumerateArray())
+                    triangles[idx++] = (ushort)item.GetInt32();
+            }
+            BoneWeight[] weights = null;
+            if (s.TryGetProperty("weights", out var wEl) && wEl.ValueKind == JsonValueKind.Array && wEl.GetArrayLength() > 0)
+            {
+                weights = new BoneWeight[wEl.GetArrayLength()];
+                int idx = 0;
+                foreach (var item in wEl.EnumerateArray())
+                {
+                    var bw = new BoneWeight();
+                    if (item.TryGetProperty("weights", out var wArr) && wArr.ValueKind == JsonValueKind.Array && wArr.GetArrayLength() >= 4)
+                    {
+                        bw.weight0 = wArr[0].GetSingle();
+                        bw.weight1 = wArr[1].GetSingle();
+                        bw.weight2 = wArr[2].GetSingle();
+                        bw.weight3 = wArr[3].GetSingle();
+                    }
+                    if (item.TryGetProperty("bones", out var bArr) && bArr.ValueKind == JsonValueKind.Array && bArr.GetArrayLength() >= 4)
+                    {
+                        bw.boneIndex0 = bArr[0].GetInt32();
+                        bw.boneIndex1 = bArr[1].GetInt32();
+                        bw.boneIndex2 = bArr[2].GetInt32();
+                        bw.boneIndex3 = bArr[3].GetInt32();
+                    }
+                    weights[idx++] = bw;
+                }
+            }
+            UnityEngine.U2D.SpriteBone[] bones = null;
+            if (s.TryGetProperty("bones", out var bonesEl) && bonesEl.ValueKind == JsonValueKind.Array)
+            {
+                int boneCount = bonesEl.GetArrayLength();
+                bones = boneCount == 0 ? Array.Empty<UnityEngine.U2D.SpriteBone>() : new UnityEngine.U2D.SpriteBone[boneCount];
+                int idx = 0;
+                foreach (var item in bonesEl.EnumerateArray())
+                {
+                    var pos = Vector3.zero;
+                    if (item.TryGetProperty("position", out var posEl) && posEl.ValueKind == JsonValueKind.Array && posEl.GetArrayLength() >= 3)
+                        pos = new Vector3(posEl[0].GetSingle(), posEl[1].GetSingle(), posEl[2].GetSingle());
+                    var rot = Quaternion.identity;
+                    if (item.TryGetProperty("rotation", out var rotEl) && rotEl.ValueKind == JsonValueKind.Array && rotEl.GetArrayLength() >= 4)
+                        rot = new Quaternion(rotEl[0].GetSingle(), rotEl[1].GetSingle(), rotEl[2].GetSingle(), rotEl[3].GetSingle());
+                    uint color = item.TryGetProperty("color", out var colEl) && colEl.TryGetUInt32(out var cv) ? cv : 0u;
+                    bones[idx++] = new UnityEngine.U2D.SpriteBone
+                    {
+                        name = item.TryGetProperty("name", out var bn) ? bn.GetString() : null,
+                        guid = item.TryGetProperty("guid", out var bg) ? bg.GetString() : null,
+                        position = pos,
+                        rotation = rot,
+                        length = item.TryGetProperty("length", out var bl) && bl.TryGetSingle(out var lv) ? lv : 0f,
+                        parentId = item.TryGetProperty("parentId", out var bp) && bp.TryGetInt32(out var pv) ? pv : -1,
+                        color = new Color32((byte)color, (byte)(color >> 8), (byte)(color >> 16), (byte)(color >> 24)),
+                    };
+                }
+            }
+            sprite.SetImportedMesh(vertices, triangles, weights, bones);
+        }
+
         static Vector2[] ParsePointsAot(JsonElement parent, string name)
         {
             if (!parent.TryGetProperty(name, out var arr) || arr.ValueKind != JsonValueKind.Array)
@@ -527,20 +492,6 @@ namespace Unbound.Runtime
                 result[i++] = pt.ValueKind == JsonValueKind.Array && pt.GetArrayLength() >= 2
                     ? new Vector2(pt[0].GetSingle(), pt[1].GetSingle())
                     : Vector2.zero;
-            return result;
-        }
-
-        static Vector2[] Points(float[][] points) => points == null ? null : Array.ConvertAll(points, p => new Vector2(p[0], p[1]));
-
-        static Vector2[][] Paths(float[][][] paths)
-        {
-            if (paths == null || paths.Length == 0) return null;
-            var result = new Vector2[paths.Length][];
-            for (int i = 0; i < paths.Length; i++)
-            {
-                result[i] = new Vector2[paths[i].Length];
-                for (int j = 0; j < paths[i].Length; j++) result[i][j] = new Vector2(paths[i][j][0], paths[i][j][1]);
-            }
             return result;
         }
     }
