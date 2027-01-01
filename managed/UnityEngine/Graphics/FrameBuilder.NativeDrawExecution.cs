@@ -20,6 +20,7 @@ namespace Unbound.Runtime
             canDirectSubmit && (!streamPending || byteLen >= DirectSubmitMinBytes);
 
         internal static long s_NativeDirectEmitCount;
+        static readonly List<DrawItem> s_PreCollectedCanvasItems = new List<DrawItem>(32);
 
         static unsafe void EmitNativeDirectResult(NativeDrawTableState table, List<string> passTags, in NativeShadowEmitResult res, bool setPassTags = true)
         {
@@ -536,22 +537,69 @@ namespace Unbound.Runtime
             bool needPerObjLights = (perObj & (PerObjectData.LightData | PerObjectData.LightIndices)) != 0;
             uint lightingProfileMask = (lightmaps ? 1u : 0u) | (probes ? 2u : 0u) | (proxyVolumes ? 4u : 0u) | (reflections ? 8u : 0u);
 
-            bool hasActiveSources = false;
+            bool hasNonCanvasSources = false;
+            bool hasActiveCanvasSources = false;
             for (int si = 0; si < Sources.Count; si++)
             {
                 if (Sources[si] is CanvasSystem cs)
                 {
-                    if (cs.HasActiveCameraDraws(context, rangeLow, rangeHigh, layerMask)) { hasActiveSources = true; break; }
+                    if (cs.HasActiveCameraDraws(context, rangeLow, rangeHigh, layerMask))
+                        hasActiveCanvasSources = true;
                 }
                 else
                 {
-                    hasActiveSources = true;
+                    hasNonCanvasSources = true;
                     break;
                 }
             }
-            bool canDirectEmit = data.QueuedVisible.Count == 0 && !BatchCulling.HasOutputsFor(data, false, -1) && !hasActiveSources;
+
+            // If only CanvasSystem sources reported potentially active camera draws (for example
+            // when an unrelated overlay UI update invalidated draw summaries, or when WorldSpace /
+            // Camera canvases draw only Transparent queue items or lack this pass's LightMode tag),
+            // pre-collect and filter them against this pass before disabling native direct emit.
+            bool preCollectedCanvas = false;
+            var preCanvasItems = s_PreCollectedCanvasItems;
+            preCanvasItems.Clear();
+            bool hasActiveSources = hasNonCanvasSources;
+            bool noQueuedOrBrg = data.QueuedVisible.Count == 0 && !BatchCulling.HasOutputsFor(data, false, -1);
+            if (!hasNonCanvasSources && hasActiveCanvasSources && noQueuedOrBrg)
+            {
+                preCollectedCanvas = true;
+                long seqBeforeCanvas = s_Sequence;
+                for (int si = 0; si < Sources.Count; si++)
+                {
+                    if (Sources[si] is CanvasSystem cs)
+                    {
+                        try { cs.CollectCameraDraws(context, preCanvasItems, rangeLow, rangeHigh, layerMask); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                }
+                s_Sequence = seqBeforeCanvas;
+                int write = 0;
+                var preSpan = CollectionsMarshal.AsSpan(preCanvasItems);
+                for (int ci = 0; ci < preSpan.Length; ci++)
+                {
+                    ref readonly var it = ref preSpan[ci];
+                    if (!LeftOutCore(in it, range, in drawing, motion: false, excludeMotion: excludeMotionMeasured, passTags, scratch))
+                    {
+                        if (write != ci) preCanvasItems[write] = it;
+                        write++;
+                    }
+                }
+                if (write < preCanvasItems.Count)
+                    preCanvasItems.RemoveRange(write, preCanvasItems.Count - write);
+                if (write > 0)
+                    hasActiveSources = true;
+            }
+            else if (hasActiveCanvasSources)
+            {
+                hasActiveSources = true;
+            }
+            bool canDirectEmit = noQueuedOrBrg && !hasActiveSources;
             var table = AcquireNativeDrawTable(isShadows: false, RenderWorldNative.PassModeSrpTagged, useSortLayer, lightingProfileMask, passTags, tagged, excludeMotionMeasured);
 
+            try
+            {
             var prevCollecting = s_CollectingList;
             var prevShadows = s_CollectingShadows;
             s_CollectingList = range;
@@ -686,6 +734,7 @@ namespace Unbound.Runtime
                     var r = RenderRegistry.Renderers.SlotAt(slot);
                     if (r is null || r.m_Destroyed)
                     {
+                        table.ClearMeshSlot(slot);
                         RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                             ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
                         continue;
@@ -740,22 +789,41 @@ namespace Unbound.Runtime
                 }
                 BatchCulling.Collect(context, data, filtering, drawing.mainLightIndex, passTags, listItems, ref s_Sequence);
             }
-            for (int sIdx = 0; sIdx < Sources.Count; sIdx++)
+            if (preCollectedCanvas)
             {
-                try
+                for (int ci = 0; ci < preCanvasItems.Count; ci++)
                 {
-                    if (Sources[sIdx] is CanvasSystem cs)
-                        cs.CollectCameraDraws(context, listItems, rangeLow, rangeHigh, layerMask);
-                    else
-                        Sources[sIdx].CollectCameraDraws(context, listItems);
+                    var item = preCanvasItems[ci];
+                    item.Sequence = NextSequence();
+                    item.PreFiltered = true;
+                    listItems.Add(item);
                 }
-                catch (Exception e) { Debug.LogException(e); }
+                preCanvasItems.Clear();
+            }
+            else
+            {
+                for (int sIdx = 0; sIdx < Sources.Count; sIdx++)
+                {
+                    try
+                    {
+                        if (Sources[sIdx] is CanvasSystem cs)
+                            cs.CollectCameraDraws(context, listItems, rangeLow, rangeHigh, layerMask);
+                        else
+                            Sources[sIdx].CollectCameraDraws(context, listItems);
+                    }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
             }
 
             ReplayNativeMixedList(table, data, in drawing, range, passTags, listItems, scratch,
                 isShadows: false, criteria, useSortLayer, useQueue, useFrontToBack, optimizeState, allowAutoInstancing, srpBatcherSetPass,
                 perObj, globalKwBits, tagged, excludeMotionMeasured);
             return true;
+            }
+            finally
+            {
+                preCanvasItems.Clear();
+            }
         }
 
         static unsafe bool TryDrawShadowListNative(CullingData data, in DrawingSettings drawing, in FilteringSettings filtering,
@@ -966,6 +1034,7 @@ namespace Unbound.Runtime
                         var r = RenderRegistry.Renderers.SlotAt(slot);
                         if (r is null || r.m_Destroyed)
                         {
+                            table.ClearMeshSlot(slot);
                             RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                                 ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
                             continue;

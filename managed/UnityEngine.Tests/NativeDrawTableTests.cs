@@ -2549,5 +2549,263 @@ namespace UnityEngine.Tests
             Object.DestroyImmediate(go);
             return (weakSmr, weakRoot);
         }
+
+        [Fact]
+        public void UnrelatedMeshAndRendererEditsKeepDrawTableReusable_TrackedEditsUpdate()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = true;
+
+            var cam = MakeCamera();
+            var meshA = MakeQuadMesh("TrackedMeshA");
+            var meshB = MakeQuadMesh("TrackedMeshB");
+            var unrelatedMesh = MakeQuadMesh("UnrelatedMesh");
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestDrawTableMeshIso\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var matA = Track(new Material(shader) { name = "IsoMatA", renderQueue = 2000, enableInstancing = false });
+            var matB = Track(new Material(shader) { name = "IsoMatB", renderQueue = 2000, enableInstancing = false });
+
+            var r1 = MakeMeshRenderer("IsoR1", new Vector3(-2f, 0f, 0f), meshA, matA);
+            var r2 = MakeMeshRenderer("IsoR2", new Vector3(2f, 0f, 0f), meshB, matB);
+
+            // Attach unrelatedMesh to a disabled renderer so Mesh.m_UsedByMeshFilter is true and
+            // editing it bumps Mesh.s_AnyVersion, while remaining outside the visible draw table.
+            var disabledR = MakeMeshRenderer("IsoDisabled", new Vector3(0f, 5f, 0f), unrelatedMesh, matA);
+            disabledR.enabled = false;
+
+            (long Draws, long Tris, long Rebuilds, long SlotInvs, long Directs) RunPass()
+            {
+                long r0 = FrameBuilder.s_NativeDrawTableRebuildCount;
+                long i0 = FrameBuilder.s_NativeDrawTableSlotInvalidations;
+                long d0 = FrameBuilder.s_NativeDirectEmitCount;
+                var ctx = new ScriptableRenderContext();
+                Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                var culling = ctx.Cull(ref cullParams);
+                var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                {
+                    criteria = SortingCriteria.CommonOpaque,
+                })
+                {
+                    enableInstancing = false,
+                    perObjectData = PerObjectData.None,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.opaque);
+                var rlp = new RendererListParams(culling, drawing, filtering);
+                var rl = ctx.CreateRendererList(ref rlp);
+                var cb = new CommandBuffer();
+                cb.DrawRendererList(rl);
+                RenderStats.EndFrame();
+                ctx.ExecuteCommandBuffer(cb);
+                ctx.Submit();
+                cb.Dispose();
+                RenderStats.EndFrame();
+                FrameBuilder.EndFrameShadowSlotCache();
+                return (
+                    RenderStats.LastDraws,
+                    RenderStats.LastTriangles,
+                    FrameBuilder.s_NativeDrawTableRebuildCount - r0,
+                    FrameBuilder.s_NativeDrawTableSlotInvalidations - i0,
+                    FrameBuilder.s_NativeDirectEmitCount - d0);
+            }
+
+            // Frame 1 populates; Frame 2 hits cached direct emit.
+            var f1 = RunPass();
+            Assert.Equal(2, f1.Draws);
+            Assert.Equal(4, f1.Tris);
+            var f2 = RunPass();
+            Assert.Equal(2, f2.Draws);
+            Assert.Equal(0, f2.Rebuilds);
+            Assert.Equal(0, f2.SlotInvs);
+            Assert.Equal(1, f2.Directs);
+
+            // Editing an unrelated Mesh (bumps Mesh.s_AnyVersion) must NOT rebuild or invalidate the table.
+            int meshVerBefore = Mesh.s_AnyVersion;
+            unrelatedMesh.vertices = new[]
+            {
+                new Vector3(-1f, -1f, 0f),
+                new Vector3(1f, -1f, 0f),
+                new Vector3(1f, 1f, 0f),
+                new Vector3(-1f, 1f, 0f),
+            };
+            unrelatedMesh.triangles = new[] { 0, 1, 2 };
+            Assert.True(Mesh.s_AnyVersion > meshVerBefore);
+            var fUnrelatedMesh = RunPass();
+            Assert.Equal(2, fUnrelatedMesh.Draws);
+            Assert.Equal(4, fUnrelatedMesh.Tris);
+            Assert.Equal(0, fUnrelatedMesh.Rebuilds);
+            Assert.Equal(0, fUnrelatedMesh.SlotInvs);
+            Assert.Equal(1, fUnrelatedMesh.Directs);
+
+            // Mutating an unregistered/disabled Renderer (bumps Renderer.s_AnyStateVersion) must NOT wipe the table.
+            int renVerBefore = Renderer.s_AnyStateVersion;
+            disabledR.renderingLayerMask = 8u;
+            disabledR.shadowCastingMode = ShadowCastingMode.Off;
+            Assert.True(Renderer.s_AnyStateVersion > renVerBefore);
+            var fUnrelatedRen = RunPass();
+            Assert.Equal(2, fUnrelatedRen.Draws);
+            Assert.Equal(0, fUnrelatedRen.Rebuilds);
+            Assert.Equal(0, fUnrelatedRen.SlotInvs);
+            Assert.Equal(1, fUnrelatedRen.Directs);
+
+            // Control 1: vertex-only edit on a tracked Mesh syncs in-place with zero rebuild and zero slot invalidation.
+            meshA.vertices = new[]
+            {
+                new Vector3(-0.75f, -0.5f, 0f),
+                new Vector3(0.75f, -0.5f, 0f),
+                new Vector3(0.75f, 0.5f, 0f),
+                new Vector3(-0.75f, 0.5f, 0f),
+            };
+            Assert.True(meshA.m_Dirty);
+            var fVertexEdit = RunPass();
+            Assert.Equal(2, fVertexEdit.Draws);
+            Assert.Equal(4, fVertexEdit.Tris);
+            Assert.Equal(0, fVertexEdit.Rebuilds);
+            Assert.Equal(0, fVertexEdit.SlotInvs);
+            Assert.Equal(1, fVertexEdit.Directs);
+            Assert.False(meshA.m_Dirty, "Tracked mesh vertex edit must be synced in-place before direct emit");
+
+            // Control 2: topology/index-count edit on a tracked Mesh invalidates ONLY its slot (no full rebuild)
+            // and updates the emitted triangle count accurately.
+            meshA.triangles = new[] { 0, 1, 2 };
+            var fTopoEdit = RunPass();
+            Assert.Equal(2, fTopoEdit.Draws);
+            Assert.Equal(3, fTopoEdit.Tris);
+            Assert.Equal(0, fTopoEdit.Rebuilds);
+            Assert.Equal(1, fTopoEdit.SlotInvs);
+
+            // Next steady-state frame returns to cached direct emit with zero invalidations.
+            var fSteady = RunPass();
+            Assert.Equal(2, fSteady.Draws);
+            Assert.Equal(3, fSteady.Tris);
+            Assert.Equal(0, fSteady.Rebuilds);
+            Assert.Equal(0, fSteady.SlotInvs);
+            Assert.Equal(1, fSteady.Directs);
+
+            // Control 3: mutating a tracked Renderer in the table updates immediately without full table rebuild.
+            r2.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+            var fTrackedRen = RunPass();
+            Assert.Equal(1, fTrackedRen.Draws);
+            Assert.Equal(1, fTrackedRen.Tris);
+            Assert.Equal(0, fTrackedRen.Rebuilds);
+        }
+
+        [Fact]
+        public void ActiveWorldSpaceCanvasPreservesDirectEmitForOpaqueAndNonMatchingPasses_TransparentControlDraws()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            var basePassMock = ShaderPassInfo.s_CallForTests;
+            // UI/Canvas shaders only have UniversalForward (no ShadowCaster / DepthOnly pass).
+            ShaderPassInfo.s_CallForTests = name =>
+                name == "Unbound/TestUiCanvasCoexist"
+                    ? JsonSerializer.Serialize(new
+                    {
+                        shader = name,
+                        found = true,
+                        tags = new Dictionary<string, string>(),
+                        dependencies = new Dictionary<string, string>(),
+                        passes = new[]
+                        {
+                            new { name = "UniversalForward", tags = new Dictionary<string, string> { ["LightMode"] = "UniversalForward" } },
+                        },
+                    })
+                    : basePassMock(name);
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = true;
+            FrameBuilder.Sources.Add(CanvasSystem.Instance);
+
+            var cam = MakeCamera();
+            var mesh = MakeQuadMesh("CanvasCoexistQuad");
+            var opaqueShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestOpaqueCanvasCoexist\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } Pass { Tags { \"LightMode\"=\"ShadowCaster\" } } } }"));
+            var uiShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestUiCanvasCoexist\" { SubShader { Tags { \"Queue\"=\"Transparent\" } Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+
+            var opaqueMat = Track(new Material(opaqueShader) { name = "CoexistOpaque", renderQueue = 2000 });
+            var transpMat = Track(new Material(uiShader) { name = "CoexistTransp3D", renderQueue = 3000 });
+            var uiMat = Track(new Material(uiShader) { name = "CoexistCanvasUI", renderQueue = 3000 });
+
+            MakeMeshRenderer("CoexistOpaque3D", new Vector3(-2f, 0f, 0f), mesh, opaqueMat);
+            MakeMeshRenderer("CoexistTransp3D", new Vector3(2f, 0f, 0f), mesh, transpMat);
+
+            // Active WorldSpace Canvas (Queue 3000) in front of the camera.
+            var wsGo = Track(new GameObject("CoexistWorldCanvas", typeof(RectTransform)));
+            wsGo.transform.position = new Vector3(0f, 0f, -5f);
+            var wsCanvas = wsGo.AddComponent<Canvas>();
+            wsCanvas.renderMode = RenderMode.WorldSpace;
+            var uiItemGo = Track(new GameObject("CoexistUiQuad", typeof(RectTransform), typeof(CanvasRenderer)));
+            uiItemGo.transform.SetParent(wsGo.transform, false);
+            var cr = uiItemGo.GetComponent<CanvasRenderer>();
+            cr.SetMesh(mesh);
+            cr.materialCount = 1;
+            cr.SetMaterial(uiMat, 0);
+
+            // Active ScreenSpace-Camera Canvas (Queue 3000) bound to this camera.
+            var camCanvasGo = Track(new GameObject("CoexistCamCanvas", typeof(RectTransform)));
+            var camCanvas = camCanvasGo.AddComponent<Canvas>();
+            camCanvas.renderMode = RenderMode.ScreenSpaceCamera;
+            camCanvas.worldCamera = cam;
+            var camUiGo = Track(new GameObject("CoexistCamUiQuad", typeof(RectTransform), typeof(CanvasRenderer)));
+            camUiGo.transform.SetParent(camCanvasGo.transform, false);
+            var camCr = camUiGo.GetComponent<CanvasRenderer>();
+            camCr.SetMesh(mesh);
+            camCr.materialCount = 1;
+            camCr.SetMaterial(uiMat, 0);
+
+            (long Draws, long Directs) DrawRange(string passTag, RenderQueueRange range, SortingCriteria criteria)
+            {
+                CanvasSystem.DriveRootRects();
+                CanvasSystem.UpdateDepths();
+                long d0 = FrameBuilder.s_NativeDirectEmitCount;
+                var ctx = new ScriptableRenderContext();
+                Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                var culling = ctx.Cull(ref cullParams);
+                var drawing = new DrawingSettings(new ShaderTagId(passTag), new SortingSettings(cam)
+                {
+                    criteria = criteria,
+                })
+                {
+                    enableInstancing = false,
+                    perObjectData = PerObjectData.None,
+                };
+                var filtering = new FilteringSettings(range);
+                var rlp = new RendererListParams(culling, drawing, filtering);
+                var rl = ctx.CreateRendererList(ref rlp);
+                var cb = new CommandBuffer();
+                cb.DrawRendererList(rl);
+                RenderStats.EndFrame();
+                ctx.ExecuteCommandBuffer(cb);
+                ctx.Submit();
+                cb.Dispose();
+                RenderStats.EndFrame();
+                FrameBuilder.EndFrameShadowSlotCache();
+                return (RenderStats.LastDraws, FrameBuilder.s_NativeDirectEmitCount - d0);
+            }
+
+            // Warm up opaque draw table, then invalidate CanvasSystem.s_VisualVersion (as overlay HUD updates do)
+            // and verify Opaque pass STILL takes the native direct-emit fast path (canDirectEmit = true).
+            DrawRange("UniversalForward", RenderQueueRange.opaque, SortingCriteria.CommonOpaque);
+            CanvasSystem.s_VisualVersion++;
+            var opaquePass = DrawRange("UniversalForward", RenderQueueRange.opaque, SortingCriteria.CommonOpaque);
+            Assert.Equal(1, opaquePass.Draws);
+            Assert.Equal(1, opaquePass.Directs);
+
+            // ShadowCaster pass (even with RenderQueueRange.all) must also stay direct-emit because
+            // the canvas shader has no ShadowCaster pass and is filtered out before disabling canDirectEmit.
+            DrawRange("ShadowCaster", RenderQueueRange.all, SortingCriteria.CommonOpaque);
+            CanvasSystem.s_VisualVersion++;
+            var shadowPass = DrawRange("ShadowCaster", RenderQueueRange.all, SortingCriteria.CommonOpaque);
+            Assert.Equal(1, shadowPass.Draws);
+            Assert.Equal(1, shadowPass.Directs);
+
+            // Control: Transparent pass (2501..5000, UniversalForward) DOES overlap both canvases,
+            // so the 3D transparent renderer + both camera canvases all draw cleanly together.
+            CanvasSystem.s_VisualVersion++;
+            var transpPass = DrawRange("UniversalForward", RenderQueueRange.transparent, SortingCriteria.CommonTransparent);
+            Assert.Equal(3, transpPass.Draws);
+            Assert.Equal(0, transpPass.Directs);
+        }
     }
 }

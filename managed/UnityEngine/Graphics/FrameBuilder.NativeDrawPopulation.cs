@@ -90,6 +90,45 @@ namespace Unbound.Runtime
                 if (l.shadows != LightShadows.None || BakedLighting.MixesShadowmask(l) || BakedLighting.MixesSubtractive(l) || l.bakingOutput.occlusionMaskChannel >= 0) return false;
                 s_NativeBuiltinLightsScratch[builtCount++] = BuildNativeBuiltinLight(l, isMain: false, linear);
             }
+
+            // Pre-collect active camera canvases only after Built-in eligibility succeeds so early
+            // fallback returns cannot leave DrawItems retained in s_PreCollectedCanvasItems.
+            bool preCollectedCanvas = false;
+            var preCanvasItems = s_PreCollectedCanvasItems;
+            preCanvasItems.Clear();
+            if (hasActiveCanvasDraws)
+            {
+                preCollectedCanvas = true;
+                long seqBeforeCanvas = s_Sequence;
+                for (int si = 0; si < Sources.Count; si++)
+                {
+                    if (Sources[si] is CanvasSystem cs)
+                    {
+                        try { cs.CollectCameraDraws(context, preCanvasItems, rangeLow, rangeHigh, context.CullingMask); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                }
+                s_Sequence = seqBeforeCanvas;
+                int write = 0;
+                var preSpan = CollectionsMarshal.AsSpan(preCanvasItems);
+                for (int ci = 0; ci < preSpan.Length; ci++)
+                {
+                    ref readonly var it = ref preSpan[ci];
+                    if (it.Queue >= rangeLow && it.Queue <= rangeHigh)
+                    {
+                        if (write != ci) preCanvasItems[write] = it;
+                        write++;
+                    }
+                }
+                if (write < preCanvasItems.Count)
+                    preCanvasItems.RemoveRange(write, preCanvasItems.Count - write);
+                hasActiveCanvasDraws = write > 0;
+            }
+            if ((visibleCount <= 0 || visibleSlots == null) && !hasActiveCanvasDraws)
+            {
+                preCanvasItems.Clear();
+                return true;
+            }
             if (s_GammaImgui) GammaImgui(false);
 
             bool reflections = ReflectionProbe.HasEnabledProbes;
@@ -223,12 +262,14 @@ namespace Unbound.Runtime
                     var r = RenderRegistry.Renderers.SlotAt(slot);
                     if (r is null || r.m_Destroyed)
                     {
+                        table.ClearMeshSlot(slot);
                         RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                             ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, true, ZeroDistKey, ref s_Sequence);
                         continue;
                     }
                     if (!TryPopulateBuiltinNativeSlot(table, slot, r, stamp, rangeLow, rangeHigh, reflections, anyTextMesh, hasWindTrees, context))
                     {
+                        table.ClearMeshSlot(slot);
                         uint fbMinEnc = 0u;
                         int fbMaxEnc = 0;
                         if (TryGetFallbackQueueRange(table, r, RenderWorldNative.PassModeBuiltinForward, null, out int fbMinQ, out int fbMaxQ, out bool fbSkip))
@@ -295,12 +336,25 @@ namespace Unbound.Runtime
                 s_Sequence = Math.Max(s_Sequence, res.NextSequence);
                 if (hasActiveCanvasDraws)
                 {
-                    for (int si = 0; si < Sources.Count; si++)
+                    if (preCollectedCanvas)
                     {
-                        if (Sources[si] is CanvasSystem cs)
+                        for (int ci = 0; ci < preCanvasItems.Count; ci++)
                         {
-                            try { cs.CollectCameraDraws(context, s_BuiltinFallbackItems, rangeLow, rangeHigh, context.CullingMask); }
-                            catch (Exception e) { Debug.LogException(e); }
+                            var item = preCanvasItems[ci];
+                            item.Sequence = NextSequence();
+                            s_BuiltinFallbackItems.Add(item);
+                        }
+                        preCanvasItems.Clear();
+                    }
+                    else
+                    {
+                        for (int si = 0; si < Sources.Count; si++)
+                        {
+                            if (Sources[si] is CanvasSystem cs)
+                            {
+                                try { cs.CollectCameraDraws(context, s_BuiltinFallbackItems, rangeLow, rangeHigh, context.CullingMask); }
+                                catch (Exception e) { Debug.LogException(e); }
+                            }
                         }
                     }
                 }
@@ -472,6 +526,7 @@ namespace Unbound.Runtime
             {
                 if (s_GammaImgui) GammaImgui(false);
                 s_BuiltinFallbackItems.Clear();
+                preCanvasItems.Clear();
                 if (reflections) probeSnapshot.Dispose();
                 s_ShadowSlotCacheDepth--;
             }
@@ -617,12 +672,14 @@ namespace Unbound.Runtime
                     var r = RenderRegistry.Renderers.SlotAt(slot);
                     if (r is null || r.m_Destroyed)
                     {
+                        table.ClearMeshSlot(slot);
                         RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                             ReadOnlySpan<NativeDrawEntry>.Empty, false, int.MinValue, 2500, true, ZeroDistKey, ref s_Sequence);
                         continue;
                     }
                     if (!TryPopulateBuiltinShadowNativeSlot(table, slot, r, stamp, isShadows: false, int.MinValue, 2500, anyTextMesh, hasWindTrees, context))
                     {
+                        table.ClearMeshSlot(slot);
                         uint fbMinEnc = 0u;
                         int fbMaxEnc = 0;
                         if (TryGetFallbackQueueRange(table, r, RenderWorldNative.PassModeExplicit, null, out int fbMinQ, out int fbMaxQ, out bool fbSkip))
@@ -869,12 +926,14 @@ namespace Unbound.Runtime
                     var r = RenderRegistry.Renderers.SlotAt(slot);
                     if (r is null || r.m_Destroyed)
                     {
+                        table.ClearMeshSlot(slot);
                         RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                             ReadOnlySpan<NativeDrawEntry>.Empty, false, int.MinValue, int.MaxValue, false, ZeroDistKey, ref s_Sequence);
                         continue;
                     }
                     if (!TryPopulateBuiltinShadowNativeSlot(table, slot, r, stamp, isShadows: true, int.MinValue, int.MaxValue, anyTextMesh, hasWindTrees, context))
                     {
+                        table.ClearMeshSlot(slot);
                         RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotFallback, null, 0u, 0,
                             ReadOnlySpan<NativeDrawEntry>.Empty, false, int.MinValue, int.MaxValue, false, ZeroDistKey, ref s_Sequence);
                         table.Populated = true;
@@ -1099,6 +1158,7 @@ namespace Unbound.Runtime
         {
             if (r is SkinnedMeshRenderer smr)
             {
+                table.ClearMeshSlot(slot);
                 if (TryPopulateBuiltinSkinnedNativeSlot(table, slot, smr, stamp, rangeLow, rangeHigh, reflections, context))
                     return true;
                 table.RemoveSkinnedSlot(slot);
@@ -1120,6 +1180,7 @@ namespace Unbound.Runtime
             int matCount = materials.Length;
             if (matCount == 0)
             {
+                table.ClearMeshSlot(slot);
                 RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                     ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, true, ZeroDistKey, ref s_Sequence);
                 table.Populated = true;
@@ -1137,6 +1198,7 @@ namespace Unbound.Runtime
             Mesh mesh = usesCombined ? combined : mr.CachedFilterMesh();
             if (mesh == null)
             {
+                table.ClearMeshSlot(slot);
                 RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                     ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, true, ZeroDistKey, ref s_Sequence);
                 table.Populated = true;
@@ -1255,6 +1317,10 @@ namespace Unbound.Runtime
                 s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
                 rangeLow, rangeHigh, true, ZeroDistKey, ref s_Sequence,
                 lighting: (slotLighting.Flags != 0 || slotLighting.WindProfileId != 0) ? &slotLighting : null, exactDistance: exactDist);
+            if (addedCount > 0)
+                table.RecordMeshSlot(slot, GetOrRegisterDrawTableMesh(table, mesh, meshHandle, isStaticBatched));
+            else
+                table.ClearMeshSlot(slot);
             table.EntryCount += addedCount;
             table.Populated = true;
             return true;
@@ -1392,6 +1458,7 @@ namespace Unbound.Runtime
             {
                 if (r.shadowCastingMode == ShadowCastingMode.Off)
                 {
+                    table.ClearMeshSlot(slot);
                     if (r is SkinnedMeshRenderer) table.RemoveSkinnedSlot(slot);
                     RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                         ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, false, ZeroDistKey, ref s_Sequence);
@@ -1400,6 +1467,7 @@ namespace Unbound.Runtime
                 }
                 if (r.shadowCastingMode == ShadowCastingMode.TwoSided)
                 {
+                    table.ClearMeshSlot(slot);
                     if (r is SkinnedMeshRenderer) table.RemoveSkinnedSlot(slot);
                     return false;
                 }
@@ -1407,6 +1475,7 @@ namespace Unbound.Runtime
             else if (!IsMeshLike(r))
             {
                 // CameraDepth only draws IsLit (mesh-like) renderers; skip particles/sprites/lines/trails natively.
+                table.ClearMeshSlot(slot);
                 RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                     ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, true, ZeroDistKey, ref s_Sequence);
                 table.Populated = true;
@@ -1415,6 +1484,7 @@ namespace Unbound.Runtime
 
             if (r is SkinnedMeshRenderer smr)
             {
+                table.ClearMeshSlot(slot);
                 if (!smr.TryGetCurrentPassSkinnedMesh(out var skinMesh, out var skinRoot))
                 {
                     table.RemoveSkinnedSlot(slot);
@@ -1557,6 +1627,7 @@ namespace Unbound.Runtime
             int matCount = materials.Length;
             if (matCount == 0)
             {
+                table.ClearMeshSlot(slot);
                 RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                     ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, !isShadows, ZeroDistKey, ref s_Sequence);
                 table.Populated = true;
@@ -1573,6 +1644,7 @@ namespace Unbound.Runtime
             Mesh mesh = usesCombined ? combined : mr.CachedFilterMesh();
             if (mesh == null)
             {
+                table.ClearMeshSlot(slot);
                 RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                     ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, !isShadows, ZeroDistKey, ref s_Sequence);
                 table.Populated = true;
@@ -1705,6 +1777,10 @@ namespace Unbound.Runtime
                 s_PopulateEntriesScratch.AsSpan(0, mrAdded), appendKeys: mrAdded > 0,
                 rangeLow, rangeHigh, !isShadows, ZeroDistKey, ref s_Sequence,
                 lighting: windProfileId != 0 ? &slotLighting : null, exactDistance: mrExactDist);
+            if (mrAdded > 0)
+                table.RecordMeshSlot(slot, GetOrRegisterDrawTableMesh(table, mesh, mrMeshHandle, isStaticBatched));
+            else
+                table.ClearMeshSlot(slot);
             table.EntryCount += mrAdded;
             table.Populated = true;
             return true;
@@ -1730,6 +1806,7 @@ namespace Unbound.Runtime
                 int matCount = materials.Length;
                 if (matCount == 0)
                 {
+                    table.ClearMeshSlot(slot);
                     RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                         ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
                     table.Populated = true;
@@ -1754,6 +1831,7 @@ namespace Unbound.Runtime
                     Mesh mesh = usesCombined ? combined : mr.CachedFilterMesh();
                     if (mesh == null)
                     {
+                        table.ClearMeshSlot(slot);
                         RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                             ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
                         table.Populated = true;
@@ -1931,6 +2009,10 @@ namespace Unbound.Runtime
                                 s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
                                 rangeLow, rangeHigh, useQueue, distKey, ref s_Sequence,
                                 lighting: (slotLighting.Flags != 0 || slotLighting.WindProfileId != 0) ? &slotLighting : null, exactDistance: exactDist);
+                            if (addedCount > 0)
+                                table.RecordMeshSlot(slot, GetOrRegisterDrawTableMesh(table, mesh, meshHandle, isStaticBatched));
+                            else
+                                table.ClearMeshSlot(slot);
                             table.EntryCount += addedCount;
                             table.Populated = true;
                             return;
@@ -1939,6 +2021,7 @@ namespace Unbound.Runtime
                 }
             }
 
+            table.ClearMeshSlot(slot);
             if (r is SkinnedMeshRenderer skinned)
             {
                 if (TryPopulateSkinnedNativeDrawTableSlot(table, slot, skinned, stamp, isShadows, passMode, passTags, rangeLow, rangeHigh,
