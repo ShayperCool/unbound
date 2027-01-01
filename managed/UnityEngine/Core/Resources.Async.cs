@@ -9,12 +9,14 @@ namespace UnityEngine
     {
         sealed class PendingResource : AssetPreparation
         {
-            // A hint only: the worker still resolves the path against the current native index.
-            // Never inspect the managed asset registry or invoke a packed finder on that thread.
-            static readonly Dictionary<string, string> s_LoadedHints = new(StringComparer.OrdinalIgnoreCase);
+            // Main-thread only. Cache exact, ordered native lookup results without holding
+            // decoded documents, buffers or Unity objects. Reimports invalidate the index.
+            const int MaxCachedPaths = 1024;
+            static readonly Dictionary<string, List<Entry>> s_Lookups = new(StringComparer.Ordinal);
+            static long s_LookupRevision;
             readonly string m_Path;
             readonly Type m_Type;
-            string m_LoadedGuid;
+            bool m_Native, m_Cached;
             List<Entry> m_Entries;
             ulong m_Prefetch;
             long m_Revision;
@@ -30,15 +32,30 @@ namespace UnityEngine
                     && file.MainObject is not TextAsset { NeedsFileRead: true };
             }
 
+            static bool AllResident(List<Entry> entries)
+            {
+                foreach (var entry in entries)
+                    if (!Resident(entry.Guid)) return false;
+                return true;
+            }
+
             protected override bool NeedsWorker()
             {
                 m_Revision = AssetDatabaseRuntime.ResourceRevision;
-                if (PackedFinder == null && Native.HasCall && Native.CallOverride == null
-                    && AssetDatabaseRuntime.InfoOverride == null)
+                m_Native = PackedFinder == null && Native.HasCall && Native.CallOverride == null
+                    && AssetDatabaseRuntime.InfoOverride == null;
+                if (m_Native)
                 {
-                    if (m_Path != null && s_LoadedHints.TryGetValue(m_Path, out var guid)
-                        && Resident(guid)) m_LoadedGuid = guid;
-                    return true;
+                    if (s_LookupRevision != m_Revision)
+                    {
+                        s_Lookups.Clear();
+                        s_LookupRevision = m_Revision;
+                    }
+                    if (m_Path == null || !s_Lookups.TryGetValue(m_Path, out var entries)
+                        || !AllResident(entries)) return true;
+                    m_Cached = true;
+                    m_Entries = entries;
+                    return false;
                 }
                 m_Entries = Find(m_Path, false);
                 bool prepare = false;
@@ -57,13 +74,12 @@ namespace UnityEngine
 
             protected override void Prepare()
             {
-                bool nativeLookup = m_Entries == null;
                 m_Entries ??= FindNative((m_Path ?? "").Replace('\\', '/').Trim('/'), false);
                 List<string> roots = null;
                 foreach (var entry in m_Entries)
                 {
                     if (Cancelled) return;
-                    if (nativeLookup && entry.Guid != m_LoadedGuid)
+                    if (m_Native)
                     {
                         try { entry.Info = AssetDatabaseRuntime.ReadNativeInfo(entry.Guid); }
                         catch (InvalidOperationException) { continue; } // main loader reports missing files
@@ -97,24 +113,32 @@ namespace UnityEngine
             protected override bool Integrate(AsyncOperationState state)
             {
                 // A reimport can replace the source while the worker is in flight.
-                if (m_Revision != AssetDatabaseRuntime.ResourceRevision)
+                if (m_Revision != AssetDatabaseRuntime.ResourceRevision || (m_Cached && !AllResident(m_Entries)))
                 {
                     Release();
-                    m_LoadedGuid = null;
+                    m_Cached = false;
                     m_Entries = null;
                     return false;
                 }
                 var entries = m_Entries;
-                if (m_Path != null && entries.Count == 1)
-                {
-                    if (s_LoadedHints.Count >= 1024) s_LoadedHints.Clear();
-                    s_LoadedHints[m_Path] = entries[0].Guid;
-                }
                 AssetDatabaseRuntime.EnterPrefetchScope();
                 try
                 {
                     var value = Resolve(entries, m_Type);
-                    if (state.Generation?.Retired != true) ((ResourceRequestState)state).Asset = value;
+                    if (state.Generation?.Retired == true) return true;
+                    ((ResourceRequestState)state).Asset = value;
+                    if (m_Native && !m_Cached && m_Path != null && value != null
+                        && m_Revision == AssetDatabaseRuntime.ResourceRevision)
+                    {
+                        if (s_Lookups.Count >= MaxCachedPaths) s_Lookups.Clear();
+                        foreach (var entry in entries)
+                        {
+                            entry.Info = null;
+                            entry.Documents = null;
+                            entry.Bytes = null;
+                        }
+                        s_Lookups[m_Path] = entries;
+                    }
                 }
                 finally { AssetDatabaseRuntime.ExitPrefetchScope(0); }
                 return true;

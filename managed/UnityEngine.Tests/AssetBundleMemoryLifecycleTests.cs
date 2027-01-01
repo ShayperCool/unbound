@@ -29,6 +29,8 @@ namespace UnityEngine.Tests
         static ulong s_NextId;
         static string[] s_OpenFiles;
         static Func<string, byte[]> s_LoadDocuments;
+        const string ResourceGuid = "011c6488b0444d2cb8e89e22375590f2";
+        static int s_FindCalls, s_FindThread;
 
         readonly object previousApi, previousReady;
         readonly byte[] bundleHeader = { 0x55, 0x6e, 0x69, 0x74, 0x79, 0x46, 0x53, 0x00, 4, 5, 6 };
@@ -90,7 +92,15 @@ namespace UnityEngine.Tests
             string operation = Encoding.UTF8.GetString(method, methodLength);
             string text = Encoding.UTF8.GetString(request, requestLength);
             string result = "{}";
-            if (operation == "bundle-open")
+            if (operation == "resources-find")
+            {
+                s_FindCalls++;
+                s_FindThread = Environment.CurrentManagedThreadId;
+                result = JsonSerializer.Serialize(new[] { new { guid = ResourceGuid, path = "Assets/Resources/warm.mat" } });
+            }
+            else if (operation == "asset-info" && text.Contains(ResourceGuid))
+                result = JsonSerializer.Serialize(new { guid = ResourceGuid, path = "Assets/Resources/warm.mat", kind = "yaml", mainFileId = 42 });
+            else if (operation == "bundle-open")
             {
                 s_Opens.Add(text);
                 var files = (s_OpenFiles ?? Array.Empty<string>())
@@ -247,6 +257,46 @@ namespace UnityEngine.Tests
                 }
                 return EncodeUyb1(allDocs);
             };
+        }
+
+        [Fact]
+        public void NativeWarmBurstReusesLookupUntilResourceIndexChanges()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var saved = (EditorSession.IsPlaying, Time.s_FrameCount);
+            try
+            {
+                SceneManagement.SceneManagerInternal.ResetPending();
+                EditorSession.IsPlaying = true;
+                s_FindCalls = 0;
+                var data = EncodeUyb1((21, 42, "Material", TestYaml.DocumentBody("Material:\n  m_Name: warm\n")));
+                s_LoadDocuments = _ => data;
+                var first = Resources.LoadAsync<Material>("warm");
+                var value = Assert.IsType<Material>(first.asset);
+                Assert.Equal(1, s_FindCalls);
+                Assert.NotEqual(Environment.CurrentManagedThreadId, s_FindThread);
+                int callbacks = 0;
+                for (int i = 0; i < 256; i++)
+                    Resources.LoadAsync<Material>("warm").completed += _ => callbacks++;
+                Time.s_FrameCount++;
+                SceneManagement.SceneManagerInternal.PreparePending();
+                Assert.False(AssetPreparation.Busy);
+                for (int i = 0; i < 256 && callbacks != 256; i++)
+                    SceneManagement.SceneManagerInternal.ProcessPending();
+                Assert.Equal(256, callbacks);
+                Assert.Equal(1, s_FindCalls);
+                Assert.Single(s_LoadKeys);
+                AssetDatabaseRuntime.InvalidateInfo(ResourceGuid);
+                Assert.Same(value, Resources.LoadAsync<Material>("warm").asset);
+                Assert.Equal(2, s_FindCalls);
+            }
+            finally
+            {
+                SceneManagement.SceneManagerInternal.ResetPending();
+                AssetDatabaseRuntime.Invalidate(ResourceGuid);
+                AssetDatabaseRuntime.ForgetPersistentIds(ResourceGuid);
+                (EditorSession.IsPlaying, Time.s_FrameCount) = saved;
+            }
         }
 
         [Theory]
