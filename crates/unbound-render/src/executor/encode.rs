@@ -10,14 +10,32 @@ thread_local! {
     static MULTI_DRAW_COALESCE_SCRATCH: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// One indexed sub-draw submitted through the non-indirect fallback path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct IndexedSubDraw {
-    pub first_index: u32,
-    pub index_count: u32,
-    pub base_vertex: i32,
-    pub first_instance: u32,
-    pub instances: u32,
+/// Returns whether a static-batch `multi_draw` call can safely sort its index sub-ranges before
+/// coalescing contiguous neighbours on non-indirect backends.
+///
+/// Reordering requires depth-writing with a standard depth-rejecting compare function, no stencil
+/// writes, no writable storage buffers, and (for passes with color attachments) no color blending
+/// and no framebuffer fetch.
+#[inline]
+pub(super) fn multi_draw_allow_reorder(
+    is_shadow_pass: bool,
+    draw_flags: u8,
+    framebuffer_fetch: u8,
+) -> bool {
+    let writes_depth = draw_flags & DRAW_FLAG_WRITES_DEPTH != 0;
+    let writes_stencil = draw_flags & DRAW_FLAG_WRITES_STENCIL != 0;
+    let writes_buffers = draw_flags & DRAW_FLAG_WRITES_BUFFERS != 0;
+    let order_sensitive_ztest = draw_flags & DRAW_FLAG_ORDER_SENSITIVE_ZTEST != 0;
+    if !writes_depth || writes_stencil || writes_buffers || order_sensitive_ztest {
+        return false;
+    }
+    if is_shadow_pass {
+        // Depth-only pass (`format == None`) has no color attachment, so blend/FBF do not apply.
+        true
+    } else {
+        let blended = draw_flags & DRAW_FLAG_BLENDED != 0;
+        !blended && framebuffer_fetch == 0
+    }
 }
 
 /// Coalesces contiguous `(first_index, index_count)` ranges into `out` (reusing its capacity).
@@ -25,8 +43,9 @@ pub(super) struct IndexedSubDraw {
 /// - When `allow_reorder` is `true` (order-invariant opaque / depth-only / shadow passes), ranges
 ///   are sorted by `(first_index, index_count)` before merging contiguous neighbours, collapsing
 ///   front-to-back-reordered static-batch sub-objects back into minimal `draw_indexed` calls.
-/// - When `allow_reorder` is `false` (transparent, stencil-writing, or storage-buffer-writing
-///   passes), only already-adjacent contiguous ranges are merged so exact draw order is preserved.
+/// - When `allow_reorder` is `false` (transparent, blended, `ZTest Always`, stencil-writing,
+///   framebuffer-fetch, or storage-buffer-writing passes), only already-adjacent contiguous ranges
+///   are merged so exact draw order is preserved.
 /// - Overlapping or `u32`-overflowing ranges are never merged; zero-count ranges are skipped.
 pub(super) fn coalesce_multi_draw_ranges(
     ranges: &[(u32, u32)],
@@ -69,63 +88,6 @@ pub(super) fn coalesce_multi_draw_ranges(
                 last.1 += count;
             } else {
                 out.push((first, count));
-            }
-        }
-    }
-}
-
-/// Coalesces contiguous [`IndexedSubDraw`] entries that share `base_vertex`, `first_instance`,
-/// and `instances` into `out` (reusing `scratch` and `out` capacity).
-#[cfg(test)]
-pub(super) fn coalesce_indexed_sub_draws(
-    draws: &[IndexedSubDraw],
-    allow_reorder: bool,
-    scratch: &mut Vec<IndexedSubDraw>,
-    out: &mut Vec<IndexedSubDraw>,
-) {
-    out.clear();
-    if draws.is_empty() {
-        return;
-    }
-    let can_merge = |prev: &IndexedSubDraw, next: &IndexedSubDraw| -> bool {
-        prev.base_vertex == next.base_vertex
-            && prev.first_instance == next.first_instance
-            && prev.instances == next.instances
-            && prev.first_index.checked_add(prev.index_count) == Some(next.first_index)
-            && next.first_index.checked_add(next.index_count).is_some()
-    };
-    if allow_reorder {
-        scratch.clear();
-        scratch.extend(draws.iter().copied().filter(|d| d.index_count > 0));
-        scratch.sort_unstable_by_key(|d| {
-            (
-                d.base_vertex,
-                d.first_instance,
-                d.instances,
-                d.first_index,
-                d.index_count,
-            )
-        });
-        for &cur in scratch.iter() {
-            if let Some(last) = out.last_mut()
-                && can_merge(last, &cur)
-            {
-                last.index_count += cur.index_count;
-            } else {
-                out.push(cur);
-            }
-        }
-    } else {
-        for &cur in draws {
-            if cur.index_count == 0 {
-                continue;
-            }
-            if let Some(last) = out.last_mut()
-                && can_merge(last, &cur)
-            {
-                last.index_count += cur.index_count;
-            } else {
-                out.push(cur);
             }
         }
     }
@@ -2720,15 +2682,16 @@ impl UnityRenderer {
                                                 }
                                             }
                                         } else {
-                                            // Order-invariant passes (shadow/depth-only or opaque
-                                            // depth-writing draws without stencil/UAV writes) can
-                                            // sort and coalesce contiguous static-batch sub-ranges;
-                                            // transparent / order-sensitive draws only merge
-                                            // already-adjacent contiguous ranges.
-                                            let allow_reorder = is_shadow_pass
-                                                || (d.writes_depth()
-                                                    && !d.writes_stencil()
-                                                    && !d.writes_buffers());
+                                            let fbf = self
+                                                .shaders
+                                                .compiled
+                                                .program(d.program.0)
+                                                .framebuffer_fetch;
+                                            let allow_reorder = multi_draw_allow_reorder(
+                                                is_shadow_pass,
+                                                d.draw_flags,
+                                                fbf,
+                                            );
                                             MULTI_DRAW_COALESCE_SCRATCH.with(|cell| {
                                                 let mut scratch = cell.borrow_mut();
                                                 coalesce_multi_draw_ranges(
@@ -3426,49 +3389,82 @@ mod multi_draw_coalesce_tests {
     }
 
     #[test]
-    fn indexed_sub_draws_do_not_merge_across_base_vertex_or_instance_range() {
-        let mk =
-            |first_index, index_count, base_vertex, first_instance, instances| IndexedSubDraw {
-                first_index,
-                index_count,
-                base_vertex,
-                first_instance,
-                instances,
-            };
-        let draws = [
-            mk(100, 50, 0, 0, 1),
-            mk(0, 100, 0, 0, 1),
-            // Contiguous index range, but different base_vertex -> must stay separate.
-            mk(150, 50, 12, 0, 1),
-            // Contiguous index range & base_vertex=0, but different instance range -> separate.
-            mk(150, 50, 0, 1, 2),
-            mk(200, 25, 0, 1, 2),
-        ];
-        let mut scratch = Vec::new();
-        let mut out = Vec::new();
+    fn allow_reorder_rejects_blended_ztest_always_stencil_uav_and_fbf_draws() {
+        let depth = Some(wgpu::TextureFormat::Depth24PlusStencil8);
+        let opaque = crate::materials::RenderState::default();
+        let opaque_flags = bindings::render_state_depth_stencil_write_flags(&opaque, depth);
+        assert!(multi_draw_allow_reorder(false, opaque_flags, 0));
+        assert!(multi_draw_allow_reorder(true, opaque_flags, 0));
 
-        // Opaque (allow_reorder = true): merges matching (base_vertex, first_instance, instances).
-        coalesce_indexed_sub_draws(&draws, true, &mut scratch, &mut out);
-        assert_eq!(
-            out,
-            vec![
-                mk(0, 150, 0, 0, 1),
-                mk(150, 75, 0, 1, 2),
-                mk(150, 50, 12, 0, 1),
-            ]
-        );
+        // Framebuffer fetch makes color passes order-sensitive even when opaque + ZWrite On.
+        assert!(!multi_draw_allow_reorder(false, opaque_flags, 1));
 
-        // Transparent (allow_reorder = false): preserves order, merges only adjacent matching runs.
-        coalesce_indexed_sub_draws(&draws, false, &mut scratch, &mut out);
-        assert_eq!(
-            out,
-            vec![
-                mk(100, 50, 0, 0, 1),
-                mk(0, 100, 0, 0, 1),
-                mk(150, 50, 12, 0, 1),
-                mk(150, 75, 0, 1, 2),
-            ]
-        );
+        // Writable storage buffers make both color and depth-only passes order-sensitive.
+        assert!(!multi_draw_allow_reorder(
+            false,
+            opaque_flags | DRAW_FLAG_WRITES_BUFFERS,
+            0
+        ));
+        assert!(!multi_draw_allow_reorder(
+            true,
+            opaque_flags | DRAW_FLAG_WRITES_BUFFERS,
+            0
+        ));
+
+        // Blended + ZWrite On must NOT reorder in color passes, while depth-only shadow passes
+        // have no color attachment and ignore blend state.
+        let mut blended_zwrite = opaque;
+        blended_zwrite.blend = Some([5, 10, 5, 10]);
+        let blended_flags =
+            bindings::render_state_depth_stencil_write_flags(&blended_zwrite, depth);
+        assert!(!multi_draw_allow_reorder(false, blended_flags, 0));
+        assert!(multi_draw_allow_reorder(true, blended_flags, 0));
+
+        // Per-MRT blending on a secondary color target must also disable reordering.
+        let mut mrt_blended = opaque;
+        let mut targets = [crate::materials::TargetState {
+            blend: None,
+            color_mask: 15,
+        }; unbound_shaders::shaderlab::MAX_TARGETS];
+        targets[1].blend = Some([5, 10, 5, 10]);
+        mrt_blended.targets = Some(targets);
+        let mrt_flags = bindings::render_state_depth_stencil_write_flags(&mrt_blended, depth);
+        assert!(!multi_draw_allow_reorder(false, mrt_flags, 0));
+
+        // ZTest Always (8) or gui_ztest with ZWrite On is order-sensitive in ALL passes.
+        let mut ztest_always = opaque;
+        ztest_always.ztest = 8;
+        let always_flags = bindings::render_state_depth_stencil_write_flags(&ztest_always, depth);
+        assert!(!multi_draw_allow_reorder(false, always_flags, 0));
+        assert!(!multi_draw_allow_reorder(true, always_flags, 0));
+
+        let mut gui_ztest = opaque;
+        gui_ztest.gui_ztest = true;
+        let gui_flags = bindings::render_state_depth_stencil_write_flags(&gui_ztest, depth);
+        assert!(!multi_draw_allow_reorder(false, gui_flags, 0));
+        assert!(!multi_draw_allow_reorder(true, gui_flags, 0));
+
+        // Stencil-writing depth-only prepass (`is_shadow_pass == true`) must NOT reorder.
+        let mut stencil_write = opaque;
+        stencil_write.stencil = Some(crate::materials::StencilState {
+            comp: 8,
+            pass: 2, // Replace
+            fail: 0,
+            zfail: 0,
+            read_mask: 255,
+            write_mask: 255,
+            back: [8, 0, 0, 0],
+        });
+        let stencil_flags = bindings::render_state_depth_stencil_write_flags(&stencil_write, depth);
+        assert!(!multi_draw_allow_reorder(false, stencil_flags, 0));
+        assert!(!multi_draw_allow_reorder(true, stencil_flags, 0));
+
+        // ZWrite Off (typical transparent draw) must NOT reorder.
+        let mut zwrite_off = opaque;
+        zwrite_off.zwrite = false;
+        let zoff_flags = bindings::render_state_depth_stencil_write_flags(&zwrite_off, depth);
+        assert!(!multi_draw_allow_reorder(false, zoff_flags, 0));
+        assert!(!multi_draw_allow_reorder(true, zoff_flags, 0));
     }
 
     #[test]

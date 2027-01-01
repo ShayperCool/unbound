@@ -979,17 +979,30 @@ pub(super) enum SimpleSrpResult {
     Miss,
 }
 
-/// Computes `DRAW_FLAG_WRITES_DEPTH` / `DRAW_FLAG_WRITES_STENCIL` for a resolved pipeline state,
-/// matching `pipelines::create_pipeline_inner` and `wgpu-core`'s read-only depth/stencil rules.
+/// Computes `DRAW_FLAG_WRITES_DEPTH`, `DRAW_FLAG_WRITES_STENCIL`, `DRAW_FLAG_BLENDED`, and
+/// `DRAW_FLAG_ORDER_SENSITIVE_ZTEST` for a resolved pipeline state, matching
+/// `pipelines::create_pipeline_inner` and `wgpu-core`'s read-only depth/stencil rules.
 #[inline]
 pub(super) fn render_state_depth_stencil_write_flags(
     state: &crate::materials::RenderState,
     depth_format: Option<wgpu::TextureFormat>,
 ) -> u8 {
-    let Some(fmt) = depth_format else {
-        return 0;
-    };
     let mut flags = 0u8;
+    if state.blend.is_some()
+        || state
+            .targets
+            .is_some_and(|targets| targets.iter().any(|t| t.blend.is_some()))
+    {
+        flags |= DRAW_FLAG_BLENDED;
+    }
+    // Only standard depth-rejecting tests (Less=2, LEqual=4, Greater=5, GEqual=7) without
+    // dynamic GUI ZTest override are order-invariant for depth-writing opaque sub-ranges.
+    if state.gui_ztest || !matches!(state.ztest, 2 | 4 | 5 | 7) {
+        flags |= DRAW_FLAG_ORDER_SENSITIVE_ZTEST;
+    }
+    let Some(fmt) = depth_format else {
+        return flags;
+    };
     if state.zwrite {
         flags |= DRAW_FLAG_WRITES_DEPTH;
     }

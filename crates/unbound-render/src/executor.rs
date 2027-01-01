@@ -345,6 +345,8 @@ struct PlannedDrawRare {
 pub(super) const DRAW_FLAG_WRITES_BUFFERS: u8 = 1 << 0;
 pub(super) const DRAW_FLAG_WRITES_DEPTH: u8 = 1 << 1;
 pub(super) const DRAW_FLAG_WRITES_STENCIL: u8 = 1 << 2;
+pub(super) const DRAW_FLAG_BLENDED: u8 = 1 << 3;
+pub(super) const DRAW_FLAG_ORDER_SENSITIVE_ZTEST: u8 = 1 << 4;
 
 struct PlannedDraw {
     bindings: DrawBindings,
