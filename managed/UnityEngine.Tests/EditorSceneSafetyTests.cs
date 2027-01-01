@@ -140,6 +140,19 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void CleanUntitledSaveDoesNotClaimAnExistingTemporaryFile()
+        {
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene);
+            var prompt = Gui(45);
+            var doc = Assert.Single(Prompt(prompt));
+            var sibling = Path.Combine(root, "Assets", "." + Path.GetFileName(doc.Suggested) + ".unbound-save");
+            File.WriteAllText(sibling, "Existing file");
+            Assert.Equal(0, Gui(45, w => Confirm(w, prompt, true))[4]);
+            Assert.Equal(doc.Suggested, scene.path);
+            Assert.Equal("Existing file", File.ReadAllText(sibling));
+        }
+
+        [Fact]
         public void SaveAsCannotOverwriteAFileCreatedBySavingCallback()
         {
             var (scene, _) = Dirty("Marker");

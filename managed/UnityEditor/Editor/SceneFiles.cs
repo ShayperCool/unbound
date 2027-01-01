@@ -81,11 +81,18 @@ namespace Unbound.Runtime
             // Editor's asset database from importing it.
             if (overwrite && File.Exists(file) && new FileInfo(file).ResolveLinkTarget(true) is FileSystemInfo target) file = target.FullName;
             bool bytesChanged = !overwrite || !File.Exists(file) || !AssetFiles.Unchanged(File.ReadAllText(file), text);
-            var temporary = Path.Combine(Path.GetDirectoryName(file), "." + Path.GetFileName(file) + ".unbound-save");
+            var temporary = Path.Combine(Path.GetDirectoryName(file), $".{Guid.NewGuid():N}.unbound-save");
+            bool owned = false;
             try
             {
-                File.WriteAllText(temporary, text);
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    owned = true;
+                    using var writer = new StreamWriter(stream);
+                    writer.Write(text);
+                }
                 File.Move(temporary, file, overwrite);
+                owned = false;
                 if (!file.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
                     AssetDatabaseRuntime.BumpPrefabAssetRevision();
                 UnityEditor.ProjectImports.Wrote(file);
@@ -94,7 +101,8 @@ namespace Unbound.Runtime
             }
             catch
             {
-                try { File.Delete(temporary); } catch (IOException) { }
+                if (owned)
+                    try { File.Delete(temporary); } catch (IOException) { }
                 throw;
             }
         }
