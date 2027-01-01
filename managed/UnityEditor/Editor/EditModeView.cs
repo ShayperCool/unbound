@@ -662,9 +662,8 @@ namespace Unbound.Editor
             if (s_Camera != null && !s_Camera.m_Destroyed && s_CameraObject != null && !s_CameraObject.m_Destroyed)
                 return s_Camera;
 
-            s_CameraObject = new GameObject("__UnboundEditCamera");
-            s_CameraObject.hideFlags = HideFlags.HideAndDontSave;
-            SceneRegistry.MoveToScene(s_CameraObject, SceneRegistry.Detached);
+            // A status read can initialize the camera while no Edit scene is loaded.
+            s_CameraObject = GameObject.CreateDetached("__UnboundEditCamera");
             s_Camera = s_CameraObject.AddComponent<Camera>();
             s_Camera.hideFlags = HideFlags.HideAndDontSave;
             // Disabled so Camera.allCameras / Camera.main / Play-mode rendering never pick it up.

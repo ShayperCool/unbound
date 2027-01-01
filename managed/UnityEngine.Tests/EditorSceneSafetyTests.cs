@@ -319,6 +319,10 @@ namespace UnityEngine.Tests
                     Assert.Equal(1, Gui(11)[4]);
                     Assert.False(Session.IsPlaying);
                     Assert.True(Session.PlayRestorePending);
+                    Assert.Empty(SceneRegistry.Loaded);
+                    // Exercise the first camera initialization even when another test has read status.
+                    if (Unbound.Editor.EditModeView.CameraObject != null)
+                        Object.DestroyImmediate(Unbound.Editor.EditModeView.CameraObject);
                     using var status = new BinaryReader(new MemoryStream(EditorGuiNativeBridge.ReadStatusBytesForTests()));
                     status.ReadUInt32();
                     Assert.Equal("ExitingPlay", Read(status));
