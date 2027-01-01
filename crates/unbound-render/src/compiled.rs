@@ -603,14 +603,19 @@ pub(crate) fn shader_runtime_checks() -> wgpu::ShaderRuntimeChecks {
 #[cfg(feature = "runtime-shader-compile")]
 #[derive(Clone)]
 pub(crate) struct LiveCompilerSettings {
-    settings: Settings,
+    // Precompile batches clone this handle even on a warm frame. Copy the full
+    // platform definitions and search paths only when starting a new compiler.
+    settings: Arc<Settings>,
     pub(crate) includes: unbound_shaders::LiveIncludes,
 }
 
 #[cfg(feature = "runtime-shader-compile")]
 impl LiveCompilerSettings {
     pub(crate) fn compiler(&self) -> anyhow::Result<ShaderCompiler> {
-        Ok(ShaderCompiler::new(self.settings.clone())?.with_live_includes(self.includes.clone()))
+        Ok(
+            ShaderCompiler::new((*self.settings).clone())?
+                .with_live_includes(self.includes.clone()),
+        )
     }
 }
 
@@ -863,7 +868,7 @@ impl CompiledPrograms {
     pub fn new(settings: Option<Settings>) -> CompiledPrograms {
         #[cfg(feature = "runtime-shader-compile")]
         let settings = settings.map(|settings| LiveCompilerSettings {
-            settings,
+            settings: Arc::new(settings),
             includes: Default::default(),
         });
         #[cfg(feature = "runtime-shader-compile")]
