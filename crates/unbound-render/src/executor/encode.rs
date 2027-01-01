@@ -1,6 +1,135 @@
 //! Render pass coalescing, command encoding, GPU submission/timing, and pixel/texture readback.
 
 use super::*;
+use std::cell::RefCell;
+
+thread_local! {
+    /// Reusable scratch buffer for coalescing static-batch `multi_draw` index ranges on
+    /// backends without `MULTI_DRAW_INDIRECT` (e.g. OpenGL ES 3.0), avoiding per-frame
+    /// heap allocations and keeping `BatchState::multi_draw_ranges` immutable across passes.
+    static MULTI_DRAW_COALESCE_SCRATCH: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One indexed sub-draw submitted through the non-indirect fallback path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IndexedSubDraw {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+    pub instances: u32,
+}
+
+/// Coalesces contiguous `(first_index, index_count)` ranges into `out` (reusing its capacity).
+///
+/// - When `allow_reorder` is `true` (order-invariant opaque / depth-only / shadow passes), ranges
+///   are sorted by `(first_index, index_count)` before merging contiguous neighbours, collapsing
+///   front-to-back-reordered static-batch sub-objects back into minimal `draw_indexed` calls.
+/// - When `allow_reorder` is `false` (transparent, stencil-writing, or storage-buffer-writing
+///   passes), only already-adjacent contiguous ranges are merged so exact draw order is preserved.
+/// - Overlapping or `u32`-overflowing ranges are never merged; zero-count ranges are skipped.
+pub(super) fn coalesce_multi_draw_ranges(
+    ranges: &[(u32, u32)],
+    allow_reorder: bool,
+    out: &mut Vec<(u32, u32)>,
+) {
+    out.clear();
+    if ranges.is_empty() {
+        return;
+    }
+    if allow_reorder {
+        out.extend(ranges.iter().copied().filter(|&(_, count)| count > 0));
+        if out.len() <= 1 {
+            return;
+        }
+        out.sort_unstable_by_key(|&(first, count)| (first, count));
+        let mut write = 1usize;
+        for read in 1..out.len() {
+            let (first, count) = out[read];
+            let (prev_first, prev_count) = out[write - 1];
+            if prev_first.checked_add(prev_count) == Some(first)
+                && first.checked_add(count).is_some()
+            {
+                out[write - 1].1 = prev_count + count;
+            } else {
+                out[write] = (first, count);
+                write += 1;
+            }
+        }
+        out.truncate(write);
+    } else {
+        for &(first, count) in ranges {
+            if count == 0 {
+                continue;
+            }
+            if let Some(last) = out.last_mut()
+                && last.0.checked_add(last.1) == Some(first)
+                && first.checked_add(count).is_some()
+            {
+                last.1 += count;
+            } else {
+                out.push((first, count));
+            }
+        }
+    }
+}
+
+/// Coalesces contiguous [`IndexedSubDraw`] entries that share `base_vertex`, `first_instance`,
+/// and `instances` into `out` (reusing `scratch` and `out` capacity).
+#[cfg(test)]
+pub(super) fn coalesce_indexed_sub_draws(
+    draws: &[IndexedSubDraw],
+    allow_reorder: bool,
+    scratch: &mut Vec<IndexedSubDraw>,
+    out: &mut Vec<IndexedSubDraw>,
+) {
+    out.clear();
+    if draws.is_empty() {
+        return;
+    }
+    let can_merge = |prev: &IndexedSubDraw, next: &IndexedSubDraw| -> bool {
+        prev.base_vertex == next.base_vertex
+            && prev.first_instance == next.first_instance
+            && prev.instances == next.instances
+            && prev.first_index.checked_add(prev.index_count) == Some(next.first_index)
+            && next.first_index.checked_add(next.index_count).is_some()
+    };
+    if allow_reorder {
+        scratch.clear();
+        scratch.extend(draws.iter().copied().filter(|d| d.index_count > 0));
+        scratch.sort_unstable_by_key(|d| {
+            (
+                d.base_vertex,
+                d.first_instance,
+                d.instances,
+                d.first_index,
+                d.index_count,
+            )
+        });
+        for &cur in scratch.iter() {
+            if let Some(last) = out.last_mut()
+                && can_merge(last, &cur)
+            {
+                last.index_count += cur.index_count;
+            } else {
+                out.push(cur);
+            }
+        }
+    } else {
+        for &cur in draws {
+            if cur.index_count == 0 {
+                continue;
+            }
+            if let Some(last) = out.last_mut()
+                && can_merge(last, &cur)
+            {
+                last.index_count += cur.index_count;
+            } else {
+                out.push(cur);
+            }
+        }
+    }
+}
 
 /// Depth/stencil attachment store/read-only policy chosen per `Op::Pass`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2579,14 +2708,42 @@ impl UnityRenderer {
                                             ..d.first_instance.saturating_add(d.instances);
                                         let r_start = md.range_start as usize;
                                         let r_end = r_start + md.range_count as usize;
-                                        for &(first, count) in
-                                            &self.batch.multi_draw_ranges[r_start..r_end]
-                                        {
-                                            rp.draw_indexed(
-                                                first..first.saturating_add(count),
-                                                0,
-                                                inst_range.clone(),
-                                            );
+                                        let ranges = &self.batch.multi_draw_ranges[r_start..r_end];
+                                        if ranges.len() <= 1 {
+                                            for &(first, count) in ranges {
+                                                if count > 0 {
+                                                    rp.draw_indexed(
+                                                        first..first.saturating_add(count),
+                                                        0,
+                                                        inst_range.clone(),
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            // Order-invariant passes (shadow/depth-only or opaque
+                                            // depth-writing draws without stencil/UAV writes) can
+                                            // sort and coalesce contiguous static-batch sub-ranges;
+                                            // transparent / order-sensitive draws only merge
+                                            // already-adjacent contiguous ranges.
+                                            let allow_reorder = is_shadow_pass
+                                                || (d.writes_depth()
+                                                    && !d.writes_stencil()
+                                                    && !d.writes_buffers());
+                                            MULTI_DRAW_COALESCE_SCRATCH.with(|cell| {
+                                                let mut scratch = cell.borrow_mut();
+                                                coalesce_multi_draw_ranges(
+                                                    ranges,
+                                                    allow_reorder,
+                                                    &mut scratch,
+                                                );
+                                                for &(first, count) in scratch.iter() {
+                                                    rp.draw_indexed(
+                                                        first..first.saturating_add(count),
+                                                        0,
+                                                        inst_range.clone(),
+                                                    );
+                                                }
+                                            });
                                         }
                                     }
                                 }
@@ -3223,6 +3380,108 @@ impl UnityRenderer {
                     self.flush_deferred();
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod multi_draw_coalesce_tests {
+    use super::*;
+
+    #[test]
+    fn opaque_sorts_and_coalesces_contiguous_ranges_preserving_gaps() {
+        // Front-to-back sorted static-batch ranges that are contiguous in the index buffer
+        // plus one separated range after a gap.
+        let input = [(240, 120), (0, 120), (600, 60), (120, 120), (660, 30)];
+        let mut out = Vec::new();
+        coalesce_multi_draw_ranges(&input, true, &mut out);
+        assert_eq!(out, vec![(0, 360), (600, 90)]);
+    }
+
+    #[test]
+    fn transparent_coalesces_only_adjacent_ranges_preserving_order() {
+        // Back-to-front draw order: (240, 120) must remain before (0, 120); only the
+        // already-adjacent contiguous pair (0, 120) + (120, 120) merges.
+        let input = [(240, 120), (0, 120), (120, 120), (360, 60)];
+        let mut out = Vec::new();
+        coalesce_multi_draw_ranges(&input, false, &mut out);
+        assert_eq!(out, vec![(240, 120), (0, 240), (360, 60)]);
+    }
+
+    #[test]
+    fn overlapping_zero_and_overflowing_ranges_are_not_merged() {
+        let input = [(0, 10), (0, 0), (5, 10), (u32::MAX - 4, 4), (u32::MAX, 1)];
+        let mut out = Vec::new();
+        coalesce_multi_draw_ranges(&input, true, &mut out);
+        assert_eq!(
+            out,
+            vec![(0, 10), (5, 10), (u32::MAX - 4, 4), (u32::MAX, 1)]
+        );
+
+        coalesce_multi_draw_ranges(&input, false, &mut out);
+        assert_eq!(
+            out,
+            vec![(0, 10), (5, 10), (u32::MAX - 4, 4), (u32::MAX, 1)]
+        );
+    }
+
+    #[test]
+    fn indexed_sub_draws_do_not_merge_across_base_vertex_or_instance_range() {
+        let mk =
+            |first_index, index_count, base_vertex, first_instance, instances| IndexedSubDraw {
+                first_index,
+                index_count,
+                base_vertex,
+                first_instance,
+                instances,
+            };
+        let draws = [
+            mk(100, 50, 0, 0, 1),
+            mk(0, 100, 0, 0, 1),
+            // Contiguous index range, but different base_vertex -> must stay separate.
+            mk(150, 50, 12, 0, 1),
+            // Contiguous index range & base_vertex=0, but different instance range -> separate.
+            mk(150, 50, 0, 1, 2),
+            mk(200, 25, 0, 1, 2),
+        ];
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+
+        // Opaque (allow_reorder = true): merges matching (base_vertex, first_instance, instances).
+        coalesce_indexed_sub_draws(&draws, true, &mut scratch, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                mk(0, 150, 0, 0, 1),
+                mk(150, 75, 0, 1, 2),
+                mk(150, 50, 12, 0, 1),
+            ]
+        );
+
+        // Transparent (allow_reorder = false): preserves order, merges only adjacent matching runs.
+        coalesce_indexed_sub_draws(&draws, false, &mut scratch, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                mk(100, 50, 0, 0, 1),
+                mk(0, 100, 0, 0, 1),
+                mk(150, 50, 12, 0, 1),
+                mk(150, 75, 0, 1, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn scratch_buffer_reuses_capacity_without_reallocating() {
+        let input = [(200, 50), (0, 100), (100, 100)];
+        let mut scratch = Vec::with_capacity(16);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+        for _ in 0..8 {
+            coalesce_multi_draw_ranges(&input, true, &mut scratch);
+            assert_eq!(scratch, vec![(0, 250)]);
+            assert_eq!(scratch.as_ptr(), initial_ptr);
+            assert_eq!(scratch.capacity(), initial_cap);
         }
     }
 }
