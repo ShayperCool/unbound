@@ -488,6 +488,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                if (async) SceneManagement.SceneManagerInternal.ResetPending();
                 bundle.Unload(true);
             }
         }

@@ -360,6 +360,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                SceneManagerInternal.ResetPending();
                 ResourcesAPI.overrideAPI = prevOverride;
                 Resources.PackedFinder = prevFinder;
                 Object.DestroyImmediate(synthetic);

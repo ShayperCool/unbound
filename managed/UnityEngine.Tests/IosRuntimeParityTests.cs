@@ -674,6 +674,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                SceneManagement.SceneManagerInternal.ResetPending();
                 AssetDatabaseRuntime.Invalidate(guidConfig);
                 AssetDatabaseRuntime.Invalidate(guidItem);
                 Resources.PackedFinder = prevFinder;
