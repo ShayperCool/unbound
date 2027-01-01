@@ -22,6 +22,12 @@ use super::layout::{PARALLEL_BLOCK_THRESHOLD, PARALLEL_BYTES_THRESHOLD};
 /// LRU decoded-block cache (prevents O(N_bundles * 16 MiB) RAM blowup with hundreds of
 /// Addressables).
 pub(super) const GLOBAL_CHUNK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum uncompressed bytes kept across ALL open lazy `Archive`s in unlinked temporary spill
+/// files for oversized LZMA blocks (`block.size > global_block_cache_budget()`). Eliminates
+/// O(N * BlockSize) re-decompression from byte 0 while keeping heap RAM residency at 0 bytes and
+/// bounding temporary disk space.
+#[cfg(unix)]
+const GLOBAL_LZMA_SPILL_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum uncompressed bytes decompressed per streaming batch during chunked CRC verification.
 const CRC_VERIFY_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum uncompressed bytes read per batch for large multi-block file range reads (`span >= 4`),
@@ -240,6 +246,154 @@ fn global_block_cache() -> &'static Mutex<GlobalBlockCache> {
     CACHE.get_or_init(|| Mutex::new(GlobalBlockCache::default()))
 }
 
+#[cfg(test)]
+static OVERSIZED_LZMA_DECOMPRESS_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn oversized_lzma_decompress_count() -> u64 {
+    OVERSIZED_LZMA_DECOMPRESS_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+struct GlobalLzmaSpillCache {
+    entries: FxHashMap<BlockCacheKey, (u64, u64, Arc<File>)>,
+    lru: BTreeMap<u64, BlockCacheKey>,
+    clock: u64,
+    bytes: u64,
+    max_bytes: u64,
+}
+
+#[cfg(unix)]
+impl GlobalLzmaSpillCache {
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            lru: BTreeMap::new(),
+            clock: 0,
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: BlockCacheKey) -> Option<Arc<File>> {
+        let (stamp, _, file) = self.entries.get_mut(&key)?;
+        self.lru.remove(stamp);
+        self.clock += 1;
+        *stamp = self.clock;
+        self.lru.insert(self.clock, key);
+        Some(file.clone())
+    }
+
+    fn insert(&mut self, key: BlockCacheKey, size: u64, file: Arc<File>) {
+        if let Some((stamp, _, _)) = self.entries.get_mut(&key) {
+            self.lru.remove(stamp);
+            self.clock += 1;
+            *stamp = self.clock;
+            self.lru.insert(self.clock, key);
+            return;
+        }
+        if size > self.max_bytes {
+            return;
+        }
+        while self.bytes.saturating_add(size) > self.max_bytes {
+            let Some((_, oldest)) = self.lru.pop_first() else {
+                break;
+            };
+            if let Some((_, evicted_size, _)) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted_size);
+            }
+        }
+        self.clock += 1;
+        self.bytes += size;
+        self.entries.insert(key, (self.clock, size, file));
+        self.lru.insert(self.clock, key);
+    }
+
+    fn purge_archive(&mut self, archive_id: u64) {
+        let mut reclaimed = 0u64;
+        let lru = &mut self.lru;
+        self.entries.retain(|&(id, _), (stamp, size, _)| {
+            if id == archive_id {
+                lru.remove(stamp);
+                reclaimed += *size;
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes = self.bytes.saturating_sub(reclaimed);
+    }
+
+    fn evict_all(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.bytes = 0;
+    }
+}
+
+#[cfg(unix)]
+fn global_lzma_spill_cache() -> &'static Mutex<GlobalLzmaSpillCache> {
+    static SPILL: OnceLock<Mutex<GlobalLzmaSpillCache>> = OnceLock::new();
+    SPILL.get_or_init(|| Mutex::new(GlobalLzmaSpillCache::new(GLOBAL_LZMA_SPILL_MAX_BYTES)))
+}
+
+#[cfg(unix)]
+fn create_unlinked_spill_file() -> std::io::Result<File> {
+    static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = NEXT_SPILL_ID.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("unbound-lzma-spill-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                let _ = std::fs::remove_file(&path);
+                return Ok(file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique LZMA spill file",
+    ))
+}
+
+#[cfg(unix)]
+struct SpillWriter<'a> {
+    inner: std::io::BufWriter<&'a File>,
+    io_failed: bool,
+}
+
+#[cfg(unix)]
+impl Write for SpillWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.inner.write(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                self.io_failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.io_failed = true;
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Returns the total uncompressed bytes currently retained in the global UnityFS decoded-block
 /// LRU cache across all open lazy archives.
 pub fn global_block_cache_bytes() -> usize {
@@ -269,6 +423,11 @@ pub fn set_global_block_cache_budget(max_bytes: usize) {
 /// Evicts all decoded blocks from the global UnityFS block cache, returning the number of bytes
 /// released. Open lazy archives remain readable and re-decode blocks on demand if accessed again.
 pub fn evict_global_block_cache() -> usize {
+    #[cfg(unix)]
+    global_lzma_spill_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evict_all();
     global_block_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -287,10 +446,17 @@ pub(super) struct ChunkedArchive {
     block_uncompressed_offsets: Vec<u64>,
     total_uncompressed: u64,
     source: ChunkSource,
+    #[cfg(unix)]
+    lzma_spill_locks: Mutex<FxHashMap<usize, Arc<Mutex<()>>>>,
 }
 
 impl Drop for ChunkedArchive {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        global_lzma_spill_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_archive(self.archive_id);
         global_block_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -317,6 +483,8 @@ impl ChunkedArchive {
             block_uncompressed_offsets: unpacked_offsets,
             total_uncompressed,
             source,
+            #[cfg(unix)]
+            lzma_spill_locks: Mutex::new(FxHashMap::default()),
         }
     }
 
@@ -332,10 +500,81 @@ impl ChunkedArchive {
     }
 
     pub(super) fn evict_cached_blocks(&self) -> usize {
+        #[cfg(unix)]
+        global_lzma_spill_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_archive(self.archive_id);
         global_block_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .purge_archive(self.archive_id)
+    }
+
+    #[cfg(unix)]
+    fn get_or_spill_lzma_block(&self, idx: usize) -> Result<Option<Arc<File>>> {
+        let key = (self.archive_id, idx);
+        if let Some(hit) = global_lzma_spill_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            return Ok(Some(hit));
+        }
+        let block = self.blocks[idx];
+        let unpacked_size = u64::from(block.size);
+        if unpacked_size > GLOBAL_LZMA_SPILL_MAX_BYTES {
+            return Ok(None);
+        }
+
+        let block_lock = {
+            let mut locks = self
+                .lzma_spill_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks
+                .entry(idx)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = block_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(hit) = global_lzma_spill_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            return Ok(Some(hit));
+        }
+
+        let Ok(file) = create_unlinked_spill_file() else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        OVERSIZED_LZMA_DECOMPRESS_COUNT.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut reader = self
+                .source
+                .reader_at(self.block_stored_offsets[idx], block.stored as usize);
+            let mut writer = SpillWriter {
+                inner: std::io::BufWriter::with_capacity(64 * 1024, &file),
+                io_failed: false,
+            };
+            let res = stream_lzma_from_reader(&mut reader, block.size as usize, &mut writer);
+            if writer.io_failed {
+                return Ok(None);
+            }
+            res?;
+            if writer.flush().is_err() {
+                return Ok(None);
+            }
+        }
+        let shared = Arc::new(file);
+        global_lzma_spill_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, unpacked_size, shared.clone());
+        Ok(Some(shared))
     }
 
     fn decode_cached_block(&self, idx: usize) -> Result<Arc<[u8]>> {
@@ -608,11 +847,25 @@ impl ChunkedArchive {
             }
 
             // Oversized LZMA block (> global cache budget): neither `insert` nor `set_max_bytes`
-            // ever retains oversized blocks, so stream-decompress directly up to `in_block + take`
-            // from the backing source without allocating the full block or taking the cache lock.
+            // ever retains oversized blocks in RAM. Decompress once into a bounded unlinked
+            // temporary spill file so subsequent sequential/random reads use O(1) `pread` with
+            // zero heap residency; fall back to direct prefix streaming if spilling is unavailable.
             if compression == 1 && (block.size as usize) > global_block_cache_budget() {
                 let old_len = out.len();
                 out.resize(old_len + take, 0);
+                #[cfg(unix)]
+                if let Some(spilled) = self.get_or_spill_lzma_block(idx)? {
+                    read_exact_at_offset(
+                        &spilled,
+                        in_block as u64,
+                        &mut out[old_len..old_len + take],
+                    )?;
+                    cur_offset += take as u64;
+                    remaining -= take;
+                    continue;
+                }
+                #[cfg(test)]
+                OVERSIZED_LZMA_DECOMPRESS_COUNT.fetch_add(1, Ordering::Relaxed);
                 let mut reader = self
                     .source
                     .reader_at(self.block_stored_offsets[idx], block.stored as usize);

@@ -8,7 +8,8 @@ use super::archive::{Archive, ArchiveStorage};
 use super::cache::{CacheCompression, cache_form_with};
 use super::chunked::{
     GLOBAL_CHUNK_CACHE_MAX_BYTES, GlobalBlockCache, evict_global_block_cache,
-    global_block_cache_budget, global_block_cache_bytes, set_global_block_cache_budget,
+    global_block_cache_budget, global_block_cache_bytes, oversized_lzma_decompress_count,
+    set_global_block_cache_budget,
 };
 use super::layout::{Block, CrcMismatch, Layout, MAX_BUNDLE_INFO_BYTES};
 use super::tests_archive::{archive, pattern};
@@ -759,4 +760,113 @@ fn archive_open_file_slice_reads_embedded_archive_with_info_at_start_and_end() {
 
         let _ = std::fs::remove_file(&path);
     }
+}
+
+#[test]
+fn oversized_lzma_block_decompresses_once_across_many_sequential_and_random_reads() {
+    let _lock = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _budget = BudgetGuard::set(256 * 1024);
+
+    // 2 MiB single-block LZMA archive (> 256 KiB global cache budget -> oversized LZMA block).
+    let cab = pattern(23, 128 * 1024);
+    let ress = pattern(79, 2 * 1024 * 1024 - cab.len());
+    let (raw_archive, crc) = Bundle {
+        unity_version: "6000.0.71f1".to_string(),
+        files: vec![
+            BundleFile {
+                path: "CAB-big-lzma".to_string(),
+                flags: NODE_SERIALIZED,
+                data: cab.clone(),
+            },
+            BundleFile {
+                path: "CAB-big-lzma.resS".to_string(),
+                flags: 0,
+                data: ress.clone(),
+            },
+        ],
+    }
+    .write_with_compression(1, false)
+    .unwrap();
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-oversized-lzma-once-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("oversized_lzma.bundle");
+    std::fs::write(&path, &raw_archive).unwrap();
+
+    let arch = Arc::new(Archive::open_file(&path, 0, crc).unwrap());
+    let before = oversized_lzma_decompress_count();
+
+    // Mix of forward sequential reads, backward seeks, and random offsets across the 2 MiB block.
+    assert_eq!(
+        arch.file_bytes("CAB-big-lzma").unwrap().as_ref(),
+        cab.as_slice()
+    );
+    let offsets = [
+        1_500_000usize,
+        12_345,
+        987_654,
+        0,
+        ress.len() - 4096,
+        500_000,
+        1024,
+        1_234_567,
+        65_536,
+        1_800_000,
+    ];
+    for &off in &offsets {
+        let len = 4096.min(ress.len() - off);
+        assert_eq!(
+            arch.stream("CAB-big-lzma.resS", off, len).unwrap().as_ref(),
+            &ress[off..off + len]
+        );
+    }
+
+    // Parallel reads across 4 threads must also share the single spilled file with zero re-decode.
+    let ress_shared = Arc::new(ress.clone());
+    let mut handles = Vec::new();
+    for t in 0..4usize {
+        let a = arch.clone();
+        let r = ress_shared.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..8usize {
+                let off = ((t * 131_071 + i * 211_111) % (r.len() - 2048)) as usize;
+                let got = a.stream("CAB-big-lzma.resS", off, 2048).unwrap();
+                assert_eq!(got.as_ref(), &r[off..off + 2048]);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    {
+        let decompresses = oversized_lzma_decompress_count() - before;
+        assert_eq!(
+            decompresses, 1,
+            "oversized LZMA block must decompress once across 43 sequential/random/parallel reads, got {decompresses}"
+        );
+        assert_eq!(arch.cached_block_bytes(), 0);
+        assert_eq!(arch.resident_bytes(), 0);
+
+        // Evicting caches drops the spill file; a subsequent read re-spills once cleanly.
+        arch.evict_caches();
+        assert_eq!(
+            arch.stream("CAB-big-lzma.resS", 32_768, 4096)
+                .unwrap()
+                .as_ref(),
+            &ress[32_768..36_864]
+        );
+        assert_eq!(oversized_lzma_decompress_count() - before, 2);
+    }
+
+    drop(arch);
+    let _ = std::fs::remove_dir_all(&dir);
 }
