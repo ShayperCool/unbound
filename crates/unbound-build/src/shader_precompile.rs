@@ -13092,4 +13092,98 @@ MonoBehaviour:
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn forward_profile_variant_set_and_content_hashes_match_pre_split() {
+        let tmp =
+            std::env::temp_dir().join(format!("unbound_precompile_parity_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let (project, reachable) = create_mock_urp_project(
+            &tmp,
+            FORWARD_ONLY_URP_YAML,
+            FORWARD_ONLY_RENDERER_YAML,
+            true,
+        );
+        let target = PrecompileTarget {
+            target_name: "Android",
+            device: GraphicsDevice::Vulkan,
+            extra_shader_files: Vec::new(),
+            reachable_files: Some(reachable),
+        };
+
+        // Hero.mat enables _CUSTOM_TINT. Only the forward pass and its runtime toggle survive.
+        let shaders = project.assets.join("Shaders");
+        let include = shaders.join("Tint.hlslinc");
+        fs::write(&include, "#define TINT 0.25\n").unwrap();
+        fs::create_dir_all(project.root.join("Modules")).unwrap();
+        fs::write(
+            project.root.join("Modules/Common.HLSLINC"),
+            "#define COMMON 1\n",
+        )
+        .unwrap();
+        fs::write(
+            shaders.join("DualRP.shader"),
+            minimal_shader(
+                "Custom/DualRP",
+                Some("UniversalPipeline"),
+                &[
+                    minimal_hlsl_pass(
+                        Some("UniversalForward"),
+                        concat!(
+                            "#pragma shader_feature _ _CUSTOM_TINT\n",
+                            "#pragma multi_compile _ RUNTIME_TOGGLE\n",
+                            "#include \"Tint.hlslinc\"\n",
+                        ),
+                        "#ifdef _CUSTOM_TINT\n c.r = TINT;\n #endif\n #ifdef RUNTIME_TOGGLE\n c.g = 0.5;\n #endif\n",
+                    ),
+                    minimal_hlsl_pass(Some("UniversalGBuffer"), "", ""),
+                ],
+                None,
+            ),
+        )
+        .unwrap();
+
+        // Exclude the host's built-in shader installation and absolute package roots from the oracle.
+        let scan = ProjectShaderScan::scan(&project, &[], &[], None, &[], true);
+        let mut hasher = blake3::Hasher::new();
+        hash_collected_shader_includes(&mut hasher, &scan.include_files);
+        let path = tmp.join("profile.ushader");
+        precompile_project_shaders(&project, &target, &path).unwrap();
+        let original = fs::read(&path).unwrap();
+        let bundle = PrecompiledShaderBundle::decode(&original).unwrap();
+        let variants: Vec<_> = bundle
+            .variants
+            .iter()
+            .filter(|v| v.shader_name == "Custom/DualRP")
+            .map(|v| (v.program_key.as_str(), v.keywords.join(" ")))
+            .collect();
+        // Recorded from the unsplit implementation at e34b6d73c4 for this build profile.
+        const KEY: &str =
+            "5cc51b8755faa972adb5563fbf9e574e00fa8c4b848c796341f99d6f735e4287:universalforward";
+        assert_eq!(
+            hasher.finalize().to_hex().as_str(),
+            "4847a298d4fcc72400b598d1efb4917c4ee6525d7457fe4d97475e2714b29758"
+        );
+        assert_eq!(
+            variants,
+            [
+                (KEY, String::new()),
+                (KEY, "_CUSTOM_TINT".into()),
+                (KEY, "RUNTIME_TOGGLE".into()),
+                (KEY, "RUNTIME_TOGGLE _CUSTOM_TINT".into()),
+            ]
+        );
+
+        // A warm hit must be byte-identical. Editing just the include must invalidate that hit.
+        assert!(
+            precompile_project_shaders(&project, &target, &path)
+                .unwrap()
+                .from_cache
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::write(&include, "#define TINT 0.75\n").unwrap();
+        precompile_project_shaders(&project, &target, &path).unwrap();
+        assert_ne!(fs::read(&path).unwrap(), original);
+        let _ = fs::remove_dir_all(tmp);
+    }
 }
