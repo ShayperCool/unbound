@@ -489,6 +489,26 @@ fn zstd_compress(raw: &[u8], level: i32) -> Result<Vec<u8>> {
 }
 
 fn zstd_decompress_exact(body: &[u8], expected_len: usize, label: &str) -> Result<Vec<u8>> {
+    // `zstd::bulk::compress` always writes the exact uncompressed content size in the frame
+    // header, allowing single-shot `ZSTD_decompress` without allocating a 128 KiB streaming
+    // decoder buffer or repeatedly growing `Vec`.
+    match zstd::zstd_safe::get_frame_content_size(body) {
+        Ok(Some(frame_len)) => {
+            if frame_len != expected_len as u64 {
+                bail!("{label} length mismatch (expected {expected_len}, got {frame_len})");
+            }
+            let mut out = vec![0u8; expected_len];
+            let written = zstd::bulk::decompress_to_buffer(body, &mut out)
+                .with_context(|| format!("decompressing {label}"))?;
+            if written != expected_len {
+                bail!("{label} length mismatch (expected {expected_len}, got {written})");
+            }
+            return Ok(out);
+        }
+        Ok(None) => {}
+        Err(_) => bail!("invalid Zstd frame header while decompressing {label}"),
+    }
+
     let init_cap = expected_len.min(
         body.len()
             .saturating_mul(DEFLATE_PREALLOC_MULTIPLIER)
@@ -1295,11 +1315,31 @@ mod tests {
         // Corrupt and truncated Zstd payloads must fail cleanly in both full and streaming paths.
         let valid_raw = vec![0x5Au8; 64 * 1024];
         let valid_zstd = zstd_compress(&valid_raw, 3).unwrap();
+        assert_eq!(
+            zstd_decompress_exact(&valid_zstd, valid_raw.len(), "valid zstd").unwrap(),
+            valid_raw
+        );
+        // Streaming Zstd frame without content-size header must still round-trip via fallback.
+        let mut streamed_zstd = Vec::new();
+        {
+            let mut enc = zstd::stream::write::Encoder::new(&mut streamed_zstd, 3).unwrap();
+            enc.write_all(&valid_raw).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(
+            zstd_decompress_exact(&streamed_zstd, valid_raw.len(), "streamed zstd").unwrap(),
+            valid_raw
+        );
         let truncated_zstd = &valid_zstd[..valid_zstd.len() / 2];
         assert!(zstd_decompress_exact(b"not-a-zstd-frame", valid_raw.len(), "bad zstd").is_err());
         assert!(zstd_decompress_exact(truncated_zstd, valid_raw.len(), "truncated zstd").is_err());
         assert!(zstd_decompress_exact(&valid_zstd, valid_raw.len() + 1, "short zstd").is_err());
         assert!(zstd_decompress_exact(&valid_zstd, valid_raw.len() - 1, "long zstd").is_err());
+        // Corrupt directory claiming a huge expected_len for a small Zstd frame must fail fast
+        // on the frame content-size check without allocating the bogus length.
+        assert!(
+            zstd_decompress_exact(&valid_zstd, MAX_DECOMPRESSED_CHUNK_BYTES, "huge zstd").is_err()
+        );
 
         let mut dst = vec![0u8; 256];
         assert!(zstd_decompress_range(b"not-a-zstd-frame", 0, &mut dst).is_err());
