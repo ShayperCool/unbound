@@ -18,7 +18,7 @@ fn queue_doc(owner: &Prefetch, generation: u64, name: &str) -> bool {
         local_file: PathBuf::from(name),
         follow_depth: 1,
     });
-    owner.enqueue(batch, HashSet::from([name.into()]))
+    owner.enqueue(batch, HashSet::from([name.into()]), HashSet::new())
 }
 
 fn put_texture(owner: &Prefetch, generation: u64, guid: &str, data: Vec<u8>) {
@@ -227,23 +227,32 @@ fn android_follow_prefetch_orders_docs_audio_textures_and_respects_cancel_and_ca
         .enqueue_into(&mut tasks);
     assert_eq!(tasks.len(), 3);
     assert!(matches!(tasks[0], AndroidPrefetchTask::Doc { .. }));
-    assert!(matches!(tasks[1], AndroidPrefetchTask::Audio { .. }));
-    assert!(matches!(tasks[2], AndroidPrefetchTask::Texture { .. }));
+    assert!(matches!(tasks[1], AndroidPrefetchTask::Texture { .. }));
+    assert!(matches!(tasks[2], AndroidPrefetchTask::Audio { .. }));
 
-    // Control: cancelling the generation drops follow tasks and prevents re-inserting
-    // the cancelled generation into `dispatched_docs`.
+    // Deduplication control: a second follow pass in the same generation must not re-enqueue
+    // already-dispatched docs, textures, or audio assets.
+    let duplicate = prefetch().collect_follow_tasks(generation, &guids, 1);
+    assert!(
+        duplicate.is_empty(),
+        "repeated follow pass in same generation must deduplicate doc, texture, and audio tasks"
+    );
+
+    // Control: cancelling the generation drops follow tasks and clears dispatched sets.
     prefetch().clear(generation);
     let cancelled = prefetch().collect_follow_tasks(generation, &guids, 1);
     assert!(cancelled.is_empty());
-    assert!(
-        !prefetch()
-            .state
-            .lock()
-            .unwrap()
-            .dispatched_docs
-            .contains_key(&generation),
-        "cancelled generation must not be re-inserted into dispatched_docs"
-    );
+    {
+        let st = prefetch().state.lock().unwrap();
+        assert!(
+            !st.dispatched_docs.contains_key(&generation),
+            "cancelled generation must not be re-inserted into dispatched_docs"
+        );
+        assert!(
+            !st.dispatched_assets.contains_key(&generation),
+            "cancelled generation must not retain dispatched_assets"
+        );
+    }
 
     register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
 }
@@ -870,6 +879,207 @@ fn scene_prefetch_walks_multi_hop_prefabs_umesh_prioritizes_docs_and_skips_consu
     assert_eq!(lru.clear(), before_clear);
     assert!(lru.entries.is_empty());
     assert_eq!(lru.total_bytes, 0);
+
+    let _ = trim_native_caches();
+    register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn scene_prefetch_walks_six_hop_config_chain_and_enforces_raised_caps() {
+    let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = trim_native_caches();
+
+    assert_eq!(ANDROID_PREFETCH_TEXTURE_MAX_BYTES, 128 * 1024 * 1024);
+    assert_eq!(ANDROID_PREFETCH_DOCS_MAX_BYTES, 32 * 1024 * 1024);
+    assert_eq!(ANDROID_PREFETCH_MAX_DOCS, 1024);
+    assert_eq!(ANDROID_PREFETCH_FOLLOW_DEPTH, 6);
+    assert_eq!(ANDROID_PREFETCH_MAX_REPORTED_GUIDS, 1024);
+
+    let tmp = std::env::temp_dir().join(format!(
+        "unbound-android-prefetch-6hop-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("assets")).unwrap();
+
+    let make_refs_doc = |refs: &[(&str, &str)]| {
+        let fields: Vec<(String, unbound_yaml::Value)> = refs
+            .iter()
+            .map(|(k, guid)| {
+                (
+                    (*k).to_string(),
+                    unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                        ("fileID".into(), unbound_yaml::Value::Scalar("1001".into())),
+                        ("guid".into(), unbound_yaml::Value::Scalar((*guid).into())),
+                    ])),
+                )
+            })
+            .collect();
+        let docs = vec![unbound_yaml::Document {
+            class_id: 114,
+            file_id: 11400000,
+            stripped: false,
+            type_name: "MonoBehaviour".into(),
+            body: unbound_yaml::Value::Map(unbound_yaml::Map::from(fields)),
+        }];
+        unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).unwrap()
+    };
+
+    let rgba = [128u8, 200, 64, 255].repeat(4 * 4);
+    let utex =
+        unbound_bundle::utex::encode(unbound_bundle::utex::UtexFormat::Rgba8, true, 4, 4, &rgba)
+            .unwrap();
+
+    // Scene -> D1 (depth 6) -> D2 (5) -> D3 (4) -> D4 (3) -> D5 (2) -> D6 (1) -> D7 (0) -> Tex7 (not reached)
+    // D6 (follow_depth=1) collects Tex6 (reached at hop 6!) and D7 (follow_depth=0).
+    // D7 has follow_depth=0 so Tex7 (hop 7) must NOT be reached.
+    // D1 and D2 both reference SharedTex to verify dedup across hops.
+    let doc_guids = [
+        "10000000000000000000000000000001",
+        "10000000000000000000000000000002",
+        "10000000000000000000000000000003",
+        "10000000000000000000000000000004",
+        "10000000000000000000000000000005",
+        "10000000000000000000000000000006",
+        "10000000000000000000000000000007",
+    ];
+    let tex6_guid = "20000000000000000000000000000006";
+    let tex7_guid = "20000000000000000000000000000007";
+    let shared_tex_guid = "20000000000000000000000000000099";
+
+    std::fs::write(tmp.join("assets/tex6.utex"), &utex).unwrap();
+    std::fs::write(tmp.join("assets/tex7.utex"), &utex).unwrap();
+    std::fs::write(tmp.join("assets/shared.utex"), &utex).unwrap();
+
+    std::fs::write(
+        tmp.join("assets/scene.udoc"),
+        make_refs_doc(&[("m_Next", doc_guids[0])]),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("assets/d1.udoc"),
+        make_refs_doc(&[("m_Next", doc_guids[1]), ("m_Shared", shared_tex_guid)]),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("assets/d2.udoc"),
+        make_refs_doc(&[("m_Next", doc_guids[2]), ("m_Shared", shared_tex_guid)]),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("assets/d3.udoc"),
+        make_refs_doc(&[("m_Next", doc_guids[3])]),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("assets/d4.udoc"),
+        make_refs_doc(&[("m_Next", doc_guids[4])]),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("assets/d5.udoc"),
+        make_refs_doc(&[("m_Next", doc_guids[5])]),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("assets/d6.udoc"),
+        make_refs_doc(&[("m_Next", doc_guids[6]), ("m_Tex", tex6_guid)]),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("assets/d7.udoc"),
+        make_refs_doc(&[("m_Tex", tex7_guid)]),
+    )
+    .unwrap();
+
+    let entry =
+        |guid: &str, unity: &str, pack: &str, kind: &str| crate::asset_pack::PackedAssetEntry {
+            guid: guid.into(),
+            unity_path: unity.into(),
+            pack_path: pack.into(),
+            kind: kind.into(),
+            main_file_id: 11400000,
+            main_name: None,
+            shader_name: None,
+            texture: None,
+            audio: None,
+        };
+    let mut asset_index = vec![
+        entry(tex6_guid, "Assets/Tex6.png", "assets/tex6.utex", "texture"),
+        entry(tex7_guid, "Assets/Tex7.png", "assets/tex7.utex", "texture"),
+        entry(
+            shared_tex_guid,
+            "Assets/Shared.png",
+            "assets/shared.utex",
+            "texture",
+        ),
+    ];
+    for (i, guid) in doc_guids.iter().enumerate() {
+        let idx = i + 1;
+        asset_index.push(entry(
+            guid,
+            &format!("Assets/D{idx}.asset"),
+            &format!("assets/d{idx}.udoc"),
+            "yaml",
+        ));
+    }
+    let manifest = AndroidPackManifest {
+        scenes: vec![crate::asset_pack::PackedSceneEntry {
+            build_index: 0,
+            unity_path: "Assets/Scenes/Deep.unity".into(),
+            pack_path: "assets/scene.udoc".into(),
+        }],
+        asset_index,
+        ..Default::default()
+    };
+    register_extracted_assets(tmp.clone(), &manifest);
+
+    let mut buf = NativeBuffer::empty();
+    let method = "scene-prefetch";
+    let req = r#"{"key":"Assets/Scenes/Deep.unity","packAtlases":true}"#;
+    let rc = unsafe {
+        unbound_android_call(
+            method.as_ptr(),
+            method.len() as i32,
+            req.as_ptr(),
+            req.len() as i32,
+            &mut buf,
+        )
+    };
+    assert_eq!(rc, 0);
+    unsafe { unbound_android_free_buffer(buf) };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut reached = false;
+    while std::time::Instant::now() < deadline {
+        if prefetch().state.lock().ok().is_some_and(|st| {
+            st.textures.contains_key(tex6_guid)
+                && st.textures.contains_key(shared_tex_guid)
+                && st.docs.contains_key("assets/d7.udoc")
+        }) {
+            reached = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        reached,
+        "6-hop deep config chain must warm hop-6 texture, shared texture, and d7 doc"
+    );
+    // Allow brief drain time then confirm hop-7 texture beyond follow depth was NOT walked.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(
+        !prefetch()
+            .state
+            .lock()
+            .unwrap()
+            .textures
+            .contains_key(tex7_guid),
+        "hop-7 texture beyond ANDROID_PREFETCH_FOLLOW_DEPTH must stay bounded"
+    );
 
     let _ = trim_native_caches();
     register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());

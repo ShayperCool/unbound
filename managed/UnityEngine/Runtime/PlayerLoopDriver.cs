@@ -747,47 +747,70 @@ namespace Unbound.Runtime
         {
             var swBoot = ProjectInfo.IsAndroidPlayer ? System.Diagnostics.Stopwatch.StartNew() : null;
             s_DeferFirstEndOfFrame = ShouldDeferFirstEndOfFrame(ProjectInfo.IsStandalonePlayer, firstScene);
-            AnimationSystem.BeginPlayMode();
-            CustomRenderTextureManager.BeginPlayMode();
-            var initialScene = PrepareStartupScene(firstScene);
-            long tPrep = swBoot?.ElapsedMilliseconds ?? 0;
-            s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
-            LoadNativePlugins();
-            MainThreadContext.Instance.InstallCurrentDomainContext(force: true);
-            AssetImporters.EnsureRegistered();
-            FrameBuilder.EnsureRegistered();
-            CanvasSystem.EnsureRegistered();
-            // UnityGUI draws after the overlay canvases.
-            GuiDispatch.EnsureRegistered();
-            PrepareEditorPipelineTag();
-            long tReg = swBoot?.ElapsedMilliseconds ?? 0;
-            if (!ProjectInfo.IsStandalonePlayer)
-            {
-                // Play mode runs inside the Editor: its editor code prepares Play mode first.
-                EditorHooks.Current.OnBeforePlayModeBoot(initialScene);
-                if (s_QuitRequested) return;
-                if (!Application.IsPlayingRuntime)
-                {
-                    // Direct Play refused entry (for example unsaved edits with scene reload enabled);
-                    // preserve the open Edit-mode scene and stay in Edit mode without launching clones.
-                    EditorSession.StartedInEditMode = true;
-                    s_Booted = true;
-                    return;
-                }
-                // Activate any Multiplayer Play Mode virtual players requested via --virtual-player.
-                EditorHooks.Current.ActivateRequestedVirtualPlayers();
-            }
-            // Each Play mode is an analytics session, counted in the project's preferences.
-            UnityEngine.Analytics.AnalyticsSessionInfo.BeginPlaySession();
-            UnityEngine.Time.PlayStarting();
-            bool prefetchFirstScene = !EditorSession.PlaysStartSceneAsOpened
-                && !string.IsNullOrEmpty(firstScene);
+            ulong earlyPreloadGen = 0;
+            bool startedEarlyScenePrefetch = false;
             try
             {
+                // On standalone players, start native background prefetch as early as possible
+                // (before plugin load, subsystem registration, preloaded asset deserialization,
+                // and RuntimeInitializeOnLoadMethod callbacks), keeping preloadGen strictly
+                // older than the first-scene prefetch generation so clearing preloadGen leaves
+                // the first-scene cache warm.
+                if (ProjectInfo.IsStandalonePlayer)
+                {
+                    earlyPreloadGen = StartPreloadedAssetsPrefetch();
+                    if (!string.IsNullOrEmpty(firstScene))
+                    {
+                        SceneLoader.BeginBootScenePrefetch(firstScene);
+                        startedEarlyScenePrefetch = true;
+                    }
+                }
+                AnimationSystem.BeginPlayMode();
+                CustomRenderTextureManager.BeginPlayMode();
+                var initialScene = PrepareStartupScene(firstScene);
+                long tPrep = swBoot?.ElapsedMilliseconds ?? 0;
+                s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
+                LoadNativePlugins();
+                MainThreadContext.Instance.InstallCurrentDomainContext(force: true);
+                AssetImporters.EnsureRegistered();
+                FrameBuilder.EnsureRegistered();
+                CanvasSystem.EnsureRegistered();
+                // UnityGUI draws after the overlay canvases.
+                GuiDispatch.EnsureRegistered();
+                PrepareEditorPipelineTag();
+                long tReg = swBoot?.ElapsedMilliseconds ?? 0;
+                if (!ProjectInfo.IsStandalonePlayer)
+                {
+                    // Play mode runs inside the Editor: its editor code prepares Play mode first.
+                    EditorHooks.Current.OnBeforePlayModeBoot(initialScene);
+                    if (s_QuitRequested) return;
+                    if (!Application.IsPlayingRuntime)
+                    {
+                        // Direct Play refused entry (for example unsaved edits with scene reload enabled);
+                        // preserve the open Edit-mode scene and stay in Edit mode without launching clones.
+                        EditorSession.StartedInEditMode = true;
+                        s_Booted = true;
+                        return;
+                    }
+                    // Activate any Multiplayer Play Mode virtual players requested via --virtual-player.
+                    EditorHooks.Current.ActivateRequestedVirtualPlayers();
+                }
+                // Each Play mode is an analytics session, counted in the project's preferences.
+                UnityEngine.Analytics.AnalyticsSessionInfo.BeginPlaySession();
+                UnityEngine.Time.PlayStarting();
+                bool prefetchFirstScene = !startedEarlyScenePrefetch
+                    && !EditorSession.PlaysStartSceneAsOpened
+                    && !string.IsNullOrEmpty(firstScene);
                 if (ProjectInfo.IsStandalonePlayer || ProjectInfo.IsPlayerRunMode)
-                    PreloadPlayerAssets(prefetchFirstScene ? firstScene : null);
+                {
+                    ulong preloadGenToConsume = earlyPreloadGen;
+                    earlyPreloadGen = 0;
+                    PreloadPlayerAssets(prefetchFirstScene ? firstScene : null, preloadGenToConsume);
+                }
                 else if (prefetchFirstScene)
+                {
                     SceneLoader.BeginBootScenePrefetch(firstScene);
+                }
                 long tPreload = swBoot?.ElapsedMilliseconds ?? 0;
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
@@ -828,6 +851,10 @@ namespace Unbound.Runtime
                 }
                 else RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
                 long tScene = swBoot?.ElapsedMilliseconds ?? 0;
+                // Hand boot-imported mesh/material/texture uploads to the render thread now so GPU
+                // uploads drain concurrently with AfterSceneLoad initializers instead of stalling Frame 1.
+                if (ProjectInfo.IsStandalonePlayer && GfxStream.Pending)
+                    GfxStream.Flush();
                 SendPlayModeStart();
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
                 if (firstSceneStart != 0L)
@@ -845,10 +872,42 @@ namespace Unbound.Runtime
             }
             finally
             {
+                if (earlyPreloadGen != 0 && (Native.IsReady || Native.CallOverride != null))
+                    Native.ClearScenePrefetch(earlyPreloadGen);
                 SceneLoader.ClearBootScenePrefetch();
             }
             if (!ProjectInfo.IsStandalonePlayer) EditorHooks.Current.MarkActiveEditorTrackersDirtyForPlayMode();
             s_Booted = true;
+        }
+
+        static ulong StartPreloadedAssetsPrefetch()
+        {
+            if (!Native.IsReady && Native.CallOverride == null) return 0;
+            var refs = PreloadedAssets.Refs;
+            var configRefs = !ProjectInfo.IsStandalonePlayer ? PreloadedAssets.ConfigRefs : null;
+            bool hasRefs = refs != null && refs.Count > 0;
+            bool hasConfigRefs = configRefs != null && configRefs.Count > 0;
+            if (!hasRefs && !hasConfigRefs) return 0;
+            int cap = (hasRefs ? refs.Count : 0) + (hasConfigRefs ? configRefs.Count : 0);
+            var guids = new List<string>(cap);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (hasRefs)
+            {
+                foreach (var (guid, fileId) in refs)
+                {
+                    if (!string.IsNullOrEmpty(guid) && fileId != 0 && seen.Add(guid))
+                        guids.Add(guid);
+                }
+            }
+            if (hasConfigRefs)
+            {
+                foreach (var (guid, fileId) in configRefs)
+                {
+                    if (!string.IsNullOrEmpty(guid) && fileId != 0 && seen.Add(guid))
+                        guids.Add(guid);
+                }
+            }
+            return guids.Count > 0 ? Native.PrefetchAssets(guids) : 0;
         }
 
         static void LoadNativePlugins()
@@ -862,42 +921,23 @@ namespace Unbound.Runtime
         /// PlayerSettings.s_Preloaded so singleton ScriptableObjects stay live for
         /// Object.FindFirstObjectByType. Pre-warms preloaded asset dependencies in parallel and
         /// optionally overlaps first-scene prefetch across preloading and initializers.</summary>
-        internal static void PreloadPlayerAssets(string overlapFirstScene = null)
+        internal static void PreloadPlayerAssets(string overlapFirstScene = null, ulong existingPreloadGen = 0)
         {
             var refs = PreloadedAssets.Refs;
             var configRefs = !ProjectInfo.IsStandalonePlayer ? PreloadedAssets.ConfigRefs : null;
             bool hasRefs = refs != null && refs.Count > 0;
             bool hasConfigRefs = configRefs != null && configRefs.Count > 0;
-            ulong preloadGen = 0;
-            if ((hasRefs || hasConfigRefs) && (Native.IsReady || Native.CallOverride != null))
-            {
-                int cap = (hasRefs ? refs.Count : 0) + (hasConfigRefs ? configRefs.Count : 0);
-                var guids = new List<string>(cap);
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                if (hasRefs)
-                {
-                    foreach (var (guid, fileId) in refs)
-                    {
-                        if (!string.IsNullOrEmpty(guid) && fileId != 0 && seen.Add(guid))
-                            guids.Add(guid);
-                    }
-                }
-                if (hasConfigRefs)
-                {
-                    foreach (var (guid, fileId) in configRefs)
-                    {
-                        if (!string.IsNullOrEmpty(guid) && fileId != 0 && seen.Add(guid))
-                            guids.Add(guid);
-                    }
-                }
-                if (guids.Count > 0)
-                    preloadGen = Native.PrefetchAssets(guids);
-            }
+            ulong preloadGen = existingPreloadGen != 0 ? existingPreloadGen : StartPreloadedAssetsPrefetch();
             // Start first-scene prefetch strictly AFTER preloadGen so ClearScenePrefetch(preloadGen)
             // only evicts preloaded-asset entries while the first-scene batch stays warm.
             if (!string.IsNullOrEmpty(overlapFirstScene))
                 SceneLoader.BeginBootScenePrefetch(overlapFirstScene);
-            if (!hasRefs && !hasConfigRefs) return;
+            if (!hasRefs && !hasConfigRefs)
+            {
+                if (preloadGen != 0 && (Native.IsReady || Native.CallOverride != null))
+                    Native.ClearScenePrefetch(preloadGen);
+                return;
+            }
             try
             {
                 if (hasRefs)

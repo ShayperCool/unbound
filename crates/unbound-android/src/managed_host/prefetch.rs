@@ -11,20 +11,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Bounded handoff budget for prefetched Android GPU textures waiting to be consumed by
-/// `unbound_android_import_texture`.
-const ANDROID_PREFETCH_TEXTURE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// `unbound_android_import_texture`. Sized to cover large initial scenes while immediately
+/// draining as `ReadAndBuildInto` consumes each entry and freeing on `scene-prefetch-clear`.
+const ANDROID_PREFETCH_TEXTURE_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Bounded handoff budget for prefetched decoded `.udoc` (`UYB2`/`UYB3`) payloads waiting to be
 /// consumed by `unbound_android_load_documents`.
-const ANDROID_PREFETCH_DOCS_MAX_BYTES: usize = 12 * 1024 * 1024;
+const ANDROID_PREFETCH_DOCS_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Cap on how many `.udoc` / `.umesh` documents a single `scene-prefetch` / `assets-prefetch`
 /// walks and pre-reads to keep memory and latency bounded on large packs.
-const ANDROID_PREFETCH_MAX_DOCS: usize = 256;
+const ANDROID_PREFETCH_MAX_DOCS: usize = 1024;
 /// Maximum dependency hop depth walked by Android background prefetch (`Scene -> Prefab ->
-/// Nested Prefab / .umesh -> Material -> Texture/Audio`), bounded by `ANDROID_PREFETCH_MAX_DOCS`,
-/// `ANDROID_PREFETCH_DOCS_MAX_BYTES`, and `ANDROID_PREFETCH_TEXTURE_MAX_BYTES`.
-const ANDROID_PREFETCH_FOLLOW_DEPTH: u8 = 3;
+/// Nested Prefab / Config ScriptableObject / .umesh -> Material -> Texture/Audio`), bounded by
+/// `ANDROID_PREFETCH_MAX_DOCS`, `ANDROID_PREFETCH_DOCS_MAX_BYTES`, and
+/// `ANDROID_PREFETCH_TEXTURE_MAX_BYTES`.
+const ANDROID_PREFETCH_FOLLOW_DEPTH: u8 = 6;
 /// Cap on how many leaf-first preload GUIDs `scene-prefetch` reports back to managed preload.
-const ANDROID_PREFETCH_MAX_REPORTED_GUIDS: usize = 512;
+const ANDROID_PREFETCH_MAX_REPORTED_GUIDS: usize = 1024;
 
 type AndroidPrefetchedTexture = (
     u64,
@@ -51,6 +53,9 @@ struct AndroidPrefetchState {
     /// Per-generation set of dispatched `.udoc`/`.umesh` paths so transitive prefab/material/model
     /// discovery stays bounded by `ANDROID_PREFETCH_MAX_DOCS`.
     dispatched_docs: HashMap<u64, HashSet<String>>,
+    /// Per-generation set of dispatched texture/audio GUIDs so deep multi-hop graphs never enqueue
+    /// or decode the same asset concurrently across worker threads.
+    dispatched_assets: HashMap<u64, HashSet<String>>,
 }
 
 impl AndroidPrefetchState {
@@ -65,6 +70,13 @@ impl AndroidPrefetchState {
         }
         let seen = self.dispatched_docs.entry(generation).or_default();
         seen.len() < ANDROID_PREFETCH_MAX_DOCS && seen.insert(pack_path.to_owned())
+    }
+
+    fn reserve_asset(&mut self, generation: u64, guid: &str) -> bool {
+        self.dispatched_assets
+            .entry(generation)
+            .or_default()
+            .insert(guid.to_owned())
     }
 }
 
@@ -152,14 +164,15 @@ impl PrefetchBatch {
         }
     }
 
-    /// Keep discovery ahead of heavy work while preserving order within each batch.
+    /// Keep discovery ahead of heavy work while prioritizing synchronous `ReadAndBuildInto`
+    /// critical-path assets (meshes and textures) ahead of lazily loaded audio clips.
     fn enqueue_into(self, queue: &mut VecDeque<AndroidPrefetchTask>) {
         for doc in self.docs.into_iter().rev() {
             queue.push_front(doc);
         }
         queue.extend(self.meshes);
-        queue.extend(self.audio);
         queue.extend(self.textures);
+        queue.extend(self.audio);
     }
 }
 
@@ -240,6 +253,7 @@ impl Prefetch {
             st.docs.shrink_to_fit();
             st.doc_bytes = 0;
             st.dispatched_docs.clear();
+            st.dispatched_assets.clear();
             st.queue.clear();
             return freed;
         }
@@ -249,6 +263,7 @@ impl Prefetch {
         st.cleared_through = generation;
         self.cancelled_through.store(generation, Ordering::Release);
         st.dispatched_docs.retain(|&g, _| g > generation);
+        st.dispatched_assets.retain(|&g, _| g > generation);
         st.consumed_textures.retain(|_, g| *g > generation);
         st.textures.retain(|_, (g, byte_len, _, _)| {
             if *g <= generation {
@@ -272,7 +287,12 @@ impl Prefetch {
         freed
     }
 
-    fn enqueue(&self, batch: PrefetchBatch, paths: HashSet<String>) -> bool {
+    fn enqueue(
+        &self,
+        batch: PrefetchBatch,
+        paths: HashSet<String>,
+        assets: HashSet<String>,
+    ) -> bool {
         let Ok(mut st) = self.state.lock() else {
             return false;
         };
@@ -281,29 +301,43 @@ impl Prefetch {
             return false;
         }
         if !paths.is_empty() {
-            st.dispatched_docs.insert(batch.generation, paths);
+            st.dispatched_docs
+                .entry(batch.generation)
+                .or_default()
+                .extend(paths);
+        }
+        if !assets.is_empty() {
+            st.dispatched_assets
+                .entry(batch.generation)
+                .or_default()
+                .extend(assets);
         }
         batch.enqueue_into(&mut st.queue);
         self.ready.notify_all();
         true
     }
 
-    fn submit(&'static self, batch: PrefetchBatch, paths: HashSet<String>) -> bool {
+    fn submit(
+        &'static self,
+        batch: PrefetchBatch,
+        paths: HashSet<String>,
+        assets: HashSet<String>,
+    ) -> bool {
         if batch.is_empty() {
             return !self.cancelled(batch.generation);
         }
         self.workers.get_or_init(|| {
             let count = std::thread::available_parallelism()
-                .map(|n| n.get())
+                .map(|n| n.get().saturating_sub(2))
                 .unwrap_or(4)
-                .clamp(2, 4);
+                .clamp(2, 6);
             for wi in 0..count {
                 let _ = std::thread::Builder::new()
                     .name(format!("unbound-aprefetch-{wi}"))
                     .spawn(move || self.worker_loop());
             }
         });
-        self.enqueue(batch, paths)
+        self.enqueue(batch, paths, assets)
     }
 
     fn next_task(&self) -> AndroidPrefetchTask {
@@ -423,7 +457,7 @@ impl Prefetch {
         {
             let follow_tasks =
                 self.collect_follow_tasks(generation, &guids, follow_depth.saturating_sub(1));
-            self.submit(follow_tasks, HashSet::new());
+            self.submit(follow_tasks, HashSet::new(), HashSet::new());
         }
         self.insert_doc(generation, pack_path, decoded);
     }
@@ -457,9 +491,10 @@ impl Prefetch {
                 continue;
             };
             if asset.kind.eq_ignore_ascii_case("texture") {
-                if st.as_ref().is_some_and(|s| {
+                if st.as_mut().is_none_or(|s| {
                     s.textures.contains_key(&asset.guid)
                         || is_android_texture_consumed(s, generation, &asset.guid)
+                        || !s.reserve_asset(generation, &asset.guid)
                 }) {
                     continue;
                 }
@@ -468,10 +503,15 @@ impl Prefetch {
                     asset: Arc::clone(asset),
                 });
             } else if asset.kind.eq_ignore_ascii_case("audio") {
-                batch.push(AndroidPrefetchTask::Audio {
-                    generation,
-                    asset: Arc::clone(asset),
-                });
+                if st
+                    .as_mut()
+                    .is_some_and(|s| s.reserve_asset(generation, &asset.guid))
+                {
+                    batch.push(AndroidPrefetchTask::Audio {
+                        generation,
+                        asset: Arc::clone(asset),
+                    });
+                }
             } else if asset
                 .local_file
                 .extension()
@@ -627,6 +667,7 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
     let mut tex_guids: Vec<String> = Vec::new();
     let mut other_guids: Vec<String> = Vec::new();
     let mut seen_doc_paths: HashSet<String> = HashSet::new();
+    let mut seen_asset_guids: HashSet<String> = HashSet::new();
     if let Ok(table) = extracted_assets().lock() {
         for raw in &raw_guids {
             let hex = unbound_scene::format_guid16_lower(raw);
@@ -634,16 +675,20 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
                 continue;
             };
             if asset.kind.eq_ignore_ascii_case("texture") {
-                tex_guids.push(hex);
-                batch.push(AndroidPrefetchTask::Texture {
-                    generation,
-                    asset: Arc::clone(asset),
-                });
+                if seen_asset_guids.insert(asset.guid.clone()) {
+                    tex_guids.push(hex);
+                    batch.push(AndroidPrefetchTask::Texture {
+                        generation,
+                        asset: Arc::clone(asset),
+                    });
+                }
             } else if asset.kind.eq_ignore_ascii_case("audio") {
-                batch.push(AndroidPrefetchTask::Audio {
-                    generation,
-                    asset: Arc::clone(asset),
-                });
+                if seen_asset_guids.insert(asset.guid.clone()) {
+                    batch.push(AndroidPrefetchTask::Audio {
+                        generation,
+                        asset: Arc::clone(asset),
+                    });
+                }
             } else if asset
                 .local_file
                 .extension()
@@ -697,7 +742,7 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
     // decode collisions on the first textures.
     batch.textures.reverse();
 
-    if !prefetch().submit(batch, seen_doc_paths) {
+    if !prefetch().submit(batch, seen_doc_paths, seen_asset_guids) {
         return Ok(SKIPPED.to_owned());
     }
 
@@ -722,6 +767,7 @@ pub(super) fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<St
     let mut batch = PrefetchBatch::new(generation);
     let mut seen: HashSet<String> = HashSet::with_capacity(req.guids.len());
     let mut seen_doc_paths: HashSet<String> = HashSet::new();
+    let mut seen_asset_guids: HashSet<String> = HashSet::new();
     if let Ok(table) = extracted_assets().lock() {
         for guid in &req.guids {
             let lower = guid.to_ascii_lowercase();
@@ -732,15 +778,19 @@ pub(super) fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<St
                 continue;
             };
             if asset.kind.eq_ignore_ascii_case("texture") {
-                batch.push(AndroidPrefetchTask::Texture {
-                    generation,
-                    asset: Arc::clone(asset),
-                });
+                if seen_asset_guids.insert(asset.guid.clone()) {
+                    batch.push(AndroidPrefetchTask::Texture {
+                        generation,
+                        asset: Arc::clone(asset),
+                    });
+                }
             } else if asset.kind.eq_ignore_ascii_case("audio") {
-                batch.push(AndroidPrefetchTask::Audio {
-                    generation,
-                    asset: Arc::clone(asset),
-                });
+                if seen_asset_guids.insert(asset.guid.clone()) {
+                    batch.push(AndroidPrefetchTask::Audio {
+                        generation,
+                        asset: Arc::clone(asset),
+                    });
+                }
             } else if seen_doc_paths.len() < ANDROID_PREFETCH_MAX_DOCS
                 && asset
                     .local_file
@@ -772,7 +822,7 @@ pub(super) fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<St
             }
         }
     }
-    if batch.is_empty() || !prefetch().submit(batch, seen_doc_paths) {
+    if batch.is_empty() || !prefetch().submit(batch, seen_doc_paths, seen_asset_guids) {
         return Ok(r#"{"generation":0}"#.to_string());
     }
     Ok(serde_json::json!({ "generation": generation }).to_string())
