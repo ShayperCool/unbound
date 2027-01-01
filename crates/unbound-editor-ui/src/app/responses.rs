@@ -541,10 +541,6 @@ impl EditorApp {
                             Some(crate::state::DocumentPrompt { queued, docs });
                     }
                     Ok(_) => match queued.command {
-                        NativeGuiCommand::EditorExit { reopen_launcher } => {
-                            self.state.reopen_launcher_requested = reopen_launcher;
-                            self.state.quit_requested = true;
-                        }
                         NativeGuiCommand::SceneSave { .. } => self.state.toast("Scene saved"),
                         NativeGuiCommand::SceneSaveAll => self.state.toast("All scenes saved"),
                         _ => {}

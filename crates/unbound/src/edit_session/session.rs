@@ -456,7 +456,9 @@ impl EditSession {
             }
             self.exec_native_gui_command(gui_cmd);
         }
-        self.drain_native_gui_reads();
+        if !self.should_quit {
+            self.drain_native_gui_reads();
+        }
     }
 
     fn track_mcp_undo_group(&mut self, tool: &str) {

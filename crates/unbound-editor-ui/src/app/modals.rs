@@ -36,6 +36,7 @@ pub(super) fn show_document_prompt(
             ));
         }
         let mut valid = true;
+        let mut submit_path = false;
         egui::ScrollArea::vertical()
             .max_height(300.0)
             .show(ui, |ui| {
@@ -48,9 +49,11 @@ pub(super) fn show_document_prompt(
                         } else {
                             doc.path.clone()
                         });
-                        ui.add(
+                        let field = ui.add(
                             egui::TextEdit::singleline(&mut doc.destination).desired_width(400.0),
                         );
+                        submit_path |=
+                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         valid &= !doc.destination.trim().is_empty();
                     } else {
                         ui.label(&doc.path);
@@ -69,7 +72,7 @@ pub(super) fn show_document_prompt(
             if ui
                 .add_enabled(valid, egui::Button::new(save_label))
                 .clicked()
-                || (valid && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || (valid && submit_path && decision.is_none())
             {
                 decision = Some(true);
             }

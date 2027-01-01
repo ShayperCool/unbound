@@ -670,7 +670,7 @@ impl EditorOverlay for EditorApp {
         self.pending_secondary_opens.clear();
         self.window_wants_kb.clear();
         self.prewarm_modal.cancel_if_active();
-        if self.state.reopen_launcher_requested {
+        if self.bridge.exit_to_hub() {
             self.reopen_launcher_flag.store(true, Ordering::SeqCst);
         }
         if self.persist_layout {

@@ -1621,8 +1621,6 @@ pub struct EditorState {
     pub pending_save_layout: bool,
     pub pending_reset_layout: bool,
     pub pending_dock_all_windows: bool,
-    pub reopen_launcher_requested: bool,
-    pub quit_requested: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1637,7 +1635,7 @@ impl EditorState {
         bridge: &crate::bridge::EditorBridge,
         reopen_launcher: bool,
     ) {
-        if self.exit_in_flight || self.document_prompt.is_some() || self.quit_requested {
+        if self.exit_in_flight || self.document_prompt.is_some() {
             return;
         }
         self.exit_in_flight = true;
@@ -1984,8 +1982,6 @@ impl EditorState {
             pending_save_layout: false,
             pending_reset_layout: false,
             pending_dock_all_windows: false,
-            reopen_launcher_requested: false,
-            quit_requested: false,
         }
     }
 

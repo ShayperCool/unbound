@@ -3458,7 +3458,7 @@ fn secondary_close_docks_core_tabs_and_main_close_respects_unsaved_changes() {
 
     // Closing secondary window 1 docks Inspector back into main, closes Profiler, and never quits.
     assert!(app.on_secondary_window_close_requested(SecondaryWindowId(insp_win)));
-    assert!(!app.state.quit_requested);
+    assert!(!app.state.exit_in_flight);
     assert_eq!(
         app.layout.find_tab_window(&EditorTab::Inspector),
         Some(None)
@@ -3467,7 +3467,7 @@ fn secondary_close_docks_core_tabs_and_main_close_respects_unsaved_changes() {
 
     // Closing secondary window 2 closes the CustomWindow via NativeGuiCommand and never quits.
     assert!(app.on_secondary_window_close_requested(SecondaryWindowId(custom_win)));
-    assert!(!app.state.quit_requested);
+    assert!(!app.state.exit_in_flight);
     let mut saw_custom_close = false;
     while let Some(cmd) = bridge.pop_native_command() {
         if matches!(
@@ -3484,19 +3484,17 @@ fn secondary_close_docks_core_tabs_and_main_close_respects_unsaved_changes() {
 
     // A clean hierarchy can hide dirty documents. Only a successful session check may exit.
     assert!(!app.on_main_close_requested());
-    assert!(!app.state.quit_requested);
+    assert!(app.state.exit_in_flight);
     let queued = bridge.pop_native_command().unwrap();
     assert!(matches!(
         queued.command,
         NativeGuiCommand::EditorExit { .. }
     ));
-    app.apply_native_response(NativeGuiResponse::Documents {
-        queued: Box::new(queued),
-        result: Ok(vec![]),
-    });
-    assert!(app.state.quit_requested);
-    app.state.quit_requested = false;
+    assert!(bridge.finish_documents(queued, Ok(vec![])));
+    assert!(!bridge.exit_to_hub());
 
+    let mut app = fixture();
+    let bridge = app.bridge.clone();
     app.state.scenes[0].is_dirty = true;
     assert!(!app.on_main_close_requested());
     let queued = bridge.pop_native_command().unwrap();
@@ -3640,7 +3638,7 @@ fn multi_window_review_regressions_maximize_open_fail_blit_step_and_save_quit() 
             queued: Box::new(queued),
             result: Ok(docs.clone()),
         });
-        assert!(!app.state.quit_requested);
+        assert!(app.state.document_prompt.is_some());
         modals::submit_documents(&mut app.state, &bridge, true);
         assert!(
             !app.on_main_close_requested(),
@@ -3654,20 +3652,28 @@ fn multi_window_review_regressions_maximize_open_fail_blit_step_and_save_quit() 
                 docs
             ))
         );
-        assert!(
-            !app.state.quit_requested,
-            "must wait for the complete batch"
-        );
-        app.apply_native_response(NativeGuiResponse::Documents {
-            queued: Box::new(queued),
-            result: if fail {
+        assert!(app.state.exit_in_flight, "must wait for the complete batch");
+        let quit_now = bridge.finish_documents(
+            queued,
+            if fail {
                 Err("disk full".into())
             } else {
                 Ok(vec![])
             },
-        });
-        assert_eq!(app.state.quit_requested, !fail);
-        assert!(!app.state.exit_in_flight);
+        );
+        assert_eq!(quit_now, !fail);
+        if fail {
+            app.sync_from_shared_and_bridge(false);
+            assert!(!app.state.exit_in_flight);
+            assert!(
+                app.state
+                    .status_toast
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .contains("disk full")
+            );
+        }
     }
 }
 
@@ -3743,8 +3749,56 @@ fn document_prompt_cancel_from_hub_preserves_session() {
     });
     let _ = app.ui_frame(input);
     assert!(app.state.document_prompt.is_none());
-    assert!(!app.state.quit_requested && !app.state.reopen_launcher_requested);
+    assert!(!app.state.exit_in_flight && !bridge.exit_to_hub());
     assert!(bridge.pop_native_command().is_none());
+}
+
+#[test]
+fn document_prompt_keyboard_discard_and_immediate_hub_exit() {
+    use unbound_app::overlay::EditorOverlay;
+    use unbound_runtime::editor_gui_ffi::DocumentDecision;
+    let mut app = fixture();
+    let bridge = app.bridge.clone();
+    while bridge.pop_native_command().is_some() {}
+    app.state.request_exit(&bridge, true);
+    let queued = bridge.pop_native_command().unwrap();
+    let docs = vec![pending_document(9, "Assets/Main.unity")];
+    app.apply_native_response(NativeGuiResponse::Documents {
+        queued: Box::new(queued),
+        result: Ok(docs.clone()),
+    });
+    // Run only the modal so the first focusable control is Don't Save.
+    let ctx = egui::Context::default();
+    for key in [
+        None,
+        None,
+        Some(egui::Key::Tab),
+        None,
+        Some(egui::Key::Enter),
+    ] {
+        let mut raw = input(1);
+        if let Some(key) = key {
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run_ui(raw, |ui| {
+            modals::show_document_prompt(ui.ctx(), &mut app.state, &bridge)
+        });
+    }
+    let queued = bridge.pop_native_command().expect("focused discard button");
+    assert_eq!(queued.decision, Some(DocumentDecision::Discard(docs)));
+    assert!(bridge.finish_documents(queued, Ok(vec![])));
+    // Shutdown immediately, with no extra frame or response pump.
+    app.shutdown();
+    assert!(
+        app.reopen_launcher_flag
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
 }
 
 fn seed_core_windows(app: &mut EditorApp) {

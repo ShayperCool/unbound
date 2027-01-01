@@ -42,16 +42,18 @@ impl EditSession {
             {
                 self.gui_undo_group_open = false;
             }
-            // Even an unsuccessful batch may have completed some writes.
-            self.sync_status_from_managed();
             if let Some(bridge) = self.gui_bridge.as_ref() {
+                if bridge.finish_documents(queued, result) {
+                    // No later mutation or managed update may slip past the dirty check.
+                    self.should_quit = true;
+                    self.set_phase(SessionPhase::ShuttingDown);
+                    return;
+                }
                 bridge.bump_mutation_revision();
                 bridge.bump_asset_revision();
-                bridge.push_native_response(NativeGuiResponse::Documents {
-                    queued: Box::new(queued),
-                    result,
-                });
             }
+            // Even an unsuccessful batch may have completed some writes.
+            self.sync_status_from_managed();
             return;
         }
         let QueuedGuiCommand {

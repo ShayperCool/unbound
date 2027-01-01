@@ -963,6 +963,7 @@ pub struct EditorBridge {
     has_custom_windows: AtomicBool,
     settings_changed: AtomicBool,
     animator_changed: AtomicBool,
+    exit_to_hub: AtomicBool,
 }
 
 impl EditorBridge {
@@ -981,6 +982,7 @@ impl EditorBridge {
             has_custom_windows: AtomicBool::new(false),
             settings_changed: AtomicBool::new(false),
             animator_changed: AtomicBool::new(false),
+            exit_to_hub: AtomicBool::new(false),
         })
     }
 
@@ -1162,6 +1164,30 @@ impl EditorBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop_front()
+    }
+
+    /// A successful exit stops EditSession on this command. The overlay may shut
+    /// down without painting another frame, so retain the Hub choice here.
+    pub fn finish_documents(
+        &self,
+        queued: QueuedGuiCommand,
+        result: Result<Vec<unbound_runtime::editor_gui_ffi::PendingDocument>, String>,
+    ) -> bool {
+        if let NativeGuiCommand::EditorExit { reopen_launcher } = queued.command
+            && result.as_ref().is_ok_and(Vec::is_empty)
+        {
+            self.exit_to_hub.store(reopen_launcher, Ordering::Release);
+            return true;
+        }
+        self.push_native_response(NativeGuiResponse::Documents {
+            queued: Box::new(queued),
+            result,
+        });
+        false
+    }
+
+    pub(crate) fn exit_to_hub(&self) -> bool {
+        self.exit_to_hub.load(Ordering::Acquire)
     }
 
     /// Pushes a completed typed native GUI response back to `EditorApp`.

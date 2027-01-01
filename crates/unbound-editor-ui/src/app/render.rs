@@ -609,7 +609,8 @@ impl EditorApp {
             pass_keyboard_to_engine: pass_kb,
             pass_scroll_to_engine: pointer_in_vp && !modal_blocking,
             scene_view_input: scene_owns_play_input,
-            quit_requested: self.state.quit_requested,
+            // EditSession stops on the approved exit command. The overlay never exits early.
+            quit_requested: false,
             vsync_override: Some(self.effective_editor_vsync()),
         }
     }
