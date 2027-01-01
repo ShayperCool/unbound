@@ -921,9 +921,10 @@ struct AndroidRenderThreadPresenter {
     telemetry: Arc<PresentTelemetry>,
     screen_readback_requested: Arc<AtomicBool>,
     direct_swapchain_enabled: bool,
-    /// Last logged mode (`Some(true)` = direct-to-swapchain, `Some(false)` = offscreen fallback)
-    /// so mode transitions emit one concise startup/transition line without per-frame log spam.
-    direct_mode_logged: Option<bool>,
+    /// One-shot session flags so direct-to-swapchain activation and offscreen fallback each log
+    /// at most one concise line per session without spamming on alternating frames.
+    logged_direct_active: bool,
+    logged_fallback_active: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -983,6 +984,7 @@ impl RenderThreadPresenter<UnityRenderer> for AndroidRenderThreadPresenter {
         }
         self.sync_present_mode();
         let Some(sp) = self.presenter.as_mut() else {
+            renderer.set_direct_swapchain_target(None);
             return;
         };
         if !sp.has_surface() {
@@ -993,8 +995,8 @@ impl RenderThreadPresenter<UnityRenderer> for AndroidRenderThreadPresenter {
             && let Some(target) = sp.begin_direct_frame(plan, true, true)
         {
             renderer.set_direct_swapchain_target(Some(target));
-            if self.direct_mode_logged != Some(true) {
-                self.direct_mode_logged = Some(true);
+            if !self.logged_direct_active {
+                self.logged_direct_active = true;
                 crate::android_log_info(&format!(
                     "Unbound: direct-to-swapchain active ({}x{}, format={:?}, color_space={})",
                     plan.size.0, plan.size.1, plan.expected_format, plan.color_space
@@ -1003,8 +1005,8 @@ impl RenderThreadPresenter<UnityRenderer> for AndroidRenderThreadPresenter {
             return;
         }
         renderer.set_direct_swapchain_target(None);
-        if self.direct_mode_logged != Some(false) {
-            self.direct_mode_logged = Some(false);
+        if !self.logged_fallback_active {
+            self.logged_fallback_active = true;
             crate::android_log_info(
                 "Unbound: direct-to-swapchain using offscreen present fallback",
             );
@@ -1178,7 +1180,8 @@ impl AndroidUnifiedRenderer {
                     telemetry: rt_telemetry,
                     screen_readback_requested: rt_screen_readback,
                     direct_swapchain_enabled,
-                    direct_mode_logged: None,
+                    logged_direct_active: false,
+                    logged_fallback_active: false,
                 };
                 Ok::<_, anyhow::Error>((
                     init.renderer,
