@@ -23,7 +23,7 @@ namespace UnityEngine
 
             protected override bool NeedsWorker()
             {
-                m_Revision = AssetDatabaseRuntime.InfoCacheGeneration;
+                m_Revision = AssetDatabaseRuntime.ResourceRevision;
                 if (PackedFinder == null && Native.HasCall && Native.CallOverride == null
                     && AssetDatabaseRuntime.InfoOverride == null)
                 {
@@ -42,6 +42,7 @@ namespace UnityEngine
                         prepare = true;
                     }
                 }
+                m_Revision = AssetDatabaseRuntime.ResourceRevision;
                 return prepare;
             }
 
@@ -87,26 +88,33 @@ namespace UnityEngine
             protected override bool Integrate(AsyncOperationState state)
             {
                 // A reimport can replace the source while the worker is in flight.
-                bool valid = m_Revision == AssetDatabaseRuntime.InfoCacheGeneration;
-                var entries = valid ? m_Entries : Find(m_Path, false);
-                if (valid && m_Path != null && entries.Count == 1)
+                if (m_Revision != AssetDatabaseRuntime.ResourceRevision)
+                {
+                    Release();
+                    m_LoadedGuid = null;
+                    m_Entries = null;
+                    return false;
+                }
+                var entries = m_Entries;
+                if (m_Path != null && entries.Count == 1)
                 {
                     if (s_LoadedHints.Count >= 1024) s_LoadedHints.Clear();
                     s_LoadedHints[m_Path] = entries[0].Guid;
                 }
-                if (valid) AssetDatabaseRuntime.EnterPrefetchScope();
+                AssetDatabaseRuntime.EnterPrefetchScope();
                 try
                 {
                     var value = Resolve(entries, m_Type);
                     if (state.Generation?.Retired != true) ((ResourceRequestState)state).Asset = value;
                 }
-                finally { if (valid) AssetDatabaseRuntime.ExitPrefetchScope(0); }
+                finally { AssetDatabaseRuntime.ExitPrefetchScope(0); }
                 return true;
             }
 
             protected override void Release()
             {
                 if (m_Prefetch != 0) Native.ClearScenePrefetch(m_Prefetch);
+                m_Prefetch = 0;
             }
         }
     }

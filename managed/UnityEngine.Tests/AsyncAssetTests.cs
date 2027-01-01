@@ -218,6 +218,40 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void ResetDuringSynchronousLookupReleasesSlot()
+        {
+            var finder = Resources.PackedFinder;
+            Resources.PackedFinder = (_, _) =>
+            {
+                SceneManagerInternal.ResetPending();
+                return new();
+            };
+            var stale = Resources.LoadAsync("missing");
+            Resources.PackedFinder = finder;
+            m_Resume.Set();
+            var fresh = Resources.LoadAsync("stone");
+            Pump(fresh);
+            Assert.IsType<Material>(fresh.asset);
+            Assert.False(stale.isDone);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void SourceChangedDuringReadIsPreparedAgain(bool singleFile)
+        {
+            var request = Resources.LoadAsync<Material>("stone");
+            WhileBlocked(request);
+            if (singleFile) AssetDatabaseRuntime.InvalidateInfo(Guid, Path);
+            else AssetDatabaseRuntime.SeedFromAssetList(0, _ => { });
+            m_Resume.Set();
+            Pump(request);
+            Assert.Equal(2, m_Reads);
+            Assert.NotEqual(m_Main, m_Reader);
+            Assert.IsType<Material>(request.asset);
+        }
+
+        [Fact]
         public void MultiBatchAllAssetsRetainsOrderAndYieldsBetweenGroups()
         {
             for (int i = 43; i < 142; i++) m_Bundle.m_Container.Add(($"assets/{i}.mat", 0, 0, i));

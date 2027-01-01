@@ -31,14 +31,16 @@ namespace Unbound.Runtime
             m_Started = true;
             try
             {
-                if (NeedsWorker())
+                if (NeedsWorker() && !Cancelled)
                 {
-                    ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
-                    return false;
+                    if (ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false)) return false;
+                    throw new InvalidOperationException("Could not schedule asset preparation.");
                 }
             }
             catch (Exception ex) { m_Error = ex; }
             m_Ready = true;
+            // A lookup hook may have reset Play before there was a worker to release us.
+            if (Cancelled) ReleaseSlot();
             return true;
         }
 
@@ -86,6 +88,7 @@ namespace Unbound.Runtime
                         lock (this)
                             while (!m_Ready) Monitor.Wait(this);
                     }
+                    if (Cancelled) break;
                     if (m_Error != null) { Debug.LogException(m_Error); break; }
                     if (state.Generation?.Retired == true || Integrate(state) || Cancelled) break;
                     // Large result sets hand off one bounded group per preloading pass.

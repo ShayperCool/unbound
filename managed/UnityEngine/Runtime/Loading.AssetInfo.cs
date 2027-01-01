@@ -46,6 +46,10 @@ namespace Unbound.Runtime
 
         internal static long InfoCacheGeneration => System.Threading.Volatile.Read(ref s_InfoCacheGeneration);
 
+        // The metadata cache generation only tracks full clears. Single-source reimports
+        // can also invalidate an async load's path or one of its transitive dependencies.
+        internal static long ResourceRevision { get; private set; }
+
         static void SyncInfoCacheOverride()
         {
             var current = Native.CallOverride;
@@ -58,6 +62,7 @@ namespace Unbound.Runtime
 
         internal static void ClearInfoCache()
         {
+            ResourceRevision++;
             s_InfoByGuid.Clear();
             s_InfoByPath.Clear();
             s_MissingInfoByGuid.Clear();
@@ -71,6 +76,7 @@ namespace Unbound.Runtime
 
         internal static void InvalidateMissingInfo()
         {
+            ResourceRevision++;
             s_MissingInfoByGuid.Clear();
             s_MissingInfoByPath.Clear();
             s_HasCompleteGuidSet = false;
@@ -134,6 +140,7 @@ namespace Unbound.Runtime
 
         internal static void InvalidateInfo(string guid, string path = null)
         {
+            ResourceRevision++;
             string canonicalFromGuid = null;
             if (!string.IsNullOrEmpty(guid))
             {
@@ -178,6 +185,7 @@ namespace Unbound.Runtime
             int capacity,
             Action<Action<string, AssetInfo, bool>> emit)
         {
+            ResourceRevision++;
             SyncInfoCacheOverride();
             s_InfoByGuid.Clear();
             s_InfoByPath.Clear();
