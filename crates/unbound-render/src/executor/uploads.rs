@@ -1324,7 +1324,11 @@ impl UnityRenderer {
             Upload::UploadMeshDeformed {
                 positions, normals, ..
             } => positions.len() * 12 + normals.len() * 12,
-            Upload::UploadMeshDeformedNative { .. } => 16 * 1024,
+            Upload::UploadMeshDeformedNative { snapshot, .. } => {
+                snapshot.positions.len() * 12
+                    + snapshot.normals.len() * 12
+                    + snapshot.tangents.len() * 16
+            }
             Upload::UploadTexture(_, tex) => tex.data.len(),
             _ => 64,
         }
@@ -2657,24 +2661,22 @@ impl UnityRenderer {
         skin_output_id: u64,
     ) -> Option<usize> {
         if self.gpu.is_gles {
-            let staged = unbound_world::skinning::with_deformed_output(
-                skin_output_id,
-                |positions, normals, tangents| {
-                    if unbound_world::sprite_batch::has_cached_meshes()
-                        && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write()
-                    {
-                        cache.update_mesh_deformed(handle, positions, normals, tangents);
-                    }
-                    positions.len().saturating_mul(
-                        size_of::<resources::PositionVertex>()
-                            + size_of::<resources::NormalTangentVertex>(),
-                    )
-                },
-            )?;
-            self.apply(Upload::UploadMeshDeformedNative {
-                handle,
-                skin_output_id,
-            });
+            let snapshot = unbound_world::skinning::snapshot_deformed_output(skin_output_id)?;
+            if unbound_world::sprite_batch::has_cached_meshes()
+                && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write()
+            {
+                cache.update_mesh_deformed(
+                    handle,
+                    &snapshot.positions,
+                    &snapshot.normals,
+                    &snapshot.tangents,
+                );
+            }
+            let staged = snapshot.positions.len().saturating_mul(
+                size_of::<resources::PositionVertex>()
+                    + size_of::<resources::NormalTangentVertex>(),
+            );
+            self.apply(Upload::UploadMeshDeformedNative { handle, snapshot });
             return Some(staged);
         }
         let perf_t0 = if crate::stage_profile::is_enabled() {
@@ -2881,15 +2883,12 @@ impl UnityRenderer {
                 };
                 self.apply_mesh_deformed_slices(handle, raw_pos, raw_norm, raw_tan);
             }
-            Upload::UploadMeshDeformedNative {
-                handle,
-                skin_output_id,
-            } => {
-                unbound_world::skinning::with_deformed_output(
-                    skin_output_id,
-                    |positions, normals, tangents| {
-                        self.apply_mesh_deformed_slices(handle, positions, normals, tangents);
-                    },
+            Upload::UploadMeshDeformedNative { handle, snapshot } => {
+                self.apply_mesh_deformed_slices(
+                    handle,
+                    &snapshot.positions,
+                    &snapshot.normals,
+                    &snapshot.tangents,
                 );
             }
             Upload::UploadMesh(handle, mesh) => {

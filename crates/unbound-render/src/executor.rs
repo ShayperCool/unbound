@@ -89,7 +89,7 @@ pub enum Upload {
     },
     UploadMeshDeformedNative {
         handle: u64,
-        skin_output_id: u64,
+        snapshot: Arc<unbound_world::skinning::DeformedOutputSnapshot>,
     },
     ReleaseMesh(u64),
     UploadTexture(u64, owned::Texture),

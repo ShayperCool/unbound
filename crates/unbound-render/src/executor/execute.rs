@@ -8,7 +8,8 @@ const GL_PIN_BURST: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl UnityRenderer {
     /// Returns the GL context-pin burst deadline duration when a separate presenting thread can
-    /// compete for the EGL context, or `None` on single-threaded hosts (Android `Direct` mode,
+    /// compete for the EGL context, or `None` on hosts where `UnityRenderer` and `SurfacePresenter`
+    /// share one thread (Android's dedicated `"Unbound Render"` thread or direct mode, and
     /// `wasm32`) so `run_burst` skips per-command `Instant::now()` (`clock_gettime`) syscalls.
     pub(super) const fn gles_pin_burst_duration(
         is_single_threaded_host: bool,

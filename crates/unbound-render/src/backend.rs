@@ -346,6 +346,12 @@ fn upload_staging_bytes(upload: &Upload) -> usize {
             .saturating_mul(12)
             .saturating_add(normals.len().saturating_mul(12))
             .saturating_add(tangents.len().saturating_mul(16)),
+        Upload::UploadMeshDeformedNative { snapshot, .. } => snapshot
+            .positions
+            .len()
+            .saturating_mul(12)
+            .saturating_add(snapshot.normals.len().saturating_mul(12))
+            .saturating_add(snapshot.tangents.len().saturating_mul(16)),
         _ => 0,
     }
 }
@@ -490,6 +496,27 @@ fn recycle_raw_command_buffer(mut buf: Vec<u8>) {
     }
 }
 
+/// Render-thread-owned swapchain presenter hook driven directly by `"Unbound Render"`.
+///
+/// Keeping the swapchain presenter on the same thread as [`UnityRenderer`] satisfies EGL's
+/// single-thread `EGLContext` affinity without cross-thread context switches while letting
+/// the host main thread overlap Frame N+1 simulation with Frame N draw + present
+/// (`MAX_IN_FLIGHT_FRAMES = 1`).
+pub trait RenderThreadPresenter<R = UnityRenderer>: Send + 'static {
+    /// Runs on `"Unbound Render"` immediately after `renderer.execute(commands)` finishes a batch
+    /// containing `end_frames > 0`, strictly BEFORE `in_flight_frames` is decremented.
+    fn on_end_frame(&mut self, renderer: &mut R, end_frames: usize);
+
+    /// Runs on `"Unbound Render"` during shutdown strictly BEFORE `renderer` (`UnityRenderer`) is
+    /// dropped, so swapchain surfaces (`EGLSurface` / `VkSurfaceKHR`) are destroyed while the GPU
+    /// device and platform window handle are still live.
+    fn on_before_renderer_drop(&mut self) {}
+
+    /// Type-erased mutable access for synchronous or FIFO lifecycle operations on the presenter
+    /// (`SuspendSurface`, `RecreateSurface`, `Resize`, etc.).
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
 enum RenderMsg<R> {
     Upload(Upload),
     Commands {
@@ -503,6 +530,9 @@ enum RenderMsg<R> {
     AsyncReadback(AsyncReadbackRequest),
     FlushDeferred,
     Call(Box<dyn FnOnce(&mut R) + Send>),
+    /// Executes on `"Unbound Render"` in strict FIFO order with mutable access to both the
+    /// renderer and the optional render-thread-owned [`RenderThreadPresenter`].
+    CallWithPresenter(Box<dyn FnOnce(&mut R, Option<&mut dyn RenderThreadPresenter<R>>) + Send>),
     /// Temporarily lends `UnityRenderer` to the caller thread (in strict FIFO order after all
     /// prior messages finish) so native-texture interop in multithreaded mode runs on the caller
     /// thread after draining prior work.
@@ -661,7 +691,7 @@ impl<R: Rendering> Worker<R> {
                 // A renderer that panics leaves nothing drawn from then on: stop the process
                 // loudly, as a panic on the game thread did before the render thread existed.
                 let run = std::panic::AssertUnwindSafe(|| {
-                    Self::serve(&worker_queue, renderer, staging_flusher.as_deref())
+                    Self::serve(&worker_queue, renderer, None, staging_flusher.as_deref())
                 });
                 if let Err(panic) = std::panic::catch_unwind(run) {
                     let message = panic
@@ -685,6 +715,7 @@ impl<R: Rendering> Worker<R> {
     fn serve(
         worker_queue: &RenderQueue<R>,
         mut renderer: R,
+        mut presenter: Option<Box<dyn RenderThreadPresenter<R>>>,
         staging_flusher: Option<&(dyn Fn() + Send + Sync)>,
     ) {
         let mut staged_bytes: usize = 0;
@@ -710,6 +741,9 @@ impl<R: Rendering> Worker<R> {
                     unbound_plugin_api::while_rendering(|| renderer.execute(commands));
                     if end_frames > 0 {
                         staged_bytes = 0;
+                        if let Some(p) = presenter.as_mut() {
+                            p.on_end_frame(&mut renderer, end_frames);
+                        }
                     }
                     worker_queue.complete_frames(end_frames);
                 }
@@ -719,13 +753,19 @@ impl<R: Rendering> Worker<R> {
                     match parsed {
                         Ok(commands) => {
                             unbound_plugin_api::while_rendering(|| renderer.execute(commands));
+                            if end_frames > 0 {
+                                staged_bytes = 0;
+                                if let Some(p) = presenter.as_mut() {
+                                    p.on_end_frame(&mut renderer, end_frames);
+                                }
+                            }
                         }
                         Err(error) => {
                             tracing::error!("a rendering command stream is malformed: {error}");
+                            if end_frames > 0 {
+                                staged_bytes = 0;
+                            }
                         }
-                    }
-                    if end_frames > 0 {
-                        staged_bytes = 0;
                     }
                     worker_queue.complete_frames(end_frames);
                 }
@@ -736,17 +776,34 @@ impl<R: Rendering> Worker<R> {
                 RenderMsg::Call(op) => {
                     op(&mut renderer);
                 }
+                RenderMsg::CallWithPresenter(op) => {
+                    op(&mut renderer, presenter.as_deref_mut());
+                }
                 RenderMsg::Lend { take_tx, return_rx } => {
                     if take_tx.send(renderer).is_err() {
+                        if let Some(p) = presenter.as_mut() {
+                            p.on_before_renderer_drop();
+                        }
+                        drop(presenter);
                         return;
                     }
                     match return_rx.recv() {
                         Ok(returned) => renderer = returned,
-                        Err(_) => return,
+                        Err(_) => {
+                            if let Some(p) = presenter.as_mut() {
+                                p.on_before_renderer_drop();
+                            }
+                            drop(presenter);
+                            return;
+                        }
                     }
                 }
                 RenderMsg::Retire(reply) => {
                     renderer.flush_deferred();
+                    if let Some(p) = presenter.as_mut() {
+                        p.on_before_renderer_drop();
+                    }
+                    drop(presenter);
                     let _ = reply.send(Box::new(renderer));
                     return;
                 }
@@ -756,14 +813,45 @@ impl<R: Rendering> Worker<R> {
                 }
                 RenderMsg::Shutdown(reply) => {
                     renderer.flush_deferred();
+                    if let Some(p) = presenter.as_mut() {
+                        p.on_before_renderer_drop();
+                    }
                     drop(renderer);
+                    drop(presenter);
                     worker_queue.close();
                     let _ = reply.send(());
                     return;
                 }
             }
         }
+        if let Some(p) = presenter.as_mut() {
+            p.on_before_renderer_drop();
+        }
         drop(renderer);
+        drop(presenter);
+    }
+
+    fn call_with_presenter<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut R, Option<&mut dyn RenderThreadPresenter<R>>) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let msg = RenderMsg::CallWithPresenter(Box::new(move |r, p| {
+            let _ = tx.send(op(r, p));
+        }));
+        if self.queue.push(msg).is_err() {
+            return None;
+        }
+        rx.recv().ok()
+    }
+
+    fn post_with_presenter(
+        &self,
+        op: impl FnOnce(&mut R, Option<&mut dyn RenderThreadPresenter<R>>) + Send + 'static,
+    ) -> bool {
+        self.queue
+            .push(RenderMsg::CallWithPresenter(Box::new(op)))
+            .is_ok()
     }
 
     fn call<T: Send + 'static>(
@@ -1393,6 +1481,10 @@ struct Backend<R: Rendering> {
     /// for the render thread. Latched once the process-wide forced mode is set (or overridden in
     /// tests) and fixed to `false` once `go_direct()` commits to direct mode.
     multithreaded: std::sync::OnceLock<bool>,
+    /// True while a thread-affine [`RenderThreadPresenter`] owns the active swapchain surface on
+    /// `"Unbound Render"`. Prevents `go_direct()` from retiring the worker and routes native
+    /// texture queries through `"Unbound Render"` so `EGLContext` never migrates across threads.
+    thread_pinned_presenter: std::sync::atomic::AtomicBool,
     /// Monotonic count of `Command::EndFrame` submissions accepted by `submit`.
     submitted_gpu_frames: std::sync::atomic::AtomicU64,
     /// Cumulative staged upload bytes accumulated on the direct-mode path since the last submit
@@ -1462,6 +1554,7 @@ impl<R: Rendering> Default for Backend<R> {
             mode: std::sync::atomic::AtomicU8::new(MODE_THREADED),
             going_direct: Mutex::new(()),
             multithreaded: std::sync::OnceLock::new(),
+            thread_pinned_presenter: std::sync::atomic::AtomicBool::new(false),
             submitted_gpu_frames: std::sync::atomic::AtomicU64::new(0),
             direct_staged_bytes: std::sync::atomic::AtomicUsize::new(0),
             staging_flusher: Mutex::new(None),
@@ -1622,6 +1715,61 @@ impl GpuBackend {
         unbound_plugin_api::while_rendering(|| self.0.install(renderer));
     }
 
+    /// Spawns `"Unbound Render"`, runs `init` exclusively on that thread to create the GPU
+    /// device/surface/presenter/`UnityRenderer` (so thread-affine `EGLContext`s are never bound
+    /// on the calling thread), drains pending uploads/commands on `"Unbound Render"`, and leaves
+    /// the presenter owned on `"Unbound Render"` for automatic end-of-frame presentation and
+    /// synchronous lifecycle barriers.
+    pub fn install_on_render_thread<M, E, F>(&self, init: F) -> Result<M, E>
+    where
+        M: Send + 'static,
+        E: Send + 'static,
+        F: FnOnce() -> Result<
+                (
+                    UnityRenderer,
+                    Box<dyn RenderThreadPresenter<UnityRenderer>>,
+                    M,
+                ),
+                E,
+            > + Send
+            + 'static,
+    {
+        self.0.install_on_render_thread(init)
+    }
+
+    /// Runs `op` synchronously on `"Unbound Render"` in strict FIFO order with mutable access to
+    /// both [`UnityRenderer`] and the installed [`RenderThreadPresenter`] (if any).
+    ///
+    /// Uses non-frame `RenderQueue::push()`, so it never blocks on `in_flight_frames == 1` and
+    /// cleanly drains any in-flight frame first (used for Android `SuspendSurface` /
+    /// `RecreateSurface` lifecycle barriers).
+    pub fn call_with_presenter<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut UnityRenderer, Option<&mut dyn RenderThreadPresenter<UnityRenderer>>) -> T
+        + Send
+        + 'static,
+    ) -> Option<T> {
+        self.0.call_with_presenter(op)
+    }
+
+    /// Enqueues `op` asynchronously onto `"Unbound Render"` in strict FIFO order (used for
+    /// non-blocking presenter updates such as `Resize`).
+    pub fn post_with_presenter(
+        &self,
+        op: impl FnOnce(&mut UnityRenderer, Option<&mut dyn RenderThreadPresenter<UnityRenderer>>)
+        + Send
+        + 'static,
+    ) -> bool {
+        self.0.post_with_presenter(op)
+    }
+
+    /// Drains all queued work on `"Unbound Render"`, tears down the presenter's swapchain surface
+    /// before dropping `UnityRenderer`/device on `"Unbound Render"`, joins the thread, and resets
+    /// the backend to `Pending` so a future device creation can cleanly reinstall.
+    pub fn shutdown_render_thread(&self) {
+        self.0.shutdown_to_pending();
+    }
+
     /// Waits until every upload and command submitted before this call has finished executing on
     /// the render thread (for frame-exact screenshots/snapshots, plugin context handoff, and
     /// clean shutdown).
@@ -1630,93 +1778,143 @@ impl GpuBackend {
     }
 }
 
+struct PendingReplay {
+    folded_pre: Option<CommandBatch>,
+    folded_post: Option<CommandBatch>,
+    items: Vec<Pending>,
+}
+
+fn drain_pending_onto_renderer<R: Rendering>(
+    renderer: &mut R,
+    replay: PendingReplay,
+    staging_flusher: Option<&(dyn Fn() + Send + Sync)>,
+) {
+    let mut staged_bytes: usize = 0;
+    if let Some(pre) = replay.folded_pre {
+        renderer.execute(pre);
+    }
+    // Phase 1: replay all surviving uploads before any retained command batches so superseded
+    // textures, meshes, and materials always exist when retained commands reference them.
+    let mut deferred_commands_and_warmups = Vec::new();
+    for pending in replay.items {
+        match pending {
+            Pending::Upload(u) => {
+                let bytes = upload_staging_bytes(&u);
+                renderer.apply(u);
+                staged_bytes = staged_bytes.saturating_add(bytes);
+                if staged_bytes >= UPLOAD_STAGING_FLUSH_BYTES {
+                    renderer.flush_upload_staging();
+                    if let Some(flush) = staging_flusher {
+                        flush();
+                    }
+                    staged_bytes = 0;
+                }
+            }
+            other @ (Pending::Commands(_) | Pending::Warmup(_)) => {
+                deferred_commands_and_warmups.push(other);
+            }
+            Pending::Tombstone => {}
+        }
+    }
+    // Phase 2: replay folded texture-dependent commands (SetShadowSamplingMode) AFTER queued
+    // texture uploads and BEFORE retained command batches so newer frames still win.
+    if let Some(post) = replay.folded_post {
+        renderer.execute(post);
+    }
+    // Phase 3: replay retained command batches and warmups in original order.
+    for pending in deferred_commands_and_warmups {
+        match pending {
+            Pending::Commands(c) => {
+                let has_end_frame = c.iter().any(|cmd| matches!(cmd, Command::EndFrame));
+                renderer.execute(c);
+                if has_end_frame {
+                    staged_bytes = 0;
+                }
+            }
+            Pending::Warmup(request) => {
+                renderer
+                    .shader_warmup(request)
+                    .unwrap_or_else(|why| panic!("startup shader warm-up failed: {why}"));
+            }
+            Pending::Upload(_) | Pending::Tombstone => {}
+        }
+    }
+    if staged_bytes > 0 {
+        renderer.flush_upload_staging();
+        if let Some(flush) = staging_flusher {
+            flush();
+        }
+    }
+}
+
+struct RendererSharedHandles {
+    #[cfg(target_os = "macos")]
+    metal_timing: Option<Arc<crate::executor::metal_timing::MetalGpuTimingRing>>,
+    vulkan_timing: Option<Arc<crate::executor::vulkan_timing::VulkanGpuTimingRing>>,
+    fence_completed: Option<Arc<std::sync::atomic::AtomicU64>>,
+    readback_hub: Option<Arc<AsyncReadbackHub>>,
+    material_stream_masks: Option<MaterialStreamMasks>,
+}
+
+impl RendererSharedHandles {
+    fn from_renderer<R: Rendering>(renderer: &R) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            metal_timing: renderer.metal_timing_ring(),
+            vulkan_timing: renderer.vulkan_timing_ring(),
+            fence_completed: renderer.graphics_fence_completed_atomic(),
+            readback_hub: renderer.readback_hub(),
+            material_stream_masks: renderer.material_stream_masks(),
+        }
+    }
+}
+
 impl<R: Rendering> Backend<R> {
-    /// Runs what waited for the renderer, in order, then either starts the render thread or
-    /// installs the renderer directly into the main-thread slot if `go_direct()` already ran.
-    fn install(&self, mut renderer: R) {
+    fn register_shared_handles(&self, handles: RendererSharedHandles) {
         #[cfg(target_os = "macos")]
-        if let Some(ring) = renderer.metal_timing_ring() {
+        if let Some(ring) = handles.metal_timing {
             let _ = self.metal_timing.set(ring);
         }
-        if let Some(ring) = renderer.vulkan_timing_ring() {
+        if let Some(ring) = handles.vulkan_timing {
             let _ = self.vulkan_timing.set(ring);
         }
-        if let Some(fence_completed) = renderer.graphics_fence_completed_atomic() {
+        if let Some(fence_completed) = handles.fence_completed {
             let _ = self.fence_completed.set(fence_completed);
         }
-        if let Some(hub) = renderer.readback_hub() {
+        if let Some(hub) = handles.readback_hub {
             let _ = self.readback_hub.set(hub);
         }
-        let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
         *self
             .material_stream_masks
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = renderer.material_stream_masks();
+            .unwrap_or_else(|e| e.into_inner()) = handles.material_stream_masks;
+    }
+
+    fn take_pending_replay(inner: &mut Inner<R>) -> PendingReplay {
+        let (folded_pre, folded_post) = inner.pending_state.take_replay_batches();
+        let items = std::mem::take(&mut inner.pending);
+        inner.clear_pending_indices();
+        PendingReplay {
+            folded_pre,
+            folded_post,
+            items,
+        }
+    }
+
+    /// Runs what waited for the renderer, in order, then either starts the render thread or
+    /// installs the renderer directly into the main-thread slot if `go_direct()` already ran.
+    fn install(&self, mut renderer: R) {
+        let handles = RendererSharedHandles::from_renderer(&renderer);
+        let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
+        self.register_shared_handles(handles);
         let staging_flusher = self
             .staging_flusher
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let mut inner = self.inner.lock().unwrap();
-        let mut staged_bytes: usize = 0;
-        let (folded_pre_uploads, folded_post_uploads) = inner.pending_state.take_replay_batches();
-        if let Some(pre) = folded_pre_uploads {
-            renderer.execute(pre);
-        }
-        let pending_items = std::mem::take(&mut inner.pending);
-        inner.clear_pending_indices();
-        // Phase 1: replay all surviving uploads before any retained command batches so superseded
-        // textures, meshes, and materials always exist when retained commands reference them.
-        let mut deferred_commands_and_warmups = Vec::new();
-        for pending in pending_items {
-            match pending {
-                Pending::Upload(u) => {
-                    let bytes = upload_staging_bytes(&u);
-                    renderer.apply(u);
-                    staged_bytes = staged_bytes.saturating_add(bytes);
-                    if staged_bytes >= UPLOAD_STAGING_FLUSH_BYTES {
-                        renderer.flush_upload_staging();
-                        if let Some(flush) = staging_flusher.as_deref() {
-                            flush();
-                        }
-                        staged_bytes = 0;
-                    }
-                }
-                other @ (Pending::Commands(_) | Pending::Warmup(_)) => {
-                    deferred_commands_and_warmups.push(other);
-                }
-                Pending::Tombstone => {}
-            }
-        }
-        // Phase 2: replay folded texture-dependent commands (SetShadowSamplingMode) AFTER queued
-        // texture uploads and BEFORE retained command batches so newer frames still win.
-        if let Some(post) = folded_post_uploads {
-            renderer.execute(post);
-        }
-        // Phase 3: replay retained command batches and warmups in original order.
-        for pending in deferred_commands_and_warmups {
-            match pending {
-                Pending::Commands(c) => {
-                    let has_end_frame = c.iter().any(|cmd| matches!(cmd, Command::EndFrame));
-                    renderer.execute(c);
-                    if has_end_frame {
-                        staged_bytes = 0;
-                    }
-                }
-                Pending::Warmup(request) => {
-                    renderer
-                        .shader_warmup(request)
-                        .unwrap_or_else(|why| panic!("startup shader warm-up failed: {why}"));
-                }
-                Pending::Upload(_) | Pending::Tombstone => {}
-            }
-        }
-        if staged_bytes > 0 {
-            renderer.flush_upload_staging();
-            if let Some(flush) = staging_flusher.as_deref() {
-                flush();
-            }
-        }
+        let replay = Self::take_pending_replay(&mut inner);
+        drain_pending_onto_renderer(&mut renderer, replay, staging_flusher.as_deref());
         if self.is_direct() {
             *self
                 .direct_renderer
@@ -1728,6 +1926,170 @@ impl<R: Rendering> Backend<R> {
         } else {
             inner.state = BackendState::Threaded(Worker::spawn(renderer, staging_flusher));
         }
+    }
+
+    /// Spawns `"Unbound Render"`, runs `init` on that thread to build `(renderer, presenter, meta)`,
+    /// transitions `BackendState` to `Threaded`, drains pending items on `"Unbound Render"`, and
+    /// enters the render loop.
+    fn install_on_render_thread<M, E, F>(&self, init: F) -> Result<M, E>
+    where
+        M: Send + 'static,
+        E: Send + 'static,
+        F: FnOnce() -> Result<(R, Box<dyn RenderThreadPresenter<R>>, M), E> + Send + 'static,
+    {
+        let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
+        self.shutdown_worker_locked();
+        debug_assert!(
+            !self.is_direct(),
+            "install_on_render_thread must not be called when direct mode is enabled"
+        );
+        let _ = self.multithreaded.set(true);
+        self.thread_pinned_presenter
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let queue = RenderQueue::new();
+        let worker_queue = Arc::clone(&queue);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(M, RendererSharedHandles), E>>(1);
+        let (go_tx, go_rx) =
+            mpsc::sync_channel::<(PendingReplay, Option<Arc<dyn Fn() + Send + Sync>>)>(1);
+        let (drained_tx, drained_rx) = mpsc::sync_channel::<()>(1);
+
+        let handle = std::thread::Builder::new()
+            .name("Unbound Render".into())
+            .spawn(move || {
+                let (mut renderer, mut presenter, meta) = match init() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let handles = RendererSharedHandles::from_renderer(&renderer);
+                if ready_tx.send(Ok((meta, handles))).is_err() {
+                    presenter.on_before_renderer_drop();
+                    drop(renderer);
+                    drop(presenter);
+                    return;
+                }
+                let Ok((replay, staging_flusher)) = go_rx.recv() else {
+                    presenter.on_before_renderer_drop();
+                    drop(renderer);
+                    drop(presenter);
+                    return;
+                };
+                let _close_on_exit = CloseOnDrop(Arc::clone(&worker_queue));
+                let run = std::panic::AssertUnwindSafe(move || {
+                    unbound_plugin_api::while_rendering(|| {
+                        drain_pending_onto_renderer(
+                            &mut renderer,
+                            replay,
+                            staging_flusher.as_deref(),
+                        );
+                    });
+                    let _ = drained_tx.send(());
+                    Worker::serve(
+                        &worker_queue,
+                        renderer,
+                        Some(presenter),
+                        staging_flusher.as_deref(),
+                    );
+                });
+                if let Err(panic) = std::panic::catch_unwind(run) {
+                    let message = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    tracing::error!("the render thread panicked: {message}");
+                    eprintln!("Unbound: the render thread panicked: {message}");
+                    std::process::abort();
+                }
+            })
+            .expect("failed to spawn Unbound Render thread");
+
+        let (meta, handles) = match ready_rx.recv() {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                self.thread_pinned_presenter
+                    .store(false, std::sync::atomic::Ordering::Release);
+                return Err(err);
+            }
+            Err(_) => {
+                self.thread_pinned_presenter
+                    .store(false, std::sync::atomic::Ordering::Release);
+                match handle.join() {
+                    Err(payload) => std::panic::resume_unwind(payload),
+                    Ok(()) => panic!("Unbound Render thread exited before reporting init status"),
+                }
+            }
+        };
+
+        self.register_shared_handles(handles);
+        let staging_flusher = self
+            .staging_flusher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let worker = Arc::new(Worker {
+            queue,
+            join: Mutex::new(Some(handle)),
+        });
+        let replay = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let replay = Self::take_pending_replay(&mut inner);
+            inner.state = BackendState::Threaded(Arc::clone(&worker));
+            replay
+        };
+        if go_tx.send((replay, staging_flusher)).is_ok() {
+            let _ = drained_rx.recv();
+        }
+        Ok(meta)
+    }
+
+    fn call_with_presenter<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut R, Option<&mut dyn RenderThreadPresenter<R>>) -> T + Send + 'static,
+    ) -> Option<T> {
+        let worker = self.worker()?;
+        worker.call_with_presenter(op)
+    }
+
+    fn post_with_presenter(
+        &self,
+        op: impl FnOnce(&mut R, Option<&mut dyn RenderThreadPresenter<R>>) + Send + 'static,
+    ) -> bool {
+        let Some(worker) = self.worker() else {
+            return false;
+        };
+        worker.post_with_presenter(op)
+    }
+
+    fn shutdown_to_pending(&self) {
+        let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
+        self.shutdown_worker_locked();
+    }
+
+    fn shutdown_worker_locked(&self) {
+        let prev = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match &inner.state {
+                BackendState::Threaded(_) => {
+                    std::mem::replace(&mut inner.state, BackendState::Pending)
+                }
+                _ => return,
+            }
+        };
+        if let BackendState::Threaded(worker) = prev {
+            worker.shutdown();
+        }
+        self.thread_pinned_presenter
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    fn has_thread_pinned_presenter(&self) -> bool {
+        self.thread_pinned_presenter
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn is_direct(&self) -> bool {
@@ -1826,17 +2188,34 @@ impl<R: Rendering> Backend<R> {
     }
 
     fn try_upload_mesh_deformed_native(&self, handle: u64, skin_output_id: u64) -> bool {
-        if !self.is_direct_active() {
-            return false;
+        if self.is_direct_active() {
+            return self
+                .with_direct(|r| {
+                    let Some(bytes) = r.try_apply_mesh_deformed_native(handle, skin_output_id)
+                    else {
+                        return false;
+                    };
+                    self.record_direct_staged_bytes(r, bytes);
+                    true
+                })
+                .unwrap_or(false);
         }
-        self.with_direct(|r| {
-            let Some(bytes) = r.try_apply_mesh_deformed_native(handle, skin_output_id) else {
-                return false;
-            };
-            self.record_direct_staged_bytes(r, bytes);
-            true
-        })
-        .unwrap_or(false)
+        let Some(snapshot) = unbound_world::skinning::snapshot_deformed_output(skin_output_id)
+        else {
+            return false;
+        };
+        if unbound_world::sprite_batch::has_cached_meshes()
+            && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write()
+        {
+            cache.update_mesh_deformed(
+                handle,
+                &snapshot.positions,
+                &snapshot.normals,
+                &snapshot.tangents,
+            );
+        }
+        self.upload(Upload::UploadMeshDeformedNative { handle, snapshot });
+        true
     }
 
     fn upload(&self, upload: Upload) {
@@ -2128,12 +2507,15 @@ impl<R: Rendering> Backend<R> {
     /// Permanently moves rendering onto the calling game thread: drains every previously queued
     /// item, retires and joins the render thread, and stores the renderer in `direct_renderer`.
     fn go_direct(&self) {
+        if self.has_thread_pinned_presenter() {
+            return;
+        }
         let _ = self.multithreaded.set(false);
         if self.is_direct() {
             return;
         }
         let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_direct() {
+        if self.is_direct() || self.has_thread_pinned_presenter() {
             return;
         }
         let worker = {
@@ -2528,6 +2910,19 @@ impl RenderBackend for GpuBackend {
     }
 
     fn native_texture(&self, texture: u64, depth: bool) -> u64 {
+        if self.0.has_thread_pinned_presenter() {
+            if texture == 0 {
+                self.0.flush();
+                return 0;
+            }
+            return self
+                .0
+                .call(move |r| {
+                    r.flush_deferred();
+                    r.native_texture(texture, depth)
+                })
+                .unwrap_or(0);
+        }
         if texture == 0 {
             // No texture (one not created): the query only waits for the render thread.
             return self.0.lend(|_| 0).unwrap_or(0);
@@ -2553,6 +2948,16 @@ impl RenderBackend for GpuBackend {
     ) -> Result<(), String> {
         if !self.0.is_installed() {
             return Err("the renderer is not up yet".to_string());
+        }
+        if self.0.has_thread_pinned_presenter() {
+            let info = *info;
+            return self
+                .0
+                .call(move |r| {
+                    r.flush_deferred();
+                    r.external_texture(texture, native, &info)
+                })
+                .ok_or_else(|| "the renderer has stopped".to_string())?;
         }
         self.0
             .lend(|r| r.external_texture(texture, native, info))
@@ -3820,5 +4225,649 @@ SubShader {
             mat20.is_empty(),
             "folded Frame 0 Command::UpdateMaterial(20) must not resurrect released material 20: {events:?}"
         );
+    }
+
+    #[test]
+    fn threaded_presenter_lifecycle_affinity_drop_order_and_reinstall() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LifecycleRenderer {
+            events: Arc<Mutex<Vec<(String, std::thread::ThreadId, Option<String>)>>>,
+            frames_executed: Arc<AtomicUsize>,
+        }
+
+        impl LifecycleRenderer {
+            fn record(&self, label: impl Into<String>) {
+                let current = std::thread::current();
+                self.events.lock().unwrap().push((
+                    label.into(),
+                    current.id(),
+                    current.name().map(str::to_string),
+                ));
+            }
+        }
+
+        impl Drop for LifecycleRenderer {
+            fn drop(&mut self) {
+                self.record("drop_renderer");
+            }
+        }
+
+        impl Rendering for LifecycleRenderer {
+            fn apply(&mut self, _upload: Upload) {
+                self.record("upload");
+            }
+            fn execute(&mut self, commands: CommandBatch) {
+                for cmd in commands.commands() {
+                    match cmd {
+                        Command::ColorSpace(n) => self.record(format!("exec_cs:{n}")),
+                        Command::EndFrame => {
+                            let idx = self.frames_executed.fetch_add(1, Ordering::AcqRel) + 1;
+                            self.record(format!("exec_end:{idx}"));
+                        }
+                        Command::Plugin(_) => self.record("exec_plugin"),
+                        _ => {}
+                    }
+                }
+            }
+            fn flush_deferred(&mut self) {
+                self.record("flush_deferred");
+            }
+            fn shader_warmup(&mut self, _request: ShaderWarmupRequest) -> Result<String, String> {
+                self.record("shader_warmup");
+                Ok("{}".into())
+            }
+        }
+
+        struct MockPresenter {
+            events: Arc<Mutex<Vec<(String, std::thread::ThreadId, Option<String>)>>>,
+            has_surface: bool,
+            size: (u32, u32),
+            presents: usize,
+        }
+
+        impl MockPresenter {
+            fn record(&self, label: impl Into<String>) {
+                let current = std::thread::current();
+                self.events.lock().unwrap().push((
+                    label.into(),
+                    current.id(),
+                    current.name().map(str::to_string),
+                ));
+            }
+        }
+
+        impl RenderThreadPresenter<LifecycleRenderer> for MockPresenter {
+            fn on_end_frame(&mut self, _renderer: &mut LifecycleRenderer, end_frames: usize) {
+                if self.has_surface {
+                    self.presents += 1;
+                    self.record(format!(
+                        "present:{}x{}:n={}:ef={}",
+                        self.size.0, self.size.1, self.presents, end_frames
+                    ));
+                } else {
+                    self.record("present_skipped_suspended");
+                }
+            }
+
+            fn on_before_renderer_drop(&mut self) {
+                self.has_surface = false;
+                self.record("destroy_surface_before_renderer_drop");
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        impl Drop for MockPresenter {
+            fn drop(&mut self) {
+                self.record("drop_presenter_resources");
+            }
+        }
+
+        let caller_tid = std::thread::current().id();
+        let backend: Backend<LifecycleRenderer> = Backend::default();
+
+        // Pre-install pending upload/command + control: failed init preserves pending queue.
+        backend.upload(Upload::ReleaseMesh(1));
+        let err = backend.install_on_render_thread::<(), &'static str, _>(|| Err("no gpu"));
+        assert_eq!(err, Err("no gpu"));
+        assert!(!backend.has_thread_pinned_presenter());
+
+        // Real threaded install: init + pending drain run exclusively on "Unbound Render".
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let frames_executed = Arc::new(AtomicUsize::new(0));
+        let ev_init = Arc::clone(&events);
+        let fe_init = Arc::clone(&frames_executed);
+        let render_tid = backend
+            .install_on_render_thread(move || {
+                let tid = std::thread::current().id();
+                ev_init.lock().unwrap().push((
+                    "init".into(),
+                    tid,
+                    std::thread::current().name().map(str::to_string),
+                ));
+                let renderer = LifecycleRenderer {
+                    events: Arc::clone(&ev_init),
+                    frames_executed: fe_init,
+                };
+                let presenter = MockPresenter {
+                    events: ev_init,
+                    has_surface: true,
+                    size: (1080, 2400),
+                    presents: 0,
+                };
+                Ok::<_, ()>((
+                    renderer,
+                    Box::new(presenter) as Box<dyn RenderThreadPresenter<LifecycleRenderer>>,
+                    tid,
+                ))
+            })
+            .expect("threaded install");
+        assert_ne!(render_tid, caller_tid);
+        assert!(backend.has_thread_pinned_presenter());
+
+        // Frame 1 via raw command stream: ColorSpace(1) + EndFrame -> presents on render thread.
+        let raw_cs1_end: [u8; 6] = [19, 1, 0, 0, 0, 2];
+        assert!(backend.submit_raw(&raw_cs1_end, 1));
+
+        // Plugin event must NOT retire a thread-pinned presenter to direct mode.
+        backend.submit(vec![plugin_event()].into());
+        assert!(!backend.is_direct());
+        assert!(backend.has_thread_pinned_presenter());
+
+        // SuspendSurface barrier: drains Frame 1 + plugin, destroys surface synchronously.
+        backend
+            .call_with_presenter(|r, p| {
+                r.flush_deferred();
+                let mp = p
+                    .expect("presenter")
+                    .as_any_mut()
+                    .downcast_mut::<MockPresenter>()
+                    .unwrap();
+                mp.has_surface = false;
+                mp.record("suspend_surface");
+            })
+            .expect("suspend barrier");
+
+        // Submit Frame 2 while suspended: executes without panic/deadlock and skips present.
+        backend.submit(vec![Command::ColorSpace(2), Command::EndFrame].into());
+        // Synchronous ReadPixels-style call while suspended stays FIFO-ordered without deadlock.
+        let seen_while_suspended = backend
+            .call(|r| {
+                r.record("read_pixels_suspended");
+                r.frames_executed.load(Ordering::Acquire)
+            })
+            .expect("read_pixels while suspended");
+        assert_eq!(seen_while_suspended, 2);
+
+        // RecreateSurface barrier + Resize FIFO + Frame 3 -> presents with updated size.
+        let recreated = backend
+            .call_with_presenter(|_r, p| {
+                let mp = p
+                    .expect("presenter")
+                    .as_any_mut()
+                    .downcast_mut::<MockPresenter>()
+                    .unwrap();
+                mp.has_surface = true;
+                mp.size = (1200, 2600);
+                mp.record("recreate_surface");
+                mp.size
+            })
+            .expect("recreate barrier");
+        assert_eq!(recreated, (1200, 2600));
+
+        assert!(backend.post_with_presenter(|_r, p| {
+            let mp = p
+                .expect("presenter")
+                .as_any_mut()
+                .downcast_mut::<MockPresenter>()
+                .unwrap();
+            mp.size = (2600, 1200);
+            mp.record("resize");
+        }));
+
+        backend.submit(vec![Command::ColorSpace(3), Command::EndFrame].into());
+        let seen_after_resume = backend
+            .call(|r| {
+                r.record("read_pixels_active");
+                r.frames_executed.load(Ordering::Acquire)
+            })
+            .expect("read_pixels after resume");
+        assert_eq!(seen_after_resume, 3);
+
+        // Shutdown drains FIFO, destroys surface BEFORE dropping renderer BEFORE dropping resources.
+        backend.shutdown_to_pending();
+        assert!(!backend.has_thread_pinned_presenter());
+
+        let log = events.lock().unwrap().clone();
+        for (label, tid, name) in &log {
+            assert_eq!(
+                *tid, render_tid,
+                "event `{label}` ran on wrong thread (expected Unbound Render)"
+            );
+            assert_eq!(
+                name.as_deref(),
+                Some("Unbound Render"),
+                "event `{label}` thread name mismatch"
+            );
+        }
+        let labels: Vec<&str> = log.iter().map(|(s, _, _)| s.as_str()).collect();
+        let idx = |needle: &str| {
+            labels
+                .iter()
+                .position(|&s| s == needle)
+                .unwrap_or_else(|| panic!("missing `{needle}` in {labels:?}"))
+        };
+        assert!(idx("init") < idx("upload"));
+        assert!(idx("upload") < idx("exec_cs:1"));
+        assert!(idx("exec_end:1") < idx("present:1080x2400:n=1:ef=1"));
+        assert!(idx("present:1080x2400:n=1:ef=1") < idx("exec_plugin"));
+        assert!(idx("exec_plugin") < idx("suspend_surface"));
+        assert!(idx("suspend_surface") < idx("exec_end:2"));
+        assert!(idx("exec_end:2") < idx("present_skipped_suspended"));
+        assert!(idx("present_skipped_suspended") < idx("read_pixels_suspended"));
+        assert!(idx("read_pixels_suspended") < idx("recreate_surface"));
+        assert!(idx("recreate_surface") < idx("resize"));
+        assert!(idx("resize") < idx("exec_end:3"));
+        assert!(idx("exec_end:3") < idx("present:2600x1200:n=2:ef=1"));
+        assert!(idx("present:2600x1200:n=2:ef=1") < idx("read_pixels_active"));
+        assert!(
+            idx("destroy_surface_before_renderer_drop") < idx("drop_renderer"),
+            "EGLSurface/SurfacePresenter MUST drop BEFORE UnityRenderer: {labels:?}"
+        );
+        assert!(
+            idx("drop_renderer") < idx("drop_presenter_resources"),
+            "UnityRenderer MUST drop BEFORE RenderResources: {labels:?}"
+        );
+
+        // Control: reinstall on a fresh render thread succeeds cleanly after shutdown_to_pending.
+        let events2 = Arc::new(Mutex::new(Vec::new()));
+        let ev2 = Arc::clone(&events2);
+        let tid2 = backend
+            .install_on_render_thread(move || {
+                let tid = std::thread::current().id();
+                let renderer = LifecycleRenderer {
+                    events: Arc::clone(&ev2),
+                    frames_executed: Arc::new(AtomicUsize::new(0)),
+                };
+                let presenter = MockPresenter {
+                    events: ev2,
+                    has_surface: true,
+                    size: (800, 600),
+                    presents: 0,
+                };
+                Ok::<_, ()>((
+                    renderer,
+                    Box::new(presenter) as Box<dyn RenderThreadPresenter<LifecycleRenderer>>,
+                    tid,
+                ))
+            })
+            .expect("reinstall after shutdown");
+        assert_ne!(tid2, caller_tid);
+        backend.submit(vec![Command::EndFrame].into());
+        backend.shutdown_to_pending();
+        let labels2: Vec<String> = events2
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, _, _)| s.clone())
+            .collect();
+        assert!(labels2.iter().any(|s| s == "present:800x600:n=1:ef=1"));
+    }
+
+    #[test]
+    fn threaded_max_in_flight_backpressure_and_barrier_never_deadlock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct GatedRenderer {
+            frame1_entered: Arc<std::sync::Barrier>,
+            frame1_release: Arc<(Mutex<bool>, Condvar)>,
+            order: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Rendering for GatedRenderer {
+            fn apply(&mut self, _: Upload) {}
+            fn execute(&mut self, commands: CommandBatch) {
+                for cmd in commands.commands() {
+                    if let Command::ColorSpace(n) = *cmd {
+                        self.order.lock().unwrap().push(format!("exec:{n}"));
+                        if n == 1 {
+                            self.frame1_entered.wait();
+                            let (lock, cv) = &*self.frame1_release;
+                            let mut go = lock.lock().unwrap();
+                            while !*go {
+                                go = cv.wait(go).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            fn shader_warmup(&mut self, _: ShaderWarmupRequest) -> Result<String, String> {
+                Ok("{}".into())
+            }
+        }
+
+        struct GatedPresenter {
+            present1_release: Arc<(Mutex<bool>, Condvar)>,
+            present_entered: Arc<AtomicBool>,
+            order: Arc<Mutex<Vec<String>>>,
+            presents: usize,
+        }
+
+        impl RenderThreadPresenter<GatedRenderer> for GatedPresenter {
+            fn on_end_frame(&mut self, _r: &mut GatedRenderer, _end_frames: usize) {
+                self.presents += 1;
+                self.order
+                    .lock()
+                    .unwrap()
+                    .push(format!("present_start:{}", self.presents));
+                if self.presents == 1 {
+                    self.present_entered.store(true, Ordering::Release);
+                    let (lock, cv) = &*self.present1_release;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                }
+                self.order
+                    .lock()
+                    .unwrap()
+                    .push(format!("present_done:{}", self.presents));
+            }
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        let frame1_entered = Arc::new(std::sync::Barrier::new(2));
+        let frame1_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let present1_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let present_entered = Arc::new(AtomicBool::new(false));
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let backend = Arc::new(Backend::<GatedRenderer>::default());
+        {
+            let fe = Arc::clone(&frame1_entered);
+            let fr = Arc::clone(&frame1_release);
+            let pr = Arc::clone(&present1_release);
+            let pe = Arc::clone(&present_entered);
+            let ord = Arc::clone(&order);
+            backend
+                .install_on_render_thread(move || {
+                    let r = GatedRenderer {
+                        frame1_entered: fe,
+                        frame1_release: fr,
+                        order: Arc::clone(&ord),
+                    };
+                    let p = GatedPresenter {
+                        present1_release: pr,
+                        present_entered: pe,
+                        order: ord,
+                        presents: 0,
+                    };
+                    Ok::<_, ()>((
+                        r,
+                        Box::new(p) as Box<dyn RenderThreadPresenter<GatedRenderer>>,
+                        (),
+                    ))
+                })
+                .unwrap();
+        }
+
+        // Submit Frame 1 -> occupies the single in-flight frame slot (`in_flight_frames == 1`).
+        backend.submit(vec![Command::ColorSpace(1), Command::EndFrame].into());
+        // Wait until Frame 1 is actively executing on "Unbound Render".
+        frame1_entered.wait();
+
+        // Another producer submitting Frame 2 MUST block on `MAX_IN_FLIGHT_FRAMES == 1` even
+        // while Frame 1 is in `on_end_frame` (present must complete BEFORE `complete_frames`).
+        let frame2_submitted = Arc::new(AtomicBool::new(false));
+        let f2_flag = Arc::clone(&frame2_submitted);
+        let b2 = Arc::clone(&backend);
+        let frame2_thread = std::thread::spawn(move || {
+            b2.submit(vec![Command::ColorSpace(2), Command::EndFrame].into());
+            f2_flag.store(true, Ordering::Release);
+        });
+
+        // Meanwhile, enqueue a synchronous non-frame `call_with_presenter` (SuspendSurface)
+        // barrier while `in_flight_frames == 1`! It MUST push without blocking on `frame_slot`.
+        let barrier_done = Arc::new(AtomicBool::new(false));
+        let bd_flag = Arc::clone(&barrier_done);
+        let b3 = Arc::clone(&backend);
+        let ord3 = Arc::clone(&order);
+        let barrier_thread = std::thread::spawn(move || {
+            let res = b3.call_with_presenter(move |_r, _p| {
+                ord3.lock().unwrap().push("suspend_barrier".into());
+                42u32
+            });
+            assert_eq!(res, Some(42));
+            bd_flag.store(true, Ordering::Release);
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !frame2_submitted.load(Ordering::Acquire),
+            "Frame 2 must stay backpressured while Frame 1 is executing"
+        );
+        assert!(!barrier_done.load(Ordering::Acquire));
+
+        // Release Frame 1 execute, holding it inside `on_end_frame` (present).
+        {
+            let (lock, cv) = &*frame1_release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        while !present_entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !frame2_submitted.load(Ordering::Acquire),
+            "Frame 2 MUST remain backpressured until Frame 1's on_end_frame present finishes"
+        );
+
+        // Release Frame 1 present -> unblocks `complete_frames(1)`, barrier, and Frame 2.
+        {
+            let (lock, cv) = &*present1_release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        barrier_thread.join().unwrap();
+        frame2_thread.join().unwrap();
+        assert!(barrier_done.load(Ordering::Acquire));
+        assert!(frame2_submitted.load(Ordering::Acquire));
+        backend.shutdown_to_pending();
+
+        let ord = order.lock().unwrap().clone();
+        let pos = |s: &str| ord.iter().position(|x| x == s).unwrap();
+        assert!(pos("exec:1") < pos("present_start:1"));
+        assert!(pos("present_start:1") < pos("present_done:1"));
+        assert!(
+            pos("present_done:1") < pos("suspend_barrier"),
+            "suspend barrier must drain Frame 1 execute + present before running: {ord:?}"
+        );
+        assert!(
+            pos("suspend_barrier") < pos("exec:2"),
+            "non-frame barrier pushed while Frame 2 was waiting on frame_slot runs before Frame 2: {ord:?}"
+        );
+    }
+
+    #[test]
+    fn threaded_upload_mesh_deformed_native_is_zero_race_across_frame_overwrite() {
+        use unbound_world::skinning::{
+            NativeBoneWeight, NativeRetainedSkinJob, NativeSkinBounds, NativeSkinSourceDesc,
+            SKIN_FLAG_IS_SKINNED, api as skin_api,
+        };
+
+        let _skin_lock = crate::gpu_test_lock();
+        unbound_world::skinning::reset_retained_store();
+
+        // Create a 2-vertex retained skinning source & output.
+        let src_pos = [[1.0_f32, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let src_norm = [[0.0_f32, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let src_tan = [[1.0_f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, -1.0]];
+        let weights = [
+            NativeBoneWeight {
+                weight0: 1.0,
+                ..Default::default()
+            },
+            NativeBoneWeight {
+                weight0: 1.0,
+                ..Default::default()
+            },
+        ];
+        let desc = NativeSkinSourceDesc {
+            vertex_count: 2,
+            flags: 0,
+            positions: src_pos.as_ptr(),
+            normals: src_norm.as_ptr(),
+            tangents: src_tan.as_ptr(),
+            fixed_weights: weights.as_ptr(),
+            fixed_weights_len: 2,
+            var_counts: std::ptr::null(),
+            var_counts_len: 0,
+            var_offsets: std::ptr::null(),
+            var_offsets_len: 0,
+            var_influences: std::ptr::null(),
+            var_influences_len: 0,
+            blend_shape_count: 0,
+            blend_frame_total: 0,
+            blend_shape_frame_counts: std::ptr::null(),
+            blend_frames: std::ptr::null(),
+        };
+        let api = skin_api();
+        let source_id = (api.source_upsert)(0, &desc);
+        let output_id = (api.output_create)();
+        assert_ne!(source_id, 0);
+        assert_ne!(output_id, 0);
+
+        let translation_mat = |tx: f32, ty: f32, tz: f32| -> [f32; 16] {
+            [
+                1.0, 0.0, 0.0, 0.0, // col 0
+                0.0, 1.0, 0.0, 0.0, // col 1
+                0.0, 0.0, 1.0, 0.0, // col 2
+                tx, ty, tz, 1.0, // col 3
+            ]
+        };
+        let identity = translation_mat(0.0, 0.0, 0.0);
+        let run_skin = |tx: f32, ty: f32, tz: f32| {
+            let mat = translation_mat(tx, ty, tz);
+            let mut bounds = NativeSkinBounds::default();
+            let job = NativeRetainedSkinJob {
+                source_id,
+                output_id,
+                flags: SKIN_FLAG_IS_SKINNED,
+                max_bones: 4,
+                bone_count: 1,
+                blend_weight_count: 0,
+                matrices: &mat,
+                normal_matrices: &identity,
+                fallback: identity,
+                normal_fallback: identity,
+                blend_weights: std::ptr::null(),
+                out_bounds: &mut bounds,
+            };
+            assert_eq!((api.skin_mesh_retained)(&job), 1);
+        };
+
+        struct DeformCapture {
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            gate_reached: Arc<std::sync::Barrier>,
+            captured: Arc<Mutex<Vec<(u64, Vec<[f32; 3]>, usize)>>>,
+        }
+
+        impl Rendering for DeformCapture {
+            fn apply(&mut self, upload: Upload) {
+                if let Upload::UploadMeshDeformedNative { handle, snapshot } = upload {
+                    let ptr = Arc::as_ptr(&snapshot) as usize;
+                    self.captured
+                        .lock()
+                        .unwrap()
+                        .push((handle, snapshot.positions.clone(), ptr));
+                }
+            }
+            fn execute(&mut self, commands: CommandBatch) {
+                for cmd in commands.commands() {
+                    if matches!(cmd, Command::ColorSpace(77)) {
+                        self.gate_reached.wait();
+                        let (lock, cv) = &*self.gate;
+                        let mut go = lock.lock().unwrap();
+                        while !*go {
+                            go = cv.wait(go).unwrap();
+                        }
+                    }
+                }
+            }
+            fn shader_warmup(&mut self, _: ShaderWarmupRequest) -> Result<String, String> {
+                Ok("{}".into())
+            }
+        }
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_reached = Arc::new(std::sync::Barrier::new(2));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+
+        let backend = Backend::<DeformCapture>::default();
+        backend.install(DeformCapture {
+            gate: Arc::clone(&gate),
+            gate_reached: Arc::clone(&gate_reached),
+            captured: Arc::clone(&captured),
+        });
+        assert!(!backend.is_direct());
+
+        // Hold "Unbound Render" at the gate so Frame N's deformed upload stays queued while
+        // the caller thread runs Frame N+1's skinning write into the exact same `output_id`.
+        backend.submit(vec![Command::ColorSpace(77)].into());
+        gate_reached.wait();
+
+        // Frame N: skin Pose A (+10, +20, +30) and submit threaded native deformed upload.
+        run_skin(10.0, 20.0, 30.0);
+        assert!(
+            backend.try_upload_mesh_deformed_native(42, output_id),
+            "threaded backend must accept try_upload_mesh_deformed_native without Vec fallback"
+        );
+
+        // Control: Frame N+1 overwrites the SAME `output_id` with Pose B (+99, +88, +77) BEFORE
+        // Frame N has even been dequeued or uploaded on "Unbound Render"!
+        run_skin(99.0, 88.0, 77.0);
+        assert!(backend.try_upload_mesh_deformed_native(42, output_id));
+
+        // Release render thread and flush both Frame N and Frame N+1 uploads.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        backend.flush();
+
+        // Steady-state recycling check: Frame N+2 and N+3 must reuse the existing double-buffered
+        // snapshot Arcs (zero fresh allocations after the two buffers warm up).
+        run_skin(5.0, 6.0, 7.0);
+        assert!(backend.try_upload_mesh_deformed_native(42, output_id));
+        backend.flush();
+
+        let cap = captured.lock().unwrap().clone();
+        assert_eq!(cap.len(), 3);
+        // Frame N received exact Pose A (uncorrupted by Frame N+1's concurrent overwrite).
+        assert_eq!(cap[0].0, 42);
+        assert_eq!(cap[0].1, vec![[11.0, 20.0, 30.0], [10.0, 22.0, 30.0]]);
+        // Frame N+1 received exact Pose B in a distinct double-buffered Arc.
+        assert_eq!(cap[1].0, 42);
+        assert_eq!(cap[1].1, vec![[100.0, 88.0, 77.0], [99.0, 90.0, 77.0]]);
+        assert_ne!(
+            cap[0].2, cap[1].2,
+            "overlapping Frame N and N+1 must use distinct snapshot buffers"
+        );
+        // Frame N+2 reused one of the two already-allocated buffers.
+        assert_eq!(cap[2].1, vec![[6.0, 6.0, 7.0], [5.0, 8.0, 7.0]]);
+        assert!(
+            cap[2].2 == cap[0].2 || cap[2].2 == cap[1].2,
+            "steady-state frame must recycle double-buffered snapshot Arc"
+        );
+
+        unbound_world::skinning::reset_retained_store();
     }
 }
