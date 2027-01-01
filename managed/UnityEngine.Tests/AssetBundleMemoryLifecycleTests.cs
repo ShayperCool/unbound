@@ -249,6 +249,30 @@ namespace UnityEngine.Tests
             };
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void UnloadReleasesIndexedNames(bool destroy)
+        {
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            var path = IndexNonInternedName(bundle);
+            bundle.Unload(destroy);
+            GC.Collect();
+            Assert.False(path.IsAlive);
+            GC.KeepAlive(bundle);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference IndexNonInternedName(AssetBundle bundle)
+        {
+            var path = "assets/" + new string('a', 128) + ".png";
+            bundle.m_Container.Add((path, 0, 0, 1));
+            Assert.True(bundle.Contains(path));
+            Assert.True(bundle.Contains(Path.GetFileName(path)));
+            Assert.True(bundle.Contains(Path.GetFileNameWithoutExtension(path)));
+            return new WeakReference(path);
+        }
+
         [Fact]
         public void AmbiguousNamesKeepTypeFilteringOrderAndUnloadIsolation()
         {
@@ -289,6 +313,14 @@ namespace UnityEngine.Tests
             Assert.Equal(new Object[] { first, texture, last }, bundle.LoadAllAssets());
             Assert.Null(bundle.LoadAsset("missing"));
             Assert.Empty(bundle.LoadAssetWithSubAssets("missing"));
+
+            // A hit on an already loaded main asset has no decoding or result array to pay for.
+            AllocationMeasurement.EmptyAllocationContext();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            var cached = bundle.LoadAsset("NoTe");
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.Same(first, cached);
+            Assert.Equal(0L, allocated);
 
             bundle.Unload(false);
             Assert.False(bundle.Contains("Note"));
