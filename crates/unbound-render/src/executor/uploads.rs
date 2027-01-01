@@ -470,6 +470,12 @@ impl UnityRenderer {
             },
             targets: RenderTargetState {
                 screens: [None, None, None, None],
+                screen_depth: None,
+                direct_swapchain: None,
+                last_screen_was_direct_swapchain: false,
+                screen_readback_seen: false,
+                direct_swapchain_readback_warned: false,
+                framebuffer_fetch_seen: false,
                 screen_slot: 0,
                 prev_screen_slot: None,
                 last_scene_slot: None,
@@ -706,6 +712,9 @@ impl UnityRenderer {
         });
         self.resources.integer_array_defaults.clear();
         self.targets.screens = [None, None, None, None];
+        self.targets.screen_depth = None;
+        self.targets.direct_swapchain = None;
+        self.targets.last_screen_was_direct_swapchain = false;
         self.targets.feedback_copies.clear();
         self.shaders.texture_group_epoch = self.shaders.texture_group_epoch.wrapping_add(1).max(1);
         self.shaders.program_texture_groups.clear();

@@ -2099,6 +2099,9 @@ impl UnityRenderer {
             // made right before the draw (`unbound_shaders::fetch`).
             let reads = self.shaders.compiled.program(id).framebuffer_fetch;
             if !errored && !is_async_placeholder && reads != 0 {
+                if target.screen {
+                    self.targets.framebuffer_fetch_seen = true;
+                }
                 // A color target the draw lacks: the macOS Editor does not draw (shadertargets
                 // `fetch.Second.missing`, `fetch.SecondHalf.missing`).
                 let lacking = (1..unbound_shaders::fetch::TARGETS)

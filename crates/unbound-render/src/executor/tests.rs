@@ -5852,3 +5852,458 @@ SubShader { Pass {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[cfg(feature = "runtime-shader-compile")]
+fn direct_swapchain_pixel_parity_and_fallback_controls() {
+    // Asymmetric shader (X/Y gradient + UV color) so any Y-flip or sRGB/linear mismatch fails
+    // immediately on 2x2 tile diff.
+    let solid_shader = r#"
+Shader "Test/DirectSwapchainGrad" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite On ZTest LEqual
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = float4(v.vertex.xy, 0.5, 1.0);
+                o.uv = v.uv;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return float4(i.uv.x * 0.8 + 0.1, i.uv.y * 0.7 + 0.15, 0.35, 1.0);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let grab_shader = r#"
+Shader "Test/DirectSwapchainGrab" {
+    SubShader {
+        GrabPass { "_GrabTexture" }
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _GrabTexture;
+            SamplerState sampler_GrabTexture;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = float4(v.vertex.xy, 0.5, 1.0);
+                o.uv = v.uv;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return _GrabTexture.Sample(sampler_GrabTexture, i.uv);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "direct_swapchain_parity",
+        &[
+            ("DirectSwapchainGrad.shader", solid_shader),
+            ("DirectSwapchainGrab.shader", grab_shader),
+        ],
+        Vec::new(),
+    ) else {
+        return;
+    };
+
+    renderer.apply(Upload::UploadMesh(1, fullscreen_quad_mesh()));
+    renderer.apply(Upload::UpdateMaterial(
+        1,
+        owned::Material {
+            shader: "Test/DirectSwapchainGrad".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        2,
+        owned::Material {
+            shader: "Test/DirectSwapchainGrab".into(),
+            ..Default::default()
+        },
+    ));
+
+    let make_frame = |color_space: i32, material: u64| -> CommandBatch {
+        vec![
+            Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space,
+                fixed_game_view: false,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection: IDENTITY,
+                flags: 0,
+                clip_planes: None,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR | commands::clear::DEPTH,
+                color: [0.1, 0.2, 0.3, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::EndFrame,
+        ]
+        .into()
+    };
+
+    let readback_tex = |renderer: &UnityRenderer, tex: &wgpu::Texture| -> Vec<u8> {
+        let buf = renderer.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("direct swapchain parity readback"),
+            size: 256 * 8,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = renderer
+            .gpu
+            .device
+            .create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(8),
+                },
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+        );
+        renderer.gpu.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = renderer
+            .gpu
+            .device
+            .poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = Vec::with_capacity(8 * 8 * 4);
+        for y in 0..8 {
+            out.extend_from_slice(&data[y * 256..y * 256 + 8 * 4]);
+        }
+        drop(data);
+        buf.unmap();
+        out
+    };
+
+    let max_tile_2x2_diff = |a: &[u8], b: &[u8]| -> u8 {
+        assert_eq!(a.len(), b.len());
+        let mut max_diff = 0u8;
+        for ty in (0..8).step_by(2) {
+            for tx in (0..8).step_by(2) {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let off = ((ty + dy) * 8 + (tx + dx)) * 4;
+                        for ch in 0..4 {
+                            max_diff = max_diff.max(a[off + ch].abs_diff(b[off + ch]));
+                        }
+                    }
+                }
+            }
+        }
+        max_diff
+    };
+
+    // 1. Direct-to-swapchain parity in BOTH Gamma (0) and Linear (1) color spaces.
+    let mut direct_pixels = [Vec::new(), Vec::new()];
+    for color_space in [0i32, 1i32] {
+        let batch = make_frame(color_space, 1);
+        let plan = renderer
+            .plan_direct_swapchain(&batch, 1)
+            .expect("eligible frame must plan direct-to-swapchain");
+        assert_eq!(plan.size, (8, 8));
+        assert_eq!(plan.color_space, color_space);
+
+        let direct_tex = renderer
+            .gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("mock swapchain"),
+                size: wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: plan.expected_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        renderer.set_direct_swapchain_target(Some(DirectSwapchainTarget {
+            view: direct_tex.create_view(&Default::default()),
+            format: plan.expected_format,
+            size: (8, 8),
+        }));
+        renderer.execute(batch);
+        // Zero offscreen `ScreenTarget::texture` allocations while direct-to-swapchain is used.
+        assert!(
+            renderer.targets.screens.iter().all(Option::is_none),
+            "direct-to-swapchain must not allocate offscreen ScreenTarget color ring"
+        );
+        assert!(renderer.targets.direct_swapchain.is_none());
+        direct_pixels[color_space as usize] = readback_tex(&renderer, &direct_tex);
+    }
+
+    // 2. Controls: every ineligible command pattern MUST reject direct-to-swapchain cleanly.
+    // 2a. GrabPass material drawn to screen `0`.
+    assert!(
+        renderer
+            .plan_direct_swapchain(&make_frame(0, 2), 1)
+            .is_none(),
+        "GrabPass on screen 0 must fall back to offscreen"
+    );
+    // 2b. Missing full-screen color clear (CameraClearFlags.Depth / Nothing).
+    let no_color_clear: CommandBatch = vec![
+        Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        },
+        Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        },
+        Command::Clear {
+            flags: commands::clear::DEPTH,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        },
+        Command::EndFrame,
+    ]
+    .into();
+    assert!(renderer.plan_direct_swapchain(&no_color_clear, 1).is_none());
+
+    // 2c. Partial viewport clear before full clear.
+    let partial_clear: CommandBatch = vec![
+        Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        },
+        Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        },
+        Command::Viewport([0.0, 0.0, 4.0, 8.0]),
+        Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        },
+        Command::EndFrame,
+    ]
+    .into();
+    assert!(renderer.plan_direct_swapchain(&partial_clear, 1).is_none());
+
+    // 2d. `fixed_game_view`, `ViewportTag(true)`, `NO_SRGB_WRITE`, `CopyTexture` from screen 0.
+    let fixed_view: CommandBatch = vec![
+        Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: true,
+        },
+        Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        },
+        Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        },
+        Command::EndFrame,
+    ]
+    .into();
+    assert!(renderer.plan_direct_swapchain(&fixed_view, 1).is_none());
+
+    let scene_view: CommandBatch = vec![
+        Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        },
+        Command::ViewportTag(true),
+        Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        },
+        Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        },
+        Command::EndFrame,
+    ]
+    .into();
+    assert!(renderer.plan_direct_swapchain(&scene_view, 1).is_none());
+
+    let no_srgb_write: CommandBatch = vec![
+        Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 1,
+            fixed_game_view: false,
+        },
+        Command::Camera {
+            view: IDENTITY,
+            projection: IDENTITY,
+            flags: commands::camera::NO_SRGB_WRITE,
+            clip_planes: None,
+        },
+        Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        },
+        Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        },
+        Command::EndFrame,
+    ]
+    .into();
+    assert!(renderer.plan_direct_swapchain(&no_srgb_write, 1).is_none());
+
+    let copy_from_screen: CommandBatch = vec![
+        Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        },
+        Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        },
+        Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        },
+        Command::CopyTexture {
+            source: 0,
+            source_slice: 0,
+            source_mip: 0,
+            source_rect: [0, 0, 8, 8],
+            destination: 99,
+            destination_slice: 0,
+            destination_mip: 0,
+            destination_x: 0,
+            destination_y: 0,
+        },
+        Command::EndFrame,
+    ]
+    .into();
+    assert!(
+        renderer
+            .plan_direct_swapchain(&copy_from_screen, 1)
+            .is_none()
+    );
+
+    // 3. Offscreen baseline comparison (Gamma & Linear) -> exact 0-LSB 2x2 tile parity!
+    for color_space in [0i32, 1i32] {
+        renderer.execute(make_frame(color_space, 1));
+        let slot = renderer.targets.screen_slot;
+        let offscreen_tex = renderer.targets.screens[slot]
+            .as_ref()
+            .expect("offscreen screen slot allocated")
+            .texture
+            .clone();
+        let offscreen_px = readback_tex(&renderer, &offscreen_tex);
+        assert_eq!(
+            max_tile_2x2_diff(&direct_pixels[color_space as usize], &offscreen_px),
+            0,
+            "direct-to-swapchain and offscreen screen render must match with 0-LSB 2x2 tile diff (color_space={color_space})"
+        );
+    }
+
+    // 4. Screen readback (`read_pixels(0)`) works after offscreen fallback and permanently blocks
+    //    future direct-to-swapchain planning for this renderer instance.
+    let read_px = renderer
+        .read_pixels(0, [0, 0, 8, 8], false)
+        .expect("offscreen ReadPixels(0) must succeed");
+    assert_eq!(read_px.len(), 8 * 8 * 4);
+    assert!(
+        renderer
+            .plan_direct_swapchain(&make_frame(0, 1), 1)
+            .is_none(),
+        "once screen readback is observed, future frames must stay on offscreen screen ring"
+    );
+
+    let _ = std::fs::remove_dir_all(tmp_dir);
+}

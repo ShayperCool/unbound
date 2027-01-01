@@ -37,6 +37,314 @@ impl ScreenTarget {
 }
 
 impl UnityRenderer {
+    /// Returns the color attachment format used when rendering to the screen in `color_space`
+    /// (`0` = Gamma, `1` = Linear).
+    pub fn expected_screen_view_format(&self, color_space: i32) -> wgpu::TextureFormat {
+        let base = self.gpu.conventions.screen_format();
+        if color_space.clamp(0, 1) == 1 {
+            base.add_srgb_suffix()
+        } else {
+            base
+        }
+    }
+
+    /// Returns the monotonically increasing frame counter (`BeginFrame` count).
+    pub fn frame_number(&self) -> u64 {
+        self.frame.frame_number
+    }
+
+    /// Binds or clears the transient swapchain color target for the upcoming `execute()` call.
+    pub fn set_direct_swapchain_target(&mut self, target: Option<DirectSwapchainTarget>) {
+        self.targets.direct_swapchain = target;
+        if self.state.target.as_ref().is_some_and(|t| t.screen) {
+            self.state.target = None;
+            self.targets.target_generation = self.targets.target_generation.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Returns `Some(DirectSwapchainPlan)` when `batch` can render directly into an acquired
+    /// swapchain `SurfaceTexture` without changing visual output, orientation, sRGB encoding,
+    /// GrabPass/framebuffer-fetch semantics, or screen copy/readback behavior.
+    ///
+    /// Pure read-only O(N) inspection with zero heap allocations.
+    pub fn plan_direct_swapchain(
+        &self,
+        batch: &CommandBatch,
+        end_frames: usize,
+    ) -> Option<DirectSwapchainPlan> {
+        if end_frames != 1
+            || self.has_pending_work()
+            || self.targets.in_screen_frame
+            || self.targets.screen_stand_in != 0
+            || self.targets.screen_readback_seen
+            || self.targets.framebuffer_fetch_seen
+            || crate::frame_debugger::is_enabled()
+        {
+            return None;
+        }
+
+        let mut begin_spec: Option<(u32, u32, i32)> = None;
+        let mut saw_end = false;
+        let mut current_color: Option<u64> = None;
+        let mut viewport = [0.0_f32; 4];
+        let mut screen_touched = false;
+        let mut screen_cleared_fullscreen = false;
+        let mut no_srgb_write = self.state.no_srgb_write;
+        let mut gamma_fb_srgb = self.state.gamma_framebuffer_srgb;
+
+        for cmd in batch.commands() {
+            match cmd {
+                &Command::BeginFrame {
+                    screen_width,
+                    screen_height,
+                    color_space,
+                    fixed_game_view,
+                } => {
+                    if begin_spec.is_some() || saw_end || fixed_game_view {
+                        return None;
+                    }
+                    let w = screen_width.max(1) as u32;
+                    let h = screen_height.max(1) as u32;
+                    begin_spec = Some((w, h, color_space.clamp(0, 1)));
+                    current_color = None;
+                    viewport = [0.0, 0.0, w as f32, h as f32];
+                }
+                Command::EndFrame => {
+                    if begin_spec.is_none() || saw_end {
+                        return None;
+                    }
+                    saw_end = true;
+                }
+                &Command::ViewportTag(is_scene_view) => {
+                    if is_scene_view {
+                        return None;
+                    }
+                }
+                Command::Plugin(_) => return None,
+                &Command::ScreenStandIn(handle) => {
+                    if handle != 0 {
+                        return None;
+                    }
+                }
+                &Command::ColorSpace(space) => {
+                    let space = space.clamp(0, 1);
+                    if let Some((_, _, frame_space)) = begin_spec
+                        && space != frame_space
+                    {
+                        return None;
+                    }
+                }
+                &Command::Camera { flags, .. } => {
+                    no_srgb_write = flags & commands::camera::NO_SRGB_WRITE != 0;
+                    gamma_fb_srgb = flags & commands::camera::GAMMA_FRAMEBUFFER_SRGB != 0;
+                }
+                &Command::CopyTexture {
+                    source,
+                    destination,
+                    ..
+                }
+                | &Command::CopyTextureAlpha {
+                    source,
+                    destination,
+                    ..
+                }
+                | &Command::CopyDepth {
+                    source,
+                    destination,
+                }
+                | &Command::ResolveFramebuffer {
+                    source,
+                    destination,
+                    ..
+                } => {
+                    if source == 0 || destination == 0 {
+                        return None;
+                    }
+                }
+                &Command::DesaturateTarget { target, .. }
+                | &Command::SelectionOutline { target, .. } => {
+                    if target == 0 {
+                        return None;
+                    }
+                }
+                &Command::SetTarget {
+                    color,
+                    depth,
+                    mip,
+                    slice,
+                    extra,
+                } => {
+                    if color == 0 {
+                        let (w, h, _) = begin_spec?;
+                        if saw_end
+                            || no_srgb_write
+                            || gamma_fb_srgb
+                            || !batch.targets(extra).is_empty()
+                            || mip != 0
+                            || slice != 0
+                            || (depth != 0 && depth != commands::NO_TEXTURE)
+                        {
+                            return None;
+                        }
+                        viewport = [0.0, 0.0, w as f32, h as f32];
+                    }
+                    current_color = Some(color);
+                }
+                &Command::Viewport(v) => {
+                    viewport = v;
+                }
+                &Command::Clear { flags, .. } => {
+                    if current_color == Some(0) {
+                        let (w, h, _) = begin_spec?;
+                        if saw_end {
+                            return None;
+                        }
+                        if !screen_touched {
+                            let clears_color = flags & commands::clear::COLOR != 0;
+                            let full = viewport[0] <= 0.0
+                                && viewport[1] <= 0.0
+                                && viewport[0] + viewport[2] >= w as f32
+                                && viewport[1] + viewport[3] >= h as f32;
+                            if !clears_color || !full {
+                                return None;
+                            }
+                            screen_cleared_fullscreen = true;
+                            screen_touched = true;
+                        }
+                    }
+                }
+                Command::Draw(draw) => {
+                    if current_color == Some(0) {
+                        if saw_end || !screen_cleared_fullscreen || no_srgb_write || gamma_fb_srgb {
+                            return None;
+                        }
+                        let Some(mat) = self.resources.materials.get(&draw.material) else {
+                            return None;
+                        };
+                        if mat.has_grab_pass
+                            || mat
+                                .texture_plans
+                                .keys()
+                                .any(|&id| self.shaders.compiled.program(id).framebuffer_fetch != 0)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                Command::UpdateMaterial(update) => {
+                    // Uniform-only / same-shader updates keep `has_grab_pass` invariant; only
+                    // unknown materials or shader switches conservatively fall back for this frame.
+                    let same_clean_shader = self
+                        .resources
+                        .materials
+                        .get(&update.handle)
+                        .is_some_and(|m| {
+                            !m.has_grab_pass && m.resolved.shader == update.shader.as_str()
+                        });
+                    if !same_clean_shader {
+                        return None;
+                    }
+                }
+                Command::ResolveTexture { .. }
+                | Command::GenerateMips { .. }
+                | Command::MeshInstance { .. }
+                | Command::InstanceMultiplier(_)
+                | Command::DotsDraw(_)
+                | Command::DrawSetup { .. }
+                | Command::DrawIndices { .. }
+                | Command::InstancedBatch(_)
+                | Command::DrawIndexRange { .. }
+                | Command::DrawIndexRanges { .. }
+                | Command::SrpBatching(_)
+                | Command::DrawShape { .. }
+                | Command::Global(_, _)
+                | Command::Keyword(_, _)
+                | Command::RenderPipeline(_)
+                | Command::PassTags(_)
+                | Command::DepthBias { .. }
+                | Command::StateOverride(_)
+                | Command::Anisotropy { .. }
+                | Command::MipmapLimit(_)
+                | Command::SetShadowSamplingMode { .. }
+                | Command::DefaultRenderingLayer(_)
+                | Command::SignalFence(_)
+                | Command::MeshBuffers(_)
+                | Command::CreateBuffer { .. }
+                | Command::BufferData { .. }
+                | Command::ReleaseBuffer(_)
+                | Command::CopyBuffer { .. }
+                | Command::SetCounter { .. }
+                | Command::CopyCounter { .. }
+                | Command::Dispatch(_)
+                | Command::PublishEditorPreview { .. } => {}
+            }
+        }
+
+        let (w, h, color_space) = begin_spec?;
+        if !saw_end || !screen_touched || !screen_cleared_fullscreen {
+            return None;
+        }
+        Some(DirectSwapchainPlan {
+            size: (w, h),
+            color_space,
+            expected_format: self.expected_screen_view_format(color_space),
+        })
+    }
+
+    /// Ensures the shared screen depth/stencil buffer matches `(width, height)`.
+    pub(super) fn ensure_screen_depth(&mut self, width: u32, height: u32) -> &ScreenDepth {
+        let fits = self
+            .targets
+            .screen_depth
+            .as_ref()
+            .is_some_and(|d| d.width == width && d.height == height);
+        if !fits {
+            let shared = self
+                .targets
+                .screens
+                .iter()
+                .flatten()
+                .find(|s| s.width == width && s.height == height)
+                .map(|s| ScreenDepth {
+                    width,
+                    height,
+                    depth: s.depth.clone(),
+                    depth_sample: s.depth_sample.clone(),
+                    depth_texture: s.depth_texture.clone(),
+                });
+            let depth = shared.unwrap_or_else(|| {
+                let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("unbound screen depth"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: DEPTH_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let sample = texture.create_view(&wgpu::TextureViewDescriptor {
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                    ..Default::default()
+                });
+                ScreenDepth {
+                    width,
+                    height,
+                    depth: texture.create_view(&Default::default()),
+                    depth_sample: sample,
+                    depth_texture: texture,
+                }
+            });
+            self.targets.screen_depth = Some(depth);
+        }
+        self.targets.screen_depth.as_ref().unwrap()
+    }
+
     /// The screen target of a ring slot, (re)created at the frame's size and color-space storage.
     pub(super) fn ensure_screen(&mut self, slot: usize) -> &ScreenTarget {
         let (width, height) = self.targets.screen_size;
@@ -50,6 +358,14 @@ impl UnityRenderer {
             s.width == width && s.height == height && s.texture.format() == format
         });
         if !fits {
+            let (depth, depth_sample, depth_texture) = {
+                let d = self.ensure_screen_depth(width, height);
+                (
+                    d.depth.clone(),
+                    d.depth_sample.clone(),
+                    d.depth_texture.clone(),
+                )
+            };
             let size = wgpu::Extent3d {
                 width,
                 height,
@@ -86,38 +402,6 @@ impl UnityRenderer {
             } else {
                 (color.clone(), format)
             };
-            // The other slots' depth when it has this size: the screen keeps its depth.
-            let shared = self
-                .targets
-                .screens
-                .iter()
-                .flatten()
-                .find(|s| s.width == width && s.height == height)
-                .map(|s| {
-                    (
-                        s.depth.clone(),
-                        s.depth_sample.clone(),
-                        s.depth_texture.clone(),
-                    )
-                });
-            let (depth, depth_sample, depth_texture) = shared.unwrap_or_else(|| {
-                let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("unbound screen depth"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: DEPTH_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
-                let sample = texture.create_view(&wgpu::TextureViewDescriptor {
-                    aspect: wgpu::TextureAspect::DepthOnly,
-                    ..Default::default()
-                });
-                (texture.create_view(&Default::default()), sample, texture)
-            });
             self.targets.screens[slot] = Some(ScreenTarget {
                 width,
                 height,
@@ -152,6 +436,48 @@ impl UnityRenderer {
 
     /// The screen as a target, its bytes written as `color_space` encodes them.
     pub(super) fn screen_target(&mut self, color_space: i32) -> Arc<Target> {
+        let expected_format = self.expected_screen_view_format(color_space);
+        if let Some((view, format, (width, height))) = self
+            .targets
+            .direct_swapchain
+            .as_ref()
+            .filter(|ds| ds.size == self.targets.screen_size && ds.format == expected_format)
+            .map(|ds| (ds.view.clone(), ds.format, ds.size))
+        {
+            let depth = self.ensure_screen_depth(width, height).depth.clone();
+            let mut target = Target {
+                color: Some(view),
+                depth_slice: None,
+                resolve: None,
+                samples: 1,
+                depth: Some(depth),
+                depth_format: Some(DEPTH_FORMAT),
+                format: Some(format),
+                alpha_one: false,
+                width,
+                height,
+                subresource: (0, 0),
+                screen: true,
+                screen_like: true,
+                extra: Vec::new(),
+                texture: None,
+                auto_mips: false,
+                defer_mips: None,
+                packed: 0,
+                native_packed: wgpu::MetalPackedFormat::None,
+                color_bind_ms: false,
+                color_plugin_shared: false,
+                depth_bind_ms: false,
+                depth_plugin_shared: false,
+                cached_extra_formats: [None; 7],
+                cached_packed_formats: [wgpu::MetalPackedFormat::None; 8],
+                any_alpha_one: false,
+                alpha_one_mask: 0,
+                format_id: 0,
+            };
+            target.format_id = self.intern_target_format(target.format_key());
+            return Arc::new(target);
+        }
         let s = self.ensure_screen(self.targets.screen_slot);
         let (color, format) = s.view(color_space);
         let mut target = Target {
@@ -697,15 +1023,22 @@ impl UnityRenderer {
         };
         if pass.target.screen {
             if !self.targets.screen_touched {
-                // The frame's screen starts as the previous frame left it, color and depth (the
-                // depth buffer is the ring's): the Editor's Game view keeps them, so a first camera
-                // that clears only depth, or nothing, draws over the last frame (Manual, Camera:
-                // Don't Clear; measured: tests/projects/camerastack *.first.*). The first frame and
-                // a new size start transparent black (tests/projects/screenread).
-                pass.seed = self.previous_screen();
-                if pass.seed.is_none() {
-                    pass.color_load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-                    pass.depth_clear = Some((self.gpu.conventions.depth(1.0), 0));
+                if self.targets.direct_swapchain.is_some() {
+                    // Direct-to-swapchain frames are guaranteed by `plan_direct_swapchain` to
+                    // start with a full-screen color clear, so no previous-frame seed is needed.
+                    pass.seed = None;
+                } else {
+                    // The frame's screen starts as the previous frame left it, color and depth (the
+                    // depth buffer is the ring's): the Editor's Game view keeps them, so a first
+                    // camera that clears only depth, or nothing, draws over the last frame
+                    // (Manual, Camera: Don't Clear; measured: tests/projects/camerastack
+                    // *.first.*). The first frame and a new size start transparent black
+                    // (tests/projects/screenread).
+                    pass.seed = self.previous_screen();
+                    if pass.seed.is_none() {
+                        pass.color_load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+                        pass.depth_clear = Some((self.gpu.conventions.depth(1.0), 0));
+                    }
                 }
             }
             self.targets.screen_touched = true;

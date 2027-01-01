@@ -5,7 +5,9 @@
 //! `winit` or any platform windowing crate.
 
 use crate::{
-    device::RenderResources, executor::Presented, pipelines::Pipelines,
+    device::RenderResources,
+    executor::{DirectSwapchainPlan, DirectSwapchainTarget, Presented},
+    pipelines::Pipelines,
     vulkan_pipeline_cache::VulkanPipelineCache,
 };
 use anyhow::Context;
@@ -52,10 +54,14 @@ pub struct SurfacePresenter {
     /// Cached present bind groups indexed by screen ring slot so steady-state frames skip allocation.
     present_groups:
         [Option<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>; PRESENT_GROUP_SLOTS],
+    /// Acquired swapchain texture currently bound directly by [`crate::executor::UnityRenderer`]
+    /// between [`Self::begin_direct_frame`] and [`Self::present_direct_frame`].
+    active_direct_surface: Option<wgpu::SurfaceTexture>,
 }
 
 impl Drop for SurfacePresenter {
     fn drop(&mut self) {
+        self.active_direct_surface = None;
         #[cfg(all(feature = "desktop", target_os = "macos"))]
         crate::metal_pso_cache::flush_device(&self.device);
         crate::gles_program_cache::flush_device(&self.device);
@@ -123,6 +129,7 @@ impl SurfacePresenter {
             params: [None, None],
             params_bits: [None, None],
             present_groups: [const { None }; PRESENT_GROUP_SLOTS],
+            active_direct_surface: None,
         })
     }
 
@@ -175,6 +182,7 @@ impl SurfacePresenter {
     /// Releases the platform swapchain surface (e.g. Android `onPause` / surface destruction)
     /// while preserving the `wgpu::Device`, `wgpu::Queue`, and cached present pipelines.
     pub fn suspend_surface(&mut self) {
+        self.active_direct_surface = None;
         self.surface = None;
         self.surface_dirty = false;
         self.srgb_reconfigure_attempted_for = None;
@@ -188,6 +196,7 @@ impl SurfacePresenter {
         surface: wgpu::Surface<'static>,
         physical_size: (u32, u32),
     ) -> anyhow::Result<()> {
+        self.active_direct_surface = None;
         let (config, view_format, overlay_format) = configure_surface(
             &self.adapter,
             &self.device,
@@ -206,6 +215,121 @@ impl SurfacePresenter {
         Ok(())
     }
 
+    /// One-shot swapchain format match on GLES so Gamma (`Rgba8Unorm`) and Linear
+    /// (`Rgba8UnormSrgb`) frames match the EGL surface's sRGB-ness when the driver supports it.
+    fn match_gles_srgb_surface_format(&mut self, want_srgb: bool) {
+        if !self.is_gles
+            || want_srgb == self.config.format.is_srgb()
+            || self.srgb_reconfigure_attempted_for == Some(want_srgb)
+        {
+            return;
+        }
+        let Some(surface) = &self.surface else {
+            return;
+        };
+        self.srgb_reconfigure_attempted_for = Some(want_srgb);
+        let caps = surface.get_capabilities(&self.adapter);
+        if let Ok(matching) = select_surface_format_for_color_space(&caps.formats, want_srgb)
+            && matching.is_srgb() == want_srgb
+        {
+            let (view_format, overlay_format) =
+                surface_views(matching, self.adapter.get_downlevel_capabilities().flags);
+            let view_formats = [view_format, overlay_format]
+                .into_iter()
+                .filter(|f| *f != matching)
+                .collect();
+            self.prefer_srgb = want_srgb;
+            self.config.format = matching;
+            self.config.view_formats = view_formats;
+            self.view_format = view_format;
+            self.overlay_format = overlay_format;
+            self.present_groups = [const { None }; PRESENT_GROUP_SLOTS];
+            surface.configure(&self.device, &self.config);
+            self.surface_dirty = false;
+        }
+    }
+
+    /// Returns `true` while a direct-to-swapchain `SurfaceTexture` is acquired for the in-flight
+    /// frame execution.
+    pub fn has_active_direct_frame(&self) -> bool {
+        self.active_direct_surface.is_some()
+    }
+
+    /// Discards any acquired direct-to-swapchain `SurfaceTexture` without presenting it (for
+    /// aborted batches, resize races, or surface lifecycle transitions).
+    pub fn discard_direct_frame(&mut self) {
+        self.active_direct_surface = None;
+    }
+
+    /// Acquires the swapchain `SurfaceTexture` up front so [`crate::executor::UnityRenderer`] can
+    /// render directly into it without allocating/writing an offscreen `ScreenTarget::texture` or
+    /// running a full-screen post-render blit pass.
+    ///
+    /// Returns `None` whenever any format, size, sRGB, alpha, or acquisition invariant does not
+    /// hold, allowing the caller to fall back seamlessly to the offscreen + present blit path.
+    pub fn begin_direct_frame(
+        &mut self,
+        plan: DirectSwapchainPlan,
+        is_embedded_gles: bool,
+        opaque_alpha: bool,
+    ) -> Option<DirectSwapchainTarget> {
+        self.active_direct_surface = None;
+        if self.surface.is_none() {
+            return None;
+        }
+        if self.surface_dirty {
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.device, &self.config);
+            }
+            self.surface_dirty = false;
+        }
+        let want_srgb = plan.expected_format.is_srgb();
+        self.match_gles_srgb_surface_format(want_srgb);
+
+        if !can_direct_render_to_swapchain(
+            (self.config.width, self.config.height),
+            plan.size,
+            self.config.format,
+            &self.config.view_formats,
+            plan.expected_format,
+            self.is_gles,
+            is_embedded_gles,
+            opaque_alpha,
+        ) {
+            return None;
+        }
+
+        let surface_texture = self.acquire_surface_texture()?;
+        let tex_size = surface_texture.texture.size();
+        if (tex_size.width, tex_size.height) != plan.size {
+            drop(surface_texture);
+            return None;
+        }
+        let view = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor {
+                format: Some(plan.expected_format),
+                ..Default::default()
+            });
+        self.active_direct_surface = Some(surface_texture);
+        Some(DirectSwapchainTarget {
+            view,
+            format: plan.expected_format,
+            size: plan.size,
+        })
+    }
+
+    /// Presents the swapchain `SurfaceTexture` acquired by [`Self::begin_direct_frame`] with zero
+    /// intermediate offscreen blit pass. Returns `true` when a frame was presented.
+    pub fn present_direct_frame(&mut self, frame_number: u64) -> bool {
+        let Some(surface_texture) = self.active_direct_surface.take() else {
+            return false;
+        };
+        self.queue.present(surface_texture);
+        self.last_presented_frame = Some(frame_number);
+        true
+    }
+
     /// Presents `frame` without requiring a swapchain `wgpu::Texture` callback.
     ///
     /// On EGL/GLES surfaces, when `frame` fills the entire window (`!frame.fixed_game_view`) and
@@ -214,6 +338,7 @@ impl SurfacePresenter {
     /// avoiding the intermediate swapchain renderbuffer, full-screen blit shader pass, and extra
     /// `pbuffer` context switch. Falls back seamlessly to [`Self::present_frame`] otherwise.
     pub fn present_frame_direct(&mut self, frame: Option<&Presented>) -> bool {
+        self.active_direct_surface = None;
         if self.surface.is_none() {
             return false;
         }
@@ -226,44 +351,22 @@ impl SurfacePresenter {
         if self.is_gles
             && let Some(frame) = frame
             && !frame.fixed_game_view
-            && let Some(surface) = &self.surface
         {
             // Match the EGL swapchain format's sRGB-ness to the rendered screen target (Gamma =
             // `Rgba8Unorm`, Linear = `Rgba8UnormSrgb`) so GLES 3.0 `glBlitFramebuffer` preserves
             // exact display bytes without triggering `DirectPresentResult::Fallback`.
             let frame_is_srgb = frame.color.texture().format().is_srgb();
-            if frame_is_srgb != self.config.format.is_srgb()
-                && self.srgb_reconfigure_attempted_for != Some(frame_is_srgb)
-            {
-                self.srgb_reconfigure_attempted_for = Some(frame_is_srgb);
-                let caps = surface.get_capabilities(&self.adapter);
-                if let Ok(matching) =
-                    select_surface_format_for_color_space(&caps.formats, frame_is_srgb)
-                    && matching.is_srgb() == frame_is_srgb
-                {
-                    let (view_format, overlay_format) =
-                        surface_views(matching, self.adapter.get_downlevel_capabilities().flags);
-                    let view_formats = [view_format, overlay_format]
-                        .into_iter()
-                        .filter(|f| *f != matching)
-                        .collect();
-                    self.prefer_srgb = frame_is_srgb;
-                    self.config.format = matching;
-                    self.config.view_formats = view_formats;
-                    self.view_format = view_format;
-                    self.overlay_format = overlay_format;
-                    self.present_groups = [const { None }; PRESENT_GROUP_SLOTS];
-                    surface.configure(&self.device, &self.config);
-                }
-            }
+            self.match_gles_srgb_surface_format(frame_is_srgb);
             // Skip `present_gles_texture` when the surface cannot match `frame`'s sRGB-ness after
             // the one-shot reconfigure check; calling it would fall back every frame while still
             // invalidating the GLES shadow state cache via `dev.on_present()`.
-            if can_direct_present_gles_srgb(
-                cfg!(target_os = "android"),
-                frame_is_srgb,
-                self.config.format.is_srgb(),
-            ) {
+            if let Some(surface) = &self.surface
+                && can_direct_present_gles_srgb(
+                    cfg!(target_os = "android"),
+                    frame_is_srgb,
+                    self.config.format.is_srgb(),
+                )
+            {
                 match self.device.present_gles_texture(
                     surface,
                     frame.color.texture(),
@@ -306,6 +409,7 @@ impl SurfacePresenter {
         frame: Option<&Presented>,
         on_before_present: impl FnOnce(&wgpu::Texture),
     ) -> bool {
+        self.active_direct_surface = None;
         if self.surface.is_none() {
             return false;
         }
@@ -496,6 +600,45 @@ pub fn select_surface_format(
     formats: &[wgpu::TextureFormat],
 ) -> anyhow::Result<wgpu::TextureFormat> {
     select_surface_format_for_color_space(formats, true)
+}
+
+/// Returns whether direct-to-swapchain rendering preserves exact display bytes and orientation
+/// for the given swapchain configuration and planned screen target.
+///
+/// Requires:
+/// - Opaque presentation surface (`opaque_alpha == true`) so clear/draw alpha < 1 never makes a
+///   composited desktop window translucent.
+/// - Exact 1:1 dimensions (`surface_size == screen_size`, no scaling/letterboxing).
+/// - On GLES: `surface_format == expected_format` and sRGB parity matching
+///   [`can_direct_present_gles_srgb`] so `glBlitFramebuffer` from the swapchain renderbuffer to
+///   FBO 0 performs no unwanted sRGB conversion.
+/// - On Vulkan/Metal: `surface_format == expected_format` or `expected_format` is listed in the
+///   configured `surface_view_formats` (allowing both Gamma non-sRGB and Linear sRGB views over
+///   a matching RGBA/BGRA swapchain without R/B channel swaps or double gamma).
+#[allow(clippy::too_many_arguments)]
+pub fn can_direct_render_to_swapchain(
+    surface_size: (u32, u32),
+    screen_size: (u32, u32),
+    surface_format: wgpu::TextureFormat,
+    surface_view_formats: &[wgpu::TextureFormat],
+    expected_format: wgpu::TextureFormat,
+    is_gles: bool,
+    is_embedded_gles: bool,
+    opaque_alpha: bool,
+) -> bool {
+    if !opaque_alpha || surface_size != screen_size {
+        return false;
+    }
+    if is_gles {
+        surface_format == expected_format
+            && can_direct_present_gles_srgb(
+                is_embedded_gles,
+                expected_format.is_srgb(),
+                surface_format.is_srgb(),
+            )
+    } else {
+        surface_format == expected_format || surface_view_formats.contains(&expected_format)
+    }
 }
 
 /// Returns whether `present_gles_texture` can preserve exact display bytes without falling back
@@ -807,6 +950,108 @@ mod tests {
         assert!(can_direct_present_gles_srgb(false, true, true));
         assert!(can_direct_present_gles_srgb(false, false, true));
         assert!(!can_direct_present_gles_srgb(false, true, false));
+    }
+
+    #[test]
+    fn direct_render_to_swapchain_gate_checks_format_srgb_size_and_alpha() {
+        use wgpu::TextureFormat;
+
+        // Android GLES Gamma (exact Rgba8Unorm match, 1:1 size, opaque).
+        assert!(can_direct_render_to_swapchain(
+            (1080, 2400),
+            (1080, 2400),
+            TextureFormat::Rgba8Unorm,
+            &[],
+            TextureFormat::Rgba8Unorm,
+            true,
+            true,
+            true,
+        ));
+        // Android GLES Linear (exact Rgba8UnormSrgb match, 1:1 size, opaque).
+        assert!(can_direct_render_to_swapchain(
+            (1080, 2400),
+            (1080, 2400),
+            TextureFormat::Rgba8UnormSrgb,
+            &[],
+            TextureFormat::Rgba8UnormSrgb,
+            true,
+            true,
+            true,
+        ));
+        // Android GLES Linear on driver without EGL sRGB surface: MUST fall back.
+        assert!(!can_direct_render_to_swapchain(
+            (1080, 2400),
+            (1080, 2400),
+            TextureFormat::Rgba8Unorm,
+            &[],
+            TextureFormat::Rgba8UnormSrgb,
+            true,
+            true,
+            true,
+        ));
+        // Android GLES Gamma on sRGB surface: MUST fall back.
+        assert!(!can_direct_render_to_swapchain(
+            (1080, 2400),
+            (1080, 2400),
+            TextureFormat::Rgba8UnormSrgb,
+            &[],
+            TextureFormat::Rgba8Unorm,
+            true,
+            true,
+            true,
+        ));
+        // Vulkan Gamma & Linear with SURFACE_VIEW_FORMATS: both accepted over matching RGBA.
+        assert!(can_direct_render_to_swapchain(
+            (1080, 2400),
+            (1080, 2400),
+            TextureFormat::Rgba8Unorm,
+            &[TextureFormat::Rgba8UnormSrgb],
+            TextureFormat::Rgba8Unorm,
+            false,
+            false,
+            true,
+        ));
+        assert!(can_direct_render_to_swapchain(
+            (1080, 2400),
+            (1080, 2400),
+            TextureFormat::Rgba8Unorm,
+            &[TextureFormat::Rgba8UnormSrgb],
+            TextureFormat::Rgba8UnormSrgb,
+            false,
+            false,
+            true,
+        ));
+        // Controls: BGRA vs RGBA mismatch, size mismatch, or non-opaque window MUST fall back.
+        assert!(!can_direct_render_to_swapchain(
+            (1080, 2400),
+            (1080, 2400),
+            TextureFormat::Bgra8Unorm,
+            &[TextureFormat::Bgra8UnormSrgb],
+            TextureFormat::Rgba8Unorm,
+            false,
+            false,
+            true,
+        ));
+        assert!(!can_direct_render_to_swapchain(
+            (1080, 2400),
+            (540, 1200),
+            TextureFormat::Rgba8Unorm,
+            &[],
+            TextureFormat::Rgba8Unorm,
+            true,
+            true,
+            true,
+        ));
+        assert!(!can_direct_render_to_swapchain(
+            (1080, 2400),
+            (1080, 2400),
+            TextureFormat::Rgba8Unorm,
+            &[],
+            TextureFormat::Rgba8Unorm,
+            true,
+            true,
+            false,
+        ));
     }
 
     #[test]

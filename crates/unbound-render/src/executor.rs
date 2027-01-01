@@ -124,6 +124,31 @@ fn random_write_target_register(name: &str) -> Option<usize> {
     (r < RANDOM_WRITE_TARGET_NAMES.len()).then_some(r)
 }
 
+/// Target color-space parameters required for direct-to-swapchain rendering of a command batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectSwapchainPlan {
+    pub size: (u32, u32),
+    pub color_space: i32,
+    pub expected_format: wgpu::TextureFormat,
+}
+
+/// Acquired swapchain color target bound transiently for one direct-to-swapchain frame.
+pub struct DirectSwapchainTarget {
+    pub view: wgpu::TextureView,
+    pub format: wgpu::TextureFormat,
+    pub size: (u32, u32),
+}
+
+/// Shared depth/stencil buffer backing the screen target across both offscreen and
+/// direct-to-swapchain frames so direct frames never allocate unused 4x offscreen color targets.
+pub(super) struct ScreenDepth {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) depth: wgpu::TextureView,
+    pub(super) depth_texture: wgpu::Texture,
+    pub(super) depth_sample: wgpu::TextureView,
+}
+
 /// The latest complete frame, for the window.
 #[derive(Clone)]
 pub struct Presented {
@@ -914,6 +939,20 @@ struct ShaderAndBindingCache {
 struct RenderTargetState {
     /// The screen's ring of targets and the one this frame draws into.
     screens: [Option<ScreenTarget>; 4],
+    /// Shared screen depth buffer reused by both `screens` and `direct_swapchain`.
+    screen_depth: Option<ScreenDepth>,
+    /// Transient swapchain target bound for a single eligible frame when rendering directly to
+    /// the swapchain without an intermediate offscreen `ScreenTarget::texture`.
+    direct_swapchain: Option<DirectSwapchainTarget>,
+    /// True when the most recently completed screen frame rendered directly to the swapchain.
+    last_screen_was_direct_swapchain: bool,
+    /// Set once any screen (`texture == 0`) readback is requested, forcing subsequent frames onto
+    /// the offscreen `ScreenTarget::texture` ring so `ReadPixels`/`ScreenCapture` stays exact.
+    screen_readback_seen: bool,
+    /// Ensures the one-shot warning when a readback races an already-direct frame logs at most once.
+    direct_swapchain_readback_warned: bool,
+    /// Set if any shader drawn onto the screen ever used framebuffer fetch (`Metal`).
+    framebuffer_fetch_seen: bool,
     screen_slot: usize,
     prev_screen_slot: Option<usize>,
     last_scene_slot: Option<usize>,

@@ -1094,6 +1094,9 @@ pub(super) struct GpuMaterial {
     pub(super) declares_main_tex: bool,
     /// Whether `resolved.material` contains any `PropertyValue::Buffer` entry.
     pub(super) has_buffer_props: bool,
+    /// Whether any pass of `resolved` performs a `GrabPass` (requires a copyable offscreen screen
+    /// texture rather than direct-to-swapchain rendering).
+    pub(super) has_grab_pass: bool,
     /// Cached `resolved.all` pass indices matching `UnityRenderer::pass_tags` at `pass_tags_id`.
     pub(super) tagged_passes: Option<(u32, Vec<usize>)>,
     /// Interned `pass_tags_id` values confirmed to match zero passes on this material so
@@ -1148,12 +1151,23 @@ impl GpuMaterial {
             .properties
             .iter()
             .any(|(_, v)| matches!(v, owned::PropertyValue::Buffer(_)));
+        let has_grab_pass = resolved.passes.iter().any(|p| p.grab.is_some())
+            || resolved
+                .all
+                .iter()
+                .any(|p| p.as_ref().is_ok_and(|p| p.grab.is_some()))
+            || resolved.explicit_all.as_ref().is_some_and(|(_, passes)| {
+                passes
+                    .iter()
+                    .any(|p| p.as_ref().is_ok_and(|p| p.grab.is_some()))
+            });
         Self {
             resolved: Arc::new(resolved),
             main_tex_handle,
             main_tex_default,
             declares_main_tex,
             has_buffer_props,
+            has_grab_pass,
             tagged_passes: None,
             empty_tagged_passes: Vec::new(),
             texture_plans: Default::default(),

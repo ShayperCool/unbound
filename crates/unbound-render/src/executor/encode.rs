@@ -2985,7 +2985,17 @@ impl UnityRenderer {
                 })
         };
         let source = if texture == 0 {
+            self.targets.screen_readback_seen = true;
             if self.targets.screen_touched {
+                if self.targets.last_screen_was_direct_swapchain {
+                    if !self.targets.direct_swapchain_readback_warned {
+                        self.targets.direct_swapchain_readback_warned = true;
+                        tracing::warn!(
+                            "screen readback requested after a direct-to-swapchain frame; switching subsequent frames to offscreen screen target"
+                        );
+                    }
+                    return TextureReadPlan::Immediate(None);
+                }
                 let Some(screen) = self.targets.screens[self.targets.screen_slot].as_ref() else {
                     return TextureReadPlan::Immediate(None);
                 };

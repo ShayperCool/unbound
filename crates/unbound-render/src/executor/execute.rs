@@ -2494,6 +2494,13 @@ impl UnityRenderer {
                 completed.fetch_max(frame, std::sync::atomic::Ordering::AcqRel);
             });
         }
+        let used_direct_swapchain = self.targets.direct_swapchain.take().is_some();
+        if used_direct_swapchain && self.state.target.as_ref().is_some_and(|t| t.screen) {
+            // Release any `wgpu::TextureView` referencing the acquired `SurfaceTexture` before
+            // the presenter calls `queue.present(surface_texture)`.
+            self.state.target = None;
+            self.targets.target_generation = self.targets.target_generation.wrapping_add(1).max(1);
+        }
         if let Some(t0) = perf_exec_t0 {
             self.frame.perf.exec_us += t0.elapsed().as_micros() as u64;
         }
@@ -2511,59 +2518,63 @@ impl UnityRenderer {
             if let Some(cache) = self.gpu.pipeline_cache.as_ref() {
                 cache.maybe_periodic_flush();
             }
-            let slot = self.targets.screen_slot;
-            let space = self.targets.color_space;
-            let screen = self.ensure_screen(slot).view(space).0.clone();
+            self.targets.last_screen_was_direct_swapchain = used_direct_swapchain;
             self.frame.frame_stats.render_thread_ms =
                 self.frame.frame_started.elapsed().as_secs_f32() * 1000.0;
-            let entry = Presented {
-                color: screen,
-                size: self.targets.screen_size,
-                fixed_game_view: self.frame.fixed_game_view,
-                color_space: self.targets.color_space,
-                top_down: self.gpu.conventions.top_down(true),
-                frame: self.frame.frame_number,
-                is_scene_view: self.frame.frame_is_scene_view,
-                stats: self.frame.frame_stats,
-                slot,
-            };
-            if self.frame.frame_is_scene_view {
-                self.targets.last_scene_slot = Some(slot);
-                if let Some(scene_slot) = self.frame.presented_scene.as_ref() {
-                    *scene_slot.lock().unwrap() = Some(entry.clone());
+            if !used_direct_swapchain {
+                let slot = self.targets.screen_slot;
+                let space = self.targets.color_space;
+                let screen = self.ensure_screen(slot).view(space).0.clone();
+                let entry = Presented {
+                    color: screen,
+                    size: self.targets.screen_size,
+                    fixed_game_view: self.frame.fixed_game_view,
+                    color_space: self.targets.color_space,
+                    top_down: self.gpu.conventions.top_down(true),
+                    frame: self.frame.frame_number,
+                    is_scene_view: self.frame.frame_is_scene_view,
+                    stats: self.frame.frame_stats,
+                    slot,
+                };
+                if self.frame.frame_is_scene_view {
+                    self.targets.last_scene_slot = Some(slot);
+                    if let Some(scene_slot) = self.frame.presented_scene.as_ref() {
+                        *scene_slot.lock().unwrap() = Some(entry.clone());
+                    }
+                } else {
+                    self.targets.last_game_slot = Some(slot);
+                    if let Some(game_slot) = self.frame.presented_game.as_ref() {
+                        *game_slot.lock().unwrap() = Some(entry.clone());
+                    }
                 }
-            } else {
-                self.targets.last_game_slot = Some(slot);
-                if let Some(game_slot) = self.frame.presented_game.as_ref() {
-                    *game_slot.lock().unwrap() = Some(entry.clone());
-                }
-            }
-            if self.frame.frame_debug_active {
-                let mut total_tris = 0u64;
-                let mut total_verts = 0u64;
-                for ev in &self.frame.frame_debug_events {
-                    total_tris = total_tris.saturating_add(ev.triangle_count);
-                    total_verts = total_verts.saturating_add(
-                        u64::from(ev.vertex_count).saturating_mul(u64::from(ev.instances.max(1))),
+                if self.frame.frame_debug_active {
+                    let mut total_tris = 0u64;
+                    let mut total_verts = 0u64;
+                    for ev in &self.frame.frame_debug_events {
+                        total_tris = total_tris.saturating_add(ev.triangle_count);
+                        total_verts = total_verts.saturating_add(
+                            u64::from(ev.vertex_count)
+                                .saturating_mul(u64::from(ev.instances.max(1))),
+                        );
+                    }
+                    crate::frame_debugger::publish_snapshot(
+                        crate::frame_debugger::FrameDebuggerSnapshot {
+                            frame_number: self.frame.frame_number,
+                            is_scene_view: self.frame.frame_is_scene_view,
+                            target_width: self.targets.screen_size.0,
+                            target_height: self.targets.screen_size.1,
+                            total_draws: self.frame.frame_debug_draw_cursor,
+                            executed_draws: self.frame.frame_debug_executed_draws,
+                            set_pass_calls: self.frame.frame_stats.set_pass_calls,
+                            total_triangles: total_tris,
+                            total_vertices: total_verts,
+                            passes: self.frame.frame_debug_passes.clone(),
+                            events: self.frame.frame_debug_events.clone(),
+                        },
                     );
                 }
-                crate::frame_debugger::publish_snapshot(
-                    crate::frame_debugger::FrameDebuggerSnapshot {
-                        frame_number: self.frame.frame_number,
-                        is_scene_view: self.frame.frame_is_scene_view,
-                        target_width: self.targets.screen_size.0,
-                        target_height: self.targets.screen_size.1,
-                        total_draws: self.frame.frame_debug_draw_cursor,
-                        executed_draws: self.frame.frame_debug_executed_draws,
-                        set_pass_calls: self.frame.frame_stats.set_pass_calls,
-                        total_triangles: total_tris,
-                        total_vertices: total_verts,
-                        passes: self.frame.frame_debug_passes.clone(),
-                        events: self.frame.frame_debug_events.clone(),
-                    },
-                );
+                *self.frame.presented.lock().unwrap() = Some(entry);
             }
-            *self.frame.presented.lock().unwrap() = Some(entry);
             if perf_enabled {
                 let p = &mut self.frame.perf;
                 p.frames += 1;
