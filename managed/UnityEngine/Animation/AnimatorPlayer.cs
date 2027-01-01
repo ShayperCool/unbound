@@ -885,30 +885,49 @@ namespace Unbound.Runtime
                 return;
             }
 
-            // Interruptions: Any State transitions, then the transitions the interruption source allows.
+            // Unity 6000.0 Manual ("Transition interruption" -> Interruption Source / Ordered Interruption)
+            // and 6000.0.71f1 captures: CrossFade (active == null) and InterruptionSource.None (0) cannot
+            // be interrupted, including by AnyState transitions. Otherwise the interruption queue is
+            // [AnyState] -> [Source/Destination per InterruptionSource], and OrderedInterruption stops
+            // scanning upon reaching the active transition.
             var active = layer.Transition.Def;
+            if (active == null || active.InterruptionSource == 0) return;
+
             var next = layer.Next;
-            TransitionDef interrupt = FindTransition(layer, current, layer.Def.AnyState, active, next);
+            bool ordered = active.OrderedInterruption;
+            TransitionDef interrupt = FindTransition(layer, current, layer.Def.AnyState, active, next, stopAtExclude: ordered);
             StateRun from = current;
-            if (interrupt == null && active != null)
+            if (interrupt == null && !(ordered && active.IsAnyState))
             {
                 switch (active.InterruptionSource)
                 {
                     case 1: // Source
-                        interrupt = SourceInterrupt(layer, current, active);
+                        interrupt = FindTransition(layer, current, current.Def.Transitions, active, stopAtExclude: ordered);
                         break;
                     case 2: // Destination
-                        interrupt = FindTransition(layer, next, next.Def.Transitions, active);
+                        if (next != null)
+                            interrupt = FindTransition(layer, next, next.Def.Transitions, active, stopAtExclude: ordered);
                         from = next;
                         break;
                     case 3: // Source then destination
-                        interrupt = SourceInterrupt(layer, current, active);
-                        if (interrupt == null) { interrupt = FindTransition(layer, next, next.Def.Transitions, active); from = next; }
+                        interrupt = FindTransition(layer, current, current.Def.Transitions, active, stopAtExclude: ordered);
+                        // For a non-AnyState active transition, active lives in current.Def.Transitions,
+                        // so OrderedInterruption stops scanning before destination transitions.
+                        if (interrupt == null && !ordered && next != null)
+                        {
+                            interrupt = FindTransition(layer, next, next.Def.Transitions, active, stopAtExclude: ordered);
+                            from = next;
+                        }
                         break;
                     case 4: // Destination then source
-                        interrupt = FindTransition(layer, next, next.Def.Transitions, active);
+                        if (next != null)
+                            interrupt = FindTransition(layer, next, next.Def.Transitions, active, stopAtExclude: ordered);
                         from = next;
-                        if (interrupt == null) { interrupt = SourceInterrupt(layer, current, active); from = current; }
+                        if (interrupt == null)
+                        {
+                            interrupt = FindTransition(layer, current, current.Def.Transitions, active, stopAtExclude: ordered);
+                            from = current;
+                        }
                         break;
                 }
             }
@@ -930,28 +949,17 @@ namespace Unbound.Runtime
             StartTransition(layer, interrupt, layer.Current, dt);
         }
 
-        TransitionDef SourceInterrupt(LayerRun layer, StateRun current, TransitionDef active)
-        {
-            var list = current.Def.Transitions;
-            foreach (var t in list)
-            {
-                if (t == active) break;
-                if (!active.OrderedInterruption || t.Index < active.Index)
-                    if (Check(t, current)) return t;
-            }
-            if (!active.OrderedInterruption)
-                foreach (var t in list)
-                    if (t != active && t.Index > active.Index && Check(t, current)) return t;
-            return null;
-        }
-
-        TransitionDef FindTransition(LayerRun layer, StateRun run, IReadOnlyList<TransitionDef> list, TransitionDef exclude, StateRun alsoCurrent = null)
+        TransitionDef FindTransition(LayerRun layer, StateRun run, IReadOnlyList<TransitionDef> list, TransitionDef exclude, StateRun alsoCurrent = null, bool stopAtExclude = false)
         {
             if (run == null) return null;
             for (int i = 0; i < list.Count; i++)
             {
                 var t = list[i];
-                if (t == exclude) continue;
+                if (t == exclude)
+                {
+                    if (stopAtExclude) break;
+                    continue;
+                }
                 if (t.IsAnyState && !t.CanTransitionToSelf && t.DstState != null &&
                     (t.DstState == run.Def || (alsoCurrent != null && t.DstState == alsoCurrent.Def)))
                     continue;
@@ -991,9 +999,11 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The normalized time of the exit time crossed this update, NaN when none is (see
-        /// <see cref="ExitTimeReached"/>). Decreasing normalizedTime (negative speedParameter)
-        /// matches Unity 6000.0.71f1: one-shot above 1; at 0 crosses every integer (ceil(to));
-        /// in (0, 1] crosses trunc(to) + exitTime when in [to, from).</summary>
+        /// <see cref="ExitTimeReached"/>). Negative exit times clamp to 0 (measured on Unity
+        /// 6000.0.71f1: they recur at whole-cycle boundaries 1.0, 2.0, ... rather than 1 + exitTime).
+        /// Decreasing normalizedTime (negative speedParameter) matches Unity 6000.0.71f1: one-shot
+        /// above 1; at 0 crosses every integer (ceil(to)); in (0, 1] crosses trunc(to) + exitTime
+        /// when in [to, from).</summary>
         static double ExitCrossing(StateRun run, float exitTime)
         {
             double from = run.Previous, to = run.Normalized;
