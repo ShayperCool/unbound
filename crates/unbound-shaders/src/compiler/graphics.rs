@@ -171,13 +171,13 @@ impl ShaderCompiler {
                 .and_then(precache::read_json::<precache::CachedGraphicsIndex>)
                 .filter(|idx| {
                     (uav_formats.is_empty() || !idx.has_rw_texture)
-                        && self.file_hashes.deps_valid(&idx.deps)
+                        && self.cached_deps_valid(&program.file, &idx.deps)
                 })
                 .or_else(|| {
                     uav_pre_path
                         .as_deref()
                         .and_then(precache::read_json::<precache::CachedGraphicsIndex>)
-                        .filter(|idx| self.file_hashes.deps_valid(&idx.deps))
+                        .filter(|idx| self.cached_deps_valid(&program.file, &idx.deps))
                 });
             if let Some(index) = hit
                 && let Some(mut compiled) = precache::read_json::<Compiled>(

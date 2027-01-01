@@ -116,7 +116,7 @@ impl ShaderCompiler {
         if let Some(path) = &pre_path
             && let Some(cached) =
                 crate::precache::read_json::<crate::precache::CachedComputePragmas>(path)
-            && self.file_hashes.deps_valid(&cached.deps)
+            && self.cached_deps_valid(&program.file, &cached.deps)
         {
             let entry = (cached.pragmas, cached.deps);
             self.shared
@@ -180,7 +180,7 @@ impl ShaderCompiler {
         if let Some(path) = &pre_path
             && let Some(cached) =
                 crate::precache::read_json::<crate::precache::CachedComputeKeywords>(path)
-            && self.file_hashes.deps_valid(&cached.deps)
+            && self.cached_deps_valid(&program.file, &cached.deps)
         {
             let entry = (cached.keywords, cached.deps);
             self.compute_keywords.insert(program.clone(), entry.clone());
@@ -258,7 +258,7 @@ impl ShaderCompiler {
             let pre_path = dir.join(format!("ck-{pre_key}.json"));
             if let Some(index) =
                 crate::precache::read_json::<crate::precache::CachedComputeIndex>(&pre_path)
-                && self.file_hashes.deps_valid(&index.deps)
+                && self.cached_deps_valid(&program.file, &index.deps)
             {
                 let mut merged = crate::precache::DepRecorder::default();
                 merged.merge(&pragma_deps);
@@ -315,7 +315,7 @@ impl ShaderCompiler {
         if let (Some(dir), Some(path)) = (&cache_dir, &pre_path)
             && let Some(index) =
                 crate::precache::read_json::<crate::precache::CachedComputeIndex>(path)
-            && self.file_hashes.deps_valid(&index.deps)
+            && self.cached_deps_valid(&program.file, &index.deps)
             && let Some(mut compiled) = crate::precache::read_json::<CompiledKernel>(
                 &dir.join(format!("k-{}.json", index.compiled_hash)),
             )

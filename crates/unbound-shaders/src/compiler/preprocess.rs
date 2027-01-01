@@ -363,7 +363,10 @@ impl ShaderCompiler {
         let include_cache = self.shared.includes();
         let root = program.file.parent();
         let replay = defines.iter().any(|(k, _)| k == MESH_INSTANCE_REPLAY);
-        let tracked = std::cell::RefCell::new(deps);
+        let mut local = precache::DepRecorder::default();
+        let tracked = std::cell::RefCell::new(
+            deps.or_else(|| self.live_includes.as_ref().map(|_| &mut local)),
+        );
         let resolve = |dir: Option<&Path>, name: &str| {
             let (path, parsed) = {
                 let mut guard = tracked.borrow_mut();
@@ -447,7 +450,10 @@ impl ShaderCompiler {
             use std::fmt::Write as _;
             for kw in dynamic_branch_keywords {
                 if is_valid_hlsl_ident(kw) {
-                    let _ = writeln!(source, "#ifndef {kw}\nstatic const bool {kw} = false;\n#endif");
+                    let _ = writeln!(
+                        source,
+                        "#ifndef {kw}\nstatic const bool {kw} = false;\n#endif"
+                    );
                 }
             }
         }
@@ -455,9 +461,18 @@ impl ShaderCompiler {
         // Strip any leading UTF-8 BOM from the program source so a directive on line 1 (such as
         // `#pragma kernel` or `#include`) is never glued to a leading `\u{FEFF}` after the preamble.
         source.push_str(program.source.trim_start_matches('\u{feff}'));
-        let mut out = pp
-            .run(&source, Some(&program.file))
-            .with_context(|| format!("preprocessing {}", program.file.display()))?;
+        let recording = self.live_includes.as_ref().map(|index| index.recording());
+        let result = pp.run(&source, Some(&program.file));
+        // A failed compile is cached by the renderer too. Remember absent candidates before
+        // propagating the error, so creating or restoring a nested include retries that pass.
+        if let Some(index) = &self.live_includes
+            && let Some(deps) = tracked.into_inner()
+        {
+            index.record_paths(&program.file, deps.paths());
+        }
+        drop(recording);
+        let mut out =
+            result.with_context(|| format!("preprocessing {}", program.file.display()))?;
         // With fetch enabled HLSLSupport renames color semantics: every reader of the text
         // (surface analysis, the compilers) gets them by their usual names.
         if defines.iter().any(|(k, _)| k == FRAMEBUFFER_FETCH_ENABLED) {
@@ -475,11 +490,7 @@ impl ShaderCompiler {
 }
 
 pub(super) fn dynamic_branch_preamble_lines(keywords: &[String]) -> u32 {
-    keywords
-        .iter()
-        .filter(|kw| is_valid_hlsl_ident(kw))
-        .count() as u32
-        * 3
+    keywords.iter().filter(|kw| is_valid_hlsl_ident(kw)).count() as u32 * 3
 }
 
 fn is_valid_hlsl_ident(s: &str) -> bool {

@@ -5,6 +5,9 @@ mod compiler;
 
 pub use compiler::SharedShaderCache;
 
+mod live_includes;
+pub use live_includes::LiveIncludes;
+
 pub struct ShaderCompiler {
     settings: Settings,
     settings_fp: [u8; 16],
@@ -30,6 +33,7 @@ pub struct ShaderCompiler {
         Arc<compute::CompiledKernel>,
     >,
     file_hashes: precache::FileHashCache,
+    live_includes: Option<LiveIncludes>,
     shared: SharedShaderCache,
     /// Number of HLSL preprocessing runs performed by this compiler instance.
     preprocess_runs: std::sync::atomic::AtomicUsize,
@@ -69,11 +73,29 @@ impl ShaderCompiler {
             compute_workgroup_sizes: HashMap::new(),
             compute_memory: HashMap::new(),
             file_hashes: precache::FileHashCache::default(),
+            live_includes: None,
             shared,
             preprocess_runs: std::sync::atomic::AtomicUsize::new(0),
             warned: HashSet::new(),
             claimed: false,
         })
+    }
+
+    /// Attach an owner's reverse include index before the first compile.
+    pub fn with_live_includes(mut self, includes: LiveIncludes) -> Self {
+        self.live_includes = Some(includes);
+        self
+    }
+
+    fn cached_deps_valid(&mut self, file: &Path, deps: &precache::Deps) -> bool {
+        let _recording = self.live_includes.as_ref().map(LiveIncludes::recording);
+        if !self.file_hashes.deps_valid(deps) {
+            return false;
+        }
+        if let Some(index) = &self.live_includes {
+            index.record(file, deps);
+        }
+        true
     }
 
     /// Returns the shared cache backing this compiler.

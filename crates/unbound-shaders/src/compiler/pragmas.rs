@@ -28,6 +28,9 @@ impl ShaderCompiler {
         if self.pragmas.contains_key(&key) {
             return Ok(());
         }
+        if let Some(index) = &self.live_includes {
+            index.program(&program.file, prog_hash);
+        }
         if let Some(shared_pragmas) = self.shared.get_pragmas(self.settings_fp, prog_hash, linear) {
             self.warn_left_out(&program.file, &shared_pragmas.requirements.unknown);
             self.pragmas.insert(key, shared_pragmas);
@@ -39,7 +42,7 @@ impl ShaderCompiler {
         });
         if let Some(path) = &pre_path
             && let Some(cached) = precache::read_json::<precache::CachedPragmas>(path)
-            && self.file_hashes.deps_valid(&cached.deps)
+            && self.cached_deps_valid(&program.file, &cached.deps)
         {
             self.warn_left_out(&program.file, &cached.pragmas.requirements.unknown);
             self.shared
@@ -131,7 +134,7 @@ impl ShaderCompiler {
         });
         if let Some(path) = &pre_path
             && let Some(cached) = precache::read_json::<precache::CachedPragmaLines>(path)
-            && self.file_hashes.deps_valid(&cached.deps)
+            && self.cached_deps_valid(&program.file, &cached.deps)
         {
             let entry = (cached.pragmas, cached.deps);
             self.pragma_lines.insert(prog_hash, entry.clone());

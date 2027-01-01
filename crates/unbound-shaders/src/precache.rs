@@ -104,6 +104,13 @@ impl DepRecorder {
         }
     }
 
+    pub(crate) fn paths(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
+        self.resolved
+            .iter()
+            .map(|(path, (hash, _))| (path.as_path(), Some(hash.as_str())))
+            .chain(self.absent.iter().map(|p| (p.as_path(), None)))
+    }
+
     pub fn into_deps(self) -> Deps {
         Deps {
             files: self
@@ -226,6 +233,10 @@ impl FileHashCache {
     /// Drops all cached file hashes so modified files on disk are re-hashed on next lookup.
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    pub(crate) fn forget(&mut self, path: &Path) {
+        self.entries.remove(path);
     }
 
     pub fn deps_valid(&mut self, deps: &Deps) -> bool {
