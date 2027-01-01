@@ -8272,5 +8272,43 @@ mod tests {
         );
         assert!(weighted_kf.get("inWeight").is_some());
         assert!(weighted_kf.get("outWeight").is_some());
+
+        // Binary SerializedFile round-trip: mixed unweighted + weighted keyframes share a merged
+        // TypeTree while keeping weightedMode=0 on unweighted keys and preserving weights on
+        // weighted keys.
+        let written =
+            write_serialized_file("6000.0.71f1", BUILD_TARGET_ANDROID, &[clip_doc], &[]).unwrap();
+        let decoded = unbound_bundle::serialized::documents(&written.bytes).unwrap();
+        let rt_curves = decoded[0]
+            .body
+            .get("m_FloatCurves")
+            .and_then(Value::as_seq)
+            .unwrap();
+        let rt_unweighted = &rt_curves[0]
+            .get("curve")
+            .and_then(|c| c.get("m_Curve"))
+            .and_then(Value::as_seq)
+            .unwrap()[0];
+        assert_eq!(
+            rt_unweighted.get("weightedMode").and_then(Value::as_i64),
+            Some(0),
+            "merged unweighted keyframe must decode with weightedMode=0"
+        );
+        let rt_weighted = &rt_curves[1]
+            .get("curve")
+            .and_then(|c| c.get("m_Curve"))
+            .and_then(Value::as_seq)
+            .unwrap()[0];
+        assert_eq!(
+            rt_weighted.get("weightedMode").and_then(Value::as_i64),
+            Some(3),
+            "merged weighted keyframe must preserve weightedMode=3"
+        );
+        let rt_out_weight: f32 = rt_weighted
+            .get("outWeight")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        assert!((rt_out_weight - 0.5).abs() <= 1e-5);
     }
 }

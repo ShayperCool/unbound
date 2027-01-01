@@ -438,9 +438,15 @@ fn try_build_compressed_mesh(
             if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
                 return None;
             }
-            let len = (nx * nx + ny * ny + nz * nz).sqrt();
-            let (ux, uy, uz) = if len > 1e-12 {
-                (nx / len, ny / len, nz / len)
+            let len =
+                ((nx as f64) * (nx as f64) + (ny as f64) * (ny as f64) + (nz as f64) * (nz as f64))
+                    .sqrt();
+            let (ux, uy, uz) = if len.is_finite() && len > 1e-12 {
+                (
+                    (nx as f64 / len) as f32,
+                    (ny as f64 / len) as f32,
+                    (nz as f64 / len) as f32,
+                )
             } else {
                 (0.0, 0.0, 1.0)
             };
@@ -463,9 +469,15 @@ fn try_build_compressed_mesh(
             if !tx.is_finite() || !ty.is_finite() || !tz.is_finite() || !tw.is_finite() {
                 return None;
             }
-            let len = (tx * tx + ty * ty + tz * tz).sqrt();
-            let (ux, uy, uz) = if len > 1e-12 {
-                (tx / len, ty / len, tz / len)
+            let len =
+                ((tx as f64) * (tx as f64) + (ty as f64) * (ty as f64) + (tz as f64) * (tz as f64))
+                    .sqrt();
+            let (ux, uy, uz) = if len.is_finite() && len > 1e-12 {
+                (
+                    (tx as f64 / len) as f32,
+                    (ty as f64 / len) as f32,
+                    (tz as f64 / len) as f32,
+                )
             } else {
                 (1.0, 0.0, 0.0)
             };
@@ -1937,12 +1949,12 @@ fn avatar_body(model: &ImportedModel, auto_generate: bool) -> Vec<(&'static str,
     body
 }
 
-fn collapse_exact_constant_curve<const N: usize>(
-    keys: &[Key<N>],
+fn collapse_exact_constant_curve<'a, const N: usize>(
+    keys: &'a [Key<N>],
     slopes: curves::Slopes<N>,
-) -> (Vec<Key<N>>, curves::Slopes<N>) {
+) -> (std::borrow::Cow<'a, [Key<N>]>, curves::Slopes<N>) {
     if keys.len() < 3 || slopes.len() != keys.len() {
-        return (keys.to_vec(), slopes);
+        return (std::borrow::Cow::Borrowed(keys), slopes);
     }
     let first = keys[0].value;
     let zero = [0.0f32; N];
@@ -1952,17 +1964,17 @@ fn collapse_exact_constant_curve<const N: usize>(
             .all(|(in_s, out_s)| *in_s == zero && *out_s == zero);
     if is_exact_constant {
         (
-            vec![
+            std::borrow::Cow::Owned(vec![
                 keys[0],
                 Key {
                     time: keys[keys.len() - 1].time,
                     value: first,
                 },
-            ],
+            ]),
             vec![(zero, zero); 2],
         )
     } else {
-        (keys.to_vec(), slopes)
+        (std::borrow::Cow::Borrowed(keys), slopes)
     }
 }
 
@@ -2143,32 +2155,38 @@ fn clip_document_inner(
             } else {
                 1.0 / 30.0
             };
-            let human_tols = clip.human_key_reduction.map(|err| {
-                let pos_tol = err.clamp(1e-5, 0.005);
-                let rot_tol = (err * 100.0).clamp(0.05, 0.5);
-                (pos_tol, rot_tol)
-            });
+            let human_tols = clip
+                .human_key_reduction
+                .filter(|&err| err.is_finite() && err > 0.0)
+                .map(|err| {
+                    let pos_tol = err.clamp(1e-5, 0.005);
+                    let rot_tol = (err * 100.0).clamp(0.05, 0.5);
+                    (pos_tol, rot_tol)
+                });
 
             for node in &clip.curves {
                 if !clip_keeps_node(clip, mask, &node.path) {
                     continue;
                 }
                 if !node.positions.is_empty() {
+                    let slopes = node.positions_slopes();
                     let (keys, slopes) = if reduce_human_bundle {
                         if let Some((pos_tol, _)) = human_tols {
-                            let smooth_slopes = curves::key_slopes(&node.positions, true);
-                            curves::reduce(
+                            let (rk, rs) = curves::reduce(
                                 &node.positions,
-                                &smooth_slopes,
+                                &slopes,
                                 step,
                                 curves::vector_within(pos_tol),
-                            )
+                            );
+                            (std::borrow::Cow::Owned(rk), rs)
                         } else {
-                            let slopes = node.positions_slopes();
                             collapse_exact_constant_curve(&node.positions, slopes)
                         }
                     } else {
-                        (node.positions.clone(), node.positions_slopes())
+                        (
+                            std::borrow::Cow::Borrowed(node.positions.as_slice()),
+                            slopes,
+                        )
                     };
                     positions.push(curve(&node.path, &keys, slopes, &XYZ, for_bundle));
                 }
@@ -2176,12 +2194,18 @@ fn clip_document_inner(
                     let (keys, slopes) = node.rotation_track(clip.smooth);
                     let (keys, slopes) = if reduce_human_bundle {
                         if let Some((_, rot_tol)) = human_tols {
-                            curves::reduce(&keys, &slopes, step, curves::rotation_within(rot_tol))
+                            let (rk, rs) = curves::reduce(
+                                &keys,
+                                &slopes,
+                                step,
+                                curves::rotation_within(rot_tol),
+                            );
+                            (std::borrow::Cow::Owned(rk), rs)
                         } else {
                             collapse_exact_constant_curve(&keys, slopes)
                         }
                     } else {
-                        (keys, slopes)
+                        (std::borrow::Cow::Borrowed(keys.as_slice()), slopes)
                     };
                     rotations.push(curve(&node.path, &keys, slopes, &XYZW, for_bundle));
                 }
@@ -2189,17 +2213,18 @@ fn clip_document_inner(
                     let slopes = node.scales_slopes(clip.smooth);
                     let (keys, slopes) = if reduce_human_bundle {
                         if let Some((pos_tol, _)) = human_tols {
-                            curves::reduce(
+                            let (rk, rs) = curves::reduce(
                                 &node.scales,
                                 &slopes,
                                 step,
                                 curves::vector_within(pos_tol),
-                            )
+                            );
+                            (std::borrow::Cow::Owned(rk), rs)
                         } else {
                             collapse_exact_constant_curve(&node.scales, slopes)
                         }
                     } else {
-                        (node.scales.clone(), slopes)
+                        (std::borrow::Cow::Borrowed(node.scales.as_slice()), slopes)
                     };
                     scales.push(curve(&node.path, &keys, slopes, &XYZ, for_bundle));
                 }
@@ -2221,12 +2246,18 @@ fn clip_document_inner(
                     let slopes = f.key_slopes();
                     let (keys, slopes) = if reduce_human_bundle {
                         if let Some((pos_tol, _)) = human_tols {
-                            curves::reduce(&f.keys, &slopes, step, curves::float_within(pos_tol))
+                            let (rk, rs) = curves::reduce(
+                                &f.keys,
+                                &slopes,
+                                step,
+                                curves::float_within(pos_tol),
+                            );
+                            (std::borrow::Cow::Owned(rk), rs)
                         } else {
                             collapse_exact_constant_curve(&f.keys, slopes)
                         }
                     } else {
-                        (f.keys.clone(), slopes)
+                        (std::borrow::Cow::Borrowed(f.keys.as_slice()), slopes)
                     };
                     float_curve(
                         curve(&f.path, &keys, slopes, &[""], for_bundle),
@@ -4300,6 +4331,151 @@ mod tests {
             "non-finite vertex data must fall back to uncompressed streams"
         );
         assert!(!res_s_bad.is_empty());
+
+        // Control 3: zero-weight skinned vertex falls back to uncompressed (m_MeshCompression == 0).
+        let mut zero_w_mesh = make_rich_mesh(4300000, "ZeroWeight");
+        zero_w_mesh.bone_weights[2].weights = [0.0; 4];
+        let mut zero_w_settings = ModelSettings::read(&Value::Null);
+        zero_w_settings.mesh_compression = 2;
+        let zero_w_model = unbound_assets::ImportedModel {
+            name: "ZeroWModel".to_string(),
+            settings: zero_w_settings,
+            materials: Vec::new(),
+            meshes: vec![zero_w_mesh],
+            nodes: Vec::new(),
+            clips: Vec::new(),
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+        let mut res_s_zw = Vec::new();
+        let zw_docs = super::documents_for_bundle(
+            guid,
+            "Assets/ZeroW.fbx",
+            &zero_w_model,
+            &db,
+            "CAB-zw.resS",
+            &mut res_s_zw,
+            None,
+        );
+        let zw_doc = zw_docs.iter().find(|d| d.class_id == super::MESH).unwrap();
+        assert_eq!(
+            zw_doc.body.get("m_MeshCompression").and_then(Value::as_i64),
+            Some(0),
+            "zero-weight skinned vertex must fall back to uncompressed streams"
+        );
+        assert!(!res_s_zw.is_empty());
+
+        // Control 4: constant attributes (m_BitSize == 0), all-negative-Z normals
+        // (m_NormalSigns m_BitSize == 0), and HDR (> 1.0) vertex colors round-trip accurately.
+        let mut edge_mesh = make_rich_mesh(4300004, "ConstAndHdr");
+        edge_mesh.positions = vec![[2.5, 2.5, 2.5]; 4];
+        edge_mesh.normals = vec![[0.0, 0.0, -1.0]; 4];
+        edge_mesh.colors = vec![
+            [2.0, 0.5, 0.0, 1.0],
+            [0.0, 3.0, 0.25, 1.0],
+            [1.5, 1.5, 1.5, 1.0],
+            [0.25, 0.0, 2.5, 0.5],
+        ];
+        let mut edge_settings = ModelSettings::read(&Value::Null);
+        edge_settings.mesh_compression = 1;
+        let edge_model = unbound_assets::ImportedModel {
+            name: "EdgeModel".to_string(),
+            settings: edge_settings,
+            materials: Vec::new(),
+            meshes: vec![edge_mesh.clone()],
+            nodes: Vec::new(),
+            clips: Vec::new(),
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+        let mut res_s_edge = Vec::new();
+        let edge_docs = super::documents_for_bundle(
+            guid,
+            "Assets/Edge.fbx",
+            &edge_model,
+            &db,
+            "CAB-edge.resS",
+            &mut res_s_edge,
+            None,
+        );
+        // Control 5: mixed compressed + uncompressed Mesh in the SAME SerializedFile.
+        let mut uncomp_doc = docs_one
+            .iter()
+            .find(|d| d.class_id == super::MESH)
+            .cloned()
+            .unwrap();
+        let mut comp_doc = edge_docs
+            .iter()
+            .find(|d| d.class_id == super::MESH)
+            .cloned()
+            .unwrap();
+        uncomp_doc.file_id = 100;
+        comp_doc.file_id = 101;
+        let mixed_written = write_serialized_file("6000.0.71f1", 13, &[uncomp_doc, comp_doc], &[])
+            .expect("write mixed meshes");
+        let mixed_bundle = unbound_bundle::bundle::Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![
+                unbound_bundle::bundle::BundleFile {
+                    path: "CAB-mixed".to_string(),
+                    flags: unbound_bundle::bundle::NODE_SERIALIZED,
+                    data: mixed_written.bytes,
+                },
+                unbound_bundle::bundle::BundleFile {
+                    path: "CAB-one.resS".to_string(),
+                    flags: 0,
+                    data: res_s_one,
+                },
+            ],
+        };
+        let (packed_mixed, crc_mixed) = mixed_bundle.write_with_compression(2, false).unwrap();
+        let archive_mixed =
+            unbound_assets::bundle::Archive::open_slice(&packed_mixed, crc_mixed).unwrap();
+        let mixed_decoded = archive_mixed.documents("CAB-mixed").unwrap();
+        let dec_uncomp = mixed_decoded.iter().find(|d| d.file_id == 100).unwrap();
+        let dec_comp = mixed_decoded.iter().find(|d| d.file_id == 101).unwrap();
+        let parsed_uncomp = unbound_assets::serialized_mesh::read_mesh(&dec_uncomp.body)
+            .expect("uncompressed mesh in mixed file must stay intact");
+        assert_eq!(parsed_uncomp.positions.len(), 4);
+        assert_eq!(parsed_uncomp.positions[0], [-1.5, 0.25, 2.0]);
+        assert_eq!(parsed_uncomp.indices, vec![0, 1, 2, 0, 2, 3]);
+
+        let parsed_edge = unbound_assets::serialized_mesh::read_mesh(&dec_comp.body)
+            .expect("compressed edge mesh in mixed file");
+        assert_eq!(parsed_edge.positions, vec![[2.5, 2.5, 2.5]; 4]);
+        for n in &parsed_edge.normals {
+            assert!(
+                (n[2] - (-1.0)).abs() <= 1e-3,
+                "all-negative-Z normal must stay -Z (m_BitSize==0 signs), got {n:?}"
+            );
+        }
+        assert!(
+            parsed_edge.colors[1][1] > 2.9,
+            "HDR vertex color (>1.0) must not be clamped to UNorm8, got {:?}",
+            parsed_edge.colors[1]
+        );
     }
 
     #[test]
@@ -4332,7 +4508,7 @@ mod tests {
                 let t = i as f32 / sample_rate;
                 Key {
                     time: t,
-                    value: [(t * std::f32::consts::TAU * 0.5).sin(), 0.0, 0.0],
+                    value: [(t * std::f32::consts::TAU * 0.25).sin(), 0.0, 0.0],
                 }
             })
             .collect();
@@ -4543,18 +4719,20 @@ mod tests {
             );
         }
 
-        // 2. Control: compression Off (`human_key_reduction = None`) collapses ONLY exact
-        // constant curves and preserves all animated keyframes verbatim.
-        let off_doc = build_clip_doc(None);
-        assert_eq!(
-            pos_curve_keys(&off_doc, "Hips/ConstBone").len(),
-            2,
-            "exact constant curve collapses losslessly even when compression is Off"
-        );
-        assert_eq!(
-            pos_curve_keys(&off_doc, "Hips/WaveBone").len(),
-            sample_count,
-            "animated curve preserves all keys when compression is Off (control)"
-        );
+        // 2. Control: compression Off (`human_key_reduction = None`) and `Some(0.0)` collapse
+        // ONLY exact constant curves and preserve all animated keyframes verbatim.
+        for (label, reduction) in [("None", None), ("Some(0.0)", Some(0.0))] {
+            let off_doc = build_clip_doc(reduction);
+            assert_eq!(
+                pos_curve_keys(&off_doc, "Hips/ConstBone").len(),
+                2,
+                "exact constant curve collapses losslessly when reduction is {label}"
+            );
+            assert_eq!(
+                pos_curve_keys(&off_doc, "Hips/WaveBone").len(),
+                sample_count,
+                "animated curve preserves all keys when reduction is {label} (control)"
+            );
+        }
     }
 }
