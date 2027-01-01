@@ -11,6 +11,10 @@ use super::chunked::{
     global_block_cache_budget, global_block_cache_bytes, oversized_lzma_decompress_count,
     set_global_block_cache_budget,
 };
+#[cfg(unix)]
+use super::chunked::{
+    GlobalLzmaSpillCache, create_unlinked_spill_file, global_lzma_spill_cached_bytes,
+};
 use super::layout::{Block, CrcMismatch, Layout, MAX_BUNDLE_INFO_BYTES};
 use super::tests_archive::{archive, pattern};
 use super::{Bundle, BundleFile, NODE_SERIALIZED};
@@ -868,5 +872,106 @@ fn oversized_lzma_block_decompresses_once_across_many_sequential_and_random_read
     }
 
     drop(arch);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn global_lzma_spill_cache_evicts_lru_and_purges_on_archive_drop() {
+    let _lock = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _budget = BudgetGuard::set(512 * 1024);
+
+    // 1. Direct unit test of GlobalLzmaSpillCache LRU eviction and purge_archive.
+    let mut cache = GlobalLzmaSpillCache::new(100);
+    let f1 = Arc::new(create_unlinked_spill_file().unwrap());
+    let f2 = Arc::new(create_unlinked_spill_file().unwrap());
+    let f3 = Arc::new(create_unlinked_spill_file().unwrap());
+    cache.insert((1, 0), 60, f1.clone());
+    cache.insert((1, 1), 40, f2.clone());
+    assert_eq!(cache.cached_bytes(), 100);
+
+    // Touch (1, 0) so (1, 1) becomes the LRU victim when inserting (2, 0) of size 40.
+    assert!(cache.get((1, 0)).is_some());
+    cache.insert((2, 0), 40, f3.clone());
+    assert_eq!(cache.cached_bytes(), 100);
+    assert!(
+        cache.get((1, 0)).is_some(),
+        "hot spill entry must survive LRU eviction"
+    );
+    assert!(
+        cache.get((1, 1)).is_none(),
+        "cold spill entry must be evicted first"
+    );
+    assert!(cache.get((2, 0)).is_some());
+
+    // Entries larger than max_bytes are not retained.
+    cache.insert((3, 0), 101, f1.clone());
+    assert!(cache.get((3, 0)).is_none());
+    assert_eq!(cache.cached_bytes(), 100);
+
+    // purge_archive removes only the targeted archive's spill entries.
+    cache.purge_archive(1);
+    assert_eq!(cache.cached_bytes(), 40);
+    assert!(cache.get((1, 0)).is_none());
+    assert!(cache.get((2, 0)).is_some());
+
+    cache.evict_all();
+    assert_eq!(cache.cached_bytes(), 0);
+
+    // 2. End-to-end Drop test: dropping a LazyLzma Archive purges its spill entry from the global cache.
+    evict_global_block_cache();
+    assert_eq!(global_lzma_spill_cached_bytes(), 0);
+
+    let cab = pattern(29, 64 * 1024);
+    let ress = pattern(71, 2 * 1024 * 1024 - cab.len());
+    let (raw_archive, _) = Bundle {
+        unity_version: "6000.0.71f1".to_string(),
+        files: vec![
+            BundleFile {
+                path: "CAB-drop-lzma".to_string(),
+                flags: NODE_SERIALIZED,
+                data: cab.clone(),
+            },
+            BundleFile {
+                path: "CAB-drop-lzma.resS".to_string(),
+                flags: 0,
+                data: ress.clone(),
+            },
+        ],
+    }
+    .write_with_compression(1, false)
+    .unwrap();
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-lzma-drop-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("drop_lzma.bundle");
+    std::fs::write(&path, &raw_archive).unwrap();
+
+    {
+        let arch = Archive::open_file(&path, 0, 0).unwrap();
+        assert_eq!(
+            arch.stream("CAB-drop-lzma.resS", 1024, 4096)
+                .unwrap()
+                .as_ref(),
+            &ress[1024..5120]
+        );
+        assert!(
+            global_lzma_spill_cached_bytes() >= (cab.len() + ress.len()) as u64,
+            "oversized LZMA read must populate global spill cache"
+        );
+    }
+    assert_eq!(
+        global_lzma_spill_cached_bytes(),
+        0,
+        "dropping Archive must purge its spill entry from global_lzma_spill_cache"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

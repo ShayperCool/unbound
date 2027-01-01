@@ -261,7 +261,6 @@ namespace UnityEngine.Tests
         {
             var first = Start("resource");
             WhileBlocked(first);
-            var second = Start("single");
             var order = new List<string>();
             var low = Resources.LoadAsync("missing");
             var high = Resources.LoadAsync("missing");
@@ -269,12 +268,6 @@ namespace UnityEngine.Tests
             high.completed += _ => order.Add("high");
             m_Resume.Set();
             Assert.True(SpinWait.SpinUntil(() => first.RequireState().Preparation.Poll(), 10000));
-            // Advance once so second (a distinct ConflictKey) claims the second concurrent slot.
-            Time.s_FrameCount++;
-            SceneManagerInternal.PreparePending();
-            Assert.True(SpinWait.SpinUntil(() => second.RequireState().Preparation.Poll(), 10000));
-            Assert.True(AssetPreparation.Busy);
-            // With all MaxConcurrent slots occupied, queued low/high remain eligible for reprioritization.
             Time.s_FrameCount++;
             SceneManagerInternal.PreparePending();
             high.priority = int.MaxValue;
@@ -562,6 +555,141 @@ namespace UnityEngine.Tests
             {
                 releaseA.Set();
                 releaseB.Set();
+                bundleA.Unload(true);
+                bundleB.Unload(true);
+                bundleC.Unload(true);
+            }
+        }
+
+        [Fact]
+        public void SpeculativeSecondBundleDoesNotDeadlockWhenHigherPrioritySameBundleOvertakes()
+        {
+            const string fileA = "CAB-prio-a";
+            const string fileB = "CAB-prio-b";
+            var bundleA = new AssetBundle { m_NativeId = 160, m_AssetFile = fileA };
+            var bundleB = new AssetBundle { m_NativeId = 161, m_AssetFile = fileB };
+            bundleA.m_Files.Add(fileA);
+            bundleB.m_Files.Add(fileB);
+            bundleA.m_Container.Add(("assets/a.mat", 0, 0, 201));
+            bundleB.m_Container.Add(("assets/b.mat", 0, 0, 202));
+            bundleB.m_Container.Add(("assets/c.mat", 0, 0, 203));
+            BundleFiles.Register(bundleA, fileA);
+            BundleFiles.Register(bundleB, fileB);
+
+            using var bothEntered = new CountdownEvent(2);
+            using var releaseA = new ManualResetEventSlim(false);
+            using var releaseB = new ManualResetEventSlim(false);
+            var order = new List<string>();
+
+            Native.DocumentLoaderOverride = key =>
+            {
+                if (key.Contains(fileA, StringComparison.Ordinal))
+                {
+                    bothEntered.Signal();
+                    Assert.True(bothEntered.Wait(TimeSpan.FromSeconds(5)));
+                    Assert.True(releaseA.Wait(TimeSpan.FromSeconds(5)));
+                    return new() { Document(201) };
+                }
+                if (key.Contains("#202", StringComparison.Ordinal))
+                {
+                    bothEntered.Signal();
+                    Assert.True(bothEntered.Wait(TimeSpan.FromSeconds(5)));
+                    Assert.True(releaseB.Wait(TimeSpan.FromSeconds(5)));
+                    return new() { Document(202) };
+                }
+                if (key.Contains("#203", StringComparison.Ordinal))
+                    return new() { Document(203) };
+                return new();
+            };
+
+            try
+            {
+                var reqA = bundleA.LoadAssetAsync<Material>("assets/a.mat");
+                var reqB = bundleB.LoadAssetAsync<Material>("assets/b.mat");
+                var reqC = bundleB.LoadAssetAsync<Material>("assets/c.mat");
+                reqC.priority = 10;
+                reqA.completed += _ => order.Add("A");
+                reqB.completed += _ => order.Add("B");
+                reqC.completed += _ => order.Add("C");
+
+                // reqA holds queue slot 0 and reqB speculatively holds slot 1 on bundleB.
+                Assert.True(bothEntered.Wait(TimeSpan.FromSeconds(5)));
+
+                // Release A while B is still preparing or ready; SortEligible moves higher-priority
+                // reqC (same bundleB) ahead of reqB. reqC must NOT deadlock on reqB's speculative slot.
+                releaseA.Set();
+                releaseB.Set();
+                Pump(reqB);
+                Assert.True(reqA.isDone);
+                Assert.True(reqC.isDone);
+                Assert.True(reqB.isDone);
+                Assert.IsType<Material>(reqA.asset);
+                Assert.IsType<Material>(reqC.asset);
+                Assert.IsType<Material>(reqB.asset);
+                Assert.Equal(new[] { "A", "C", "B" }, order);
+                Assert.Equal(0, AssetPreparation.ActiveCount);
+                Assert.False(AssetPreparation.Busy);
+            }
+            finally
+            {
+                releaseA.Set();
+                releaseB.Set();
+                bundleA.Unload(true);
+                bundleB.Unload(true);
+            }
+        }
+
+        [Fact]
+        public void WarmSpeculativeRequestReleasesSpareSlotForColdBundle()
+        {
+            const string fileA = "CAB-warm-a";
+            const string fileB = "CAB-warm-b";
+            const string fileC = "CAB-warm-c";
+            var bundleA = new AssetBundle { m_NativeId = 162, m_AssetFile = fileA };
+            var bundleB = new AssetBundle { m_NativeId = 163, m_AssetFile = fileB };
+            var bundleC = new AssetBundle { m_NativeId = 164, m_AssetFile = fileC };
+            bundleA.m_Files.Add(fileA);
+            bundleB.m_Files.Add(fileB);
+            bundleC.m_Files.Add(fileC);
+            bundleA.m_Container.Add(("assets/a.mat", 0, 0, 301));
+            bundleC.m_Container.Add(("assets/c.mat", 0, 0, 303));
+            BundleFiles.Register(bundleA, fileA);
+            BundleFiles.Register(bundleB, fileB);
+            BundleFiles.Register(bundleC, fileC);
+
+            using var bothColdEntered = new CountdownEvent(2);
+            using var release = new ManualResetEventSlim(false);
+            Native.DocumentLoaderOverride = key =>
+            {
+                if (key.Contains(fileA, StringComparison.Ordinal) || key.Contains(fileC, StringComparison.Ordinal))
+                {
+                    bothColdEntered.Signal();
+                    Assert.True(bothColdEntered.Wait(TimeSpan.FromSeconds(5)));
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+                    return new() { Document(key.Contains(fileA, StringComparison.Ordinal) ? 301 : 303) };
+                }
+                return new();
+            };
+
+            try
+            {
+                var reqA = bundleA.LoadAssetAsync<Material>("assets/a.mat");
+                // Missing/warm request on bundleB must NOT retain slot 1 while queued.
+                var reqMissing = bundleB.LoadAssetAsync<Material>("assets/missing.mat");
+                var reqC = bundleC.LoadAssetAsync<Material>("assets/c.mat");
+
+                Assert.True(bothColdEntered.Wait(TimeSpan.FromSeconds(5)), "missing speculative request must release slot 1 for cold bundleC");
+                release.Set();
+                Pump(reqC);
+                Assert.True(reqA.isDone);
+                Assert.True(reqMissing.isDone);
+                Assert.Null(reqMissing.asset);
+                Assert.IsType<Material>(reqC.asset);
+                Assert.Equal(0, AssetPreparation.ActiveCount);
+            }
+            finally
+            {
+                release.Set();
                 bundleA.Unload(true);
                 bundleB.Unload(true);
                 bundleC.Unload(true);

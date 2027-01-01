@@ -54,8 +54,14 @@ namespace UnityEngine
             }
             for (int i = 0; i < pending.Length; i++) pending[i].Discard();
             var loaded = s_Loaded.ToArray();
-            for (int i = 0; i < loaded.Length; i++) loaded[i].UnloadInternal(unloadAllObjects, reclaimNative: false);
-            if (unloadAllObjects && loaded.Length > 0) ReclaimAfterUnload();
+            try
+            {
+                for (int i = 0; i < loaded.Length; i++) loaded[i].UnloadInternal(unloadAllObjects, reclaimNative: false);
+            }
+            finally
+            {
+                if (unloadAllObjects && loaded.Length > 0) ReclaimAfterUnload();
+            }
         }
 
         // ------------------------------------------------------------ loading
@@ -1405,6 +1411,7 @@ namespace Unbound.Runtime
             internal LoadedFile Loaded;
             internal HashSet<long> NonObjectIds;
             internal HashSet<long> UnloadedIds;
+            internal int UnloadEpoch;
             internal bool FullyLoaded;
             internal bool ClosureUnsupported;
         }
@@ -1436,9 +1443,13 @@ namespace Unbound.Runtime
             double totalMs = totalTicks * s_TicksToMs;
             double nativeMs = nativeTicks * s_TicksToMs;
             double buildMs = buildTicks * s_TicksToMs;
-            UnityEngine.Debug.LogWarning(
-                $"Unbound: slow AssetBundle load '{name}' (mode={mode}, docs={docCount}, totalMs={totalMs:F1}, nativeMs={nativeMs:F1}, buildMs={buildMs:F1})");
+            UnityEngine.Debug.LogWarning(string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"{Log.DiagnosticPrefix}slow AssetBundle load '{name}' (mode={mode}, docs={docCount}, totalMs={totalMs:F1}, nativeMs={nativeMs:F1}, buildMs={buildMs:F1})"));
         }
+
+        internal static int UnloadEpoch(string guid) =>
+            !string.IsNullOrEmpty(guid) && s_Files.TryGetValue(guid, out var entry) ? entry.UnloadEpoch : 0;
 
         internal static int TrackedOrphanCount
         {
@@ -1749,7 +1760,6 @@ namespace Unbound.Runtime
                         {
                             if (!compRef.IsLocal || compRef.FileId == 0) continue;
                             if (!presentIds.Contains(compRef.FileId)
-                                && (existingObjs == null || !existingObjs.ContainsKey(compRef.FileId))
                                 && (nonObjIds == null || !nonObjIds.Contains(compRef.FileId)))
                                 return false;
                         }
@@ -1758,10 +1768,7 @@ namespace Unbound.Runtime
                     var owner = doc.Body.Ref("m_GameObject");
                     if (!owner.IsNull)
                     {
-                        if (!owner.IsLocal
-                            || (!presentIds.Contains(owner.FileId)
-                                && (existingObjs == null || !existingObjs.ContainsKey(owner.FileId))
-                                && (nonObjIds == null || !nonObjIds.Contains(owner.FileId))))
+                        if (!owner.IsLocal || !presentIds.Contains(owner.FileId))
                             return false;
                     }
                     if (doc.ClassId == EngineTypes.TransformId || doc.ClassId == EngineTypes.RectTransformId)
@@ -2169,7 +2176,10 @@ namespace Unbound.Runtime
                 }
 
                 if (item.Entry != null)
+                {
                     (item.Entry.UnloadedIds ??= new HashSet<long>()).Add(item.FileId);
+                    item.Entry.UnloadEpoch++;
+                }
                 unloaded++;
             }
 

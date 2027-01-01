@@ -1342,6 +1342,110 @@ namespace UnityEngine.Tests
             {
                 bundle.Unload(true);
             }
+
+            // Negative control 1: a GameObject whose component is genuinely absent from both the
+            // closure batch and NonObjectIds must still fall back to LoadFull.
+            var incompleteHeader = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: inc_comp_missing_ctrl
+  m_Container:
+  - first: assets/incomplete.prefab
+    second:
+      asset: {fileID: 820}
+"));
+            var incompleteGo = (1, 820L, "GameObject", TestYaml.DocumentBody(@"GameObject:
+  m_Name: IncompleteGo
+  m_Component:
+  - component: {fileID: 821}
+  - component: {fileID: 822}
+  m_IsActive: 1
+"));
+            var incompleteTr = (4, 821L, "Transform", TestYaml.DocumentBody(@"Transform:
+  m_GameObject: {fileID: 820}
+  m_Father: {fileID: 0}
+  m_Children: []
+"));
+            var incompleteComp = (33, 822L, "MeshFilter", TestYaml.DocumentBody(@"MeshFilter:
+  m_GameObject: {fileID: 820}
+"));
+            s_OpenFiles = new[] { "CAB-inc-missing-ctrl" };
+            s_LoadDocuments = key =>
+            {
+                if (key.StartsWith("bundle:header:", StringComparison.Ordinal))
+                    return EncodeUyb1(incompleteHeader);
+                if (key.StartsWith("bundle:closure:", StringComparison.Ordinal))
+                    return EncodeUyb1(incompleteGo, incompleteTr); // omits 822!
+                return EncodeUyb1(incompleteHeader, incompleteGo, incompleteTr, incompleteComp);
+            };
+            var missingCtrlBundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(missingCtrlBundle);
+            try
+            {
+                var go = missingCtrlBundle.LoadAsset<GameObject>("assets/incomplete.prefab");
+                Assert.NotNull(go);
+                Assert.True(BundleFiles.IsFullyLoaded("bundle:CAB-inc-missing-ctrl"));
+                Assert.NotNull(go.GetComponent<MeshFilter>());
+            }
+            finally
+            {
+                missingCtrlBundle.Unload(true);
+            }
+
+            // Negative control 2: a Component doc arriving later whose owner GameObject is already
+            // in entry.Loaded.Objects (not in presentIds) must NOT be silently dropped and
+            // permanently recorded in NonObjectIds; LoadClosure must fall back cleanly.
+            var orphanCompHeader = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: inc_comp_orphan_owner_ctrl
+  m_Container:
+  - first: assets/owner.prefab
+    second:
+      asset: {fileID: 830}
+  - first: assets/late_comp.asset
+    second:
+      asset: {fileID: 832}
+"));
+            var ownerGo = (1, 830L, "GameObject", TestYaml.DocumentBody(@"GameObject:
+  m_Name: OwnerGo
+  m_Component:
+  - component: {fileID: 831}
+  m_IsActive: 1
+"));
+            var ownerTr = (4, 831L, "Transform", TestYaml.DocumentBody(@"Transform:
+  m_GameObject: {fileID: 830}
+  m_Father: {fileID: 0}
+  m_Children: []
+"));
+            var lateComp = (33, 832L, "MeshFilter", TestYaml.DocumentBody(@"MeshFilter:
+  m_GameObject: {fileID: 830}
+"));
+            s_OpenFiles = new[] { "CAB-inc-orphan-owner" };
+            s_LoadDocuments = key =>
+            {
+                if (key.StartsWith("bundle:header:", StringComparison.Ordinal))
+                    return EncodeUyb1(orphanCompHeader);
+                if (key.StartsWith("bundle:closure:", StringComparison.Ordinal))
+                {
+                    if (key.EndsWith("#830", StringComparison.Ordinal))
+                        return EncodeUyb1(ownerGo, ownerTr);
+                    return EncodeUyb1(lateComp); // owner 830 already loaded -> not in presentIds!
+                }
+                return EncodeUyb1(orphanCompHeader, ownerGo, ownerTr, lateComp);
+            };
+            var orphanOwnerBundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(orphanOwnerBundle);
+            try
+            {
+                Assert.NotNull(orphanOwnerBundle.LoadAsset<GameObject>("assets/owner.prefab"));
+                Assert.False(BundleFiles.IsFullyLoaded("bundle:CAB-inc-orphan-owner"));
+
+                // Requesting lateComp whose owner is only in existingObjs must trigger fallback
+                // rather than silently succeeding on LoadClosure and poisoning NonObjectIds.
+                orphanOwnerBundle.LoadAsset<MeshFilter>("assets/late_comp.asset");
+                Assert.True(BundleFiles.IsFullyLoaded("bundle:CAB-inc-orphan-owner"));
+            }
+            finally
+            {
+                orphanOwnerBundle.Unload(true);
+            }
         }
 
         [Fact]

@@ -255,7 +255,7 @@ pub(super) fn oversized_lzma_decompress_count() -> u64 {
 }
 
 #[cfg(unix)]
-struct GlobalLzmaSpillCache {
+pub(super) struct GlobalLzmaSpillCache {
     entries: FxHashMap<BlockCacheKey, (u64, u64, Arc<File>)>,
     lru: BTreeMap<u64, BlockCacheKey>,
     clock: u64,
@@ -265,7 +265,7 @@ struct GlobalLzmaSpillCache {
 
 #[cfg(unix)]
 impl GlobalLzmaSpillCache {
-    fn new(max_bytes: u64) -> Self {
+    pub(super) fn new(max_bytes: u64) -> Self {
         Self {
             entries: FxHashMap::default(),
             lru: BTreeMap::new(),
@@ -275,7 +275,7 @@ impl GlobalLzmaSpillCache {
         }
     }
 
-    fn get(&mut self, key: BlockCacheKey) -> Option<Arc<File>> {
+    pub(super) fn get(&mut self, key: BlockCacheKey) -> Option<Arc<File>> {
         let (stamp, _, file) = self.entries.get_mut(&key)?;
         self.lru.remove(stamp);
         self.clock += 1;
@@ -284,7 +284,7 @@ impl GlobalLzmaSpillCache {
         Some(file.clone())
     }
 
-    fn insert(&mut self, key: BlockCacheKey, size: u64, file: Arc<File>) {
+    pub(super) fn insert(&mut self, key: BlockCacheKey, size: u64, file: Arc<File>) {
         if let Some((stamp, _, _)) = self.entries.get_mut(&key) {
             self.lru.remove(stamp);
             self.clock += 1;
@@ -309,7 +309,7 @@ impl GlobalLzmaSpillCache {
         self.lru.insert(self.clock, key);
     }
 
-    fn purge_archive(&mut self, archive_id: u64) {
+    pub(super) fn purge_archive(&mut self, archive_id: u64) {
         let mut reclaimed = 0u64;
         let lru = &mut self.lru;
         self.entries.retain(|&(id, _), (stamp, size, _)| {
@@ -324,11 +324,24 @@ impl GlobalLzmaSpillCache {
         self.bytes = self.bytes.saturating_sub(reclaimed);
     }
 
-    fn evict_all(&mut self) {
+    pub(super) fn evict_all(&mut self) {
         self.entries.clear();
         self.lru.clear();
         self.bytes = 0;
     }
+
+    #[cfg(test)]
+    pub(super) fn cached_bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn global_lzma_spill_cached_bytes() -> u64 {
+    global_lzma_spill_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cached_bytes()
 }
 
 #[cfg(unix)]
@@ -338,7 +351,8 @@ fn global_lzma_spill_cache() -> &'static Mutex<GlobalLzmaSpillCache> {
 }
 
 #[cfg(unix)]
-fn create_unlinked_spill_file() -> std::io::Result<File> {
+pub(super) fn create_unlinked_spill_file() -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
     static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(1);
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -349,6 +363,7 @@ fn create_unlinked_spill_file() -> std::io::Result<File> {
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)
         {
             Ok(file) => {

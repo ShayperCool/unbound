@@ -15,8 +15,13 @@ namespace Unbound.Runtime
         static readonly object s_SlotLock = new();
         static readonly AssetPreparation[] s_Active = new AssetPreparation[MaxConcurrent];
         static int s_ActiveCount;
+        static int s_QueueActiveCount;
         internal static int ActiveCount => Volatile.Read(ref s_ActiveCount);
-        internal static bool Busy => Volatile.Read(ref s_ActiveCount) >= MaxConcurrent;
+        /// <summary>True when a queue-owned preparation is holding the loader head (preserving
+        /// <c>SceneOperationQueue</c>'s single-head priority sorting contract) or when all
+        /// <see cref="MaxConcurrent"/> worker slots are occupied.</summary>
+        internal static bool Busy => Volatile.Read(ref s_QueueActiveCount) > 0
+            || Volatile.Read(ref s_ActiveCount) >= MaxConcurrent;
         internal bool IsReady => m_Ready;
         bool m_Started, m_Integrating, m_Speculative;
         int m_HasSlot;
@@ -53,14 +58,30 @@ namespace Unbound.Runtime
                     }
                     if (ReferenceEquals(active, this))
                     {
-                        if (!speculative) m_Speculative = false;
+                        if (!speculative && m_Speculative)
+                        {
+                            m_Speculative = false;
+                            Volatile.Write(ref s_QueueActiveCount, s_QueueActiveCount + 1);
+                        }
                         Volatile.Write(ref m_HasSlot, 1);
                         return true;
                     }
-                    if (key != null && Equals(active.ConflictKey, key))
-                        return false;
-                    if (!active.m_Speculative && active.GetType() == GetType())
-                        hasNonSpeculativePeer = true;
+                    if (speculative)
+                    {
+                        if (key != null && Equals(active.ConflictKey, key))
+                            return false;
+                        if (!active.m_Speculative && active.GetType() == GetType())
+                            hasNonSpeculativePeer = true;
+                    }
+                    else
+                    {
+                        // Never let a speculative prefetch block a queue-committed preparation
+                        // (e.g. if priority sorting moves a higher-priority request for the same
+                        // bundle ahead of a speculative entry). Serialize only against other
+                        // non-speculative entries with the same ConflictKey.
+                        if (!active.m_Speculative && key != null && Equals(active.ConflictKey, key))
+                            return false;
+                    }
                 }
                 if (free < 0) return false;
                 if (speculative && !hasNonSpeculativePeer) return false;
@@ -68,34 +89,48 @@ namespace Unbound.Runtime
                 s_Active[free] = this;
                 Volatile.Write(ref m_HasSlot, 1);
                 Volatile.Write(ref s_ActiveCount, s_ActiveCount + 1);
+                if (!speculative)
+                    Volatile.Write(ref s_QueueActiveCount, s_QueueActiveCount + 1);
                 return true;
             }
         }
 
         /// <summary>Opportunistically claims a spare worker slot while a non-speculative peer
-        /// of the same type is already active. Keeping at least one slot owned by a non-speculative
-        /// loader entry guarantees <see cref="Busy"/> drops to false once the loader drains it,
-        /// so queued priority-ordered requests can never deadlock waiting for a slot.</summary>
+        /// of the same type is already active. Because speculative slots never set
+        /// <see cref="s_QueueActiveCount"/> and never block non-speculative acquisitions, queued
+        /// priority-ordered requests remain sortable and can never deadlock.</summary>
         internal void TryPreStart()
         {
-            if (m_Started || Cancelled || ActiveCount == 0 || Busy) return;
+            if (m_Started || Cancelled
+                || Volatile.Read(ref s_QueueActiveCount) == 0
+                || Volatile.Read(ref s_ActiveCount) >= MaxConcurrent)
+                return;
             if (!TryAcquireSlot(speculative: true)) return;
-            StartWork();
+            StartWork(speculative: true);
         }
 
         internal bool Poll(bool force = false)
         {
             if (m_Started)
             {
-                if (m_Speculative && Volatile.Read(ref m_HasSlot) != 0)
-                    lock (s_SlotLock) m_Speculative = false;
+                if (Volatile.Read(ref m_HasSlot) != 0 && m_Speculative)
+                {
+                    lock (s_SlotLock)
+                    {
+                        if (m_HasSlot != 0 && m_Speculative)
+                        {
+                            m_Speculative = false;
+                            Volatile.Write(ref s_QueueActiveCount, s_QueueActiveCount + 1);
+                        }
+                    }
+                }
                 return m_Ready;
             }
             if (Volatile.Read(ref m_HasSlot) == 0 && !TryAcquireSlot(speculative: false) && !force) return false;
-            return StartWork();
+            return StartWork(speculative: false);
         }
 
-        bool StartWork()
+        bool StartWork(bool speculative)
         {
             m_Started = true;
             try
@@ -109,9 +144,9 @@ namespace Unbound.Runtime
             catch (Exception ex) { m_Error = ex; }
             m_Ready = true;
             // A lookup hook may have reset Play before there was a worker to release us.
-            // Even a warm batch can have a cold continuation or be invalidated before
-            // integration. A later worker must never own the slot needed by the head.
-            if (Cancelled) ReleaseSlot();
+            // A warm/missing speculative pre-start needs no worker and must immediately free its
+            // spare slot so cold bundles can prepare concurrently.
+            if (Cancelled || speculative) ReleaseSlot();
             return true;
         }
 
@@ -129,18 +164,25 @@ namespace Unbound.Runtime
 
         void ReleaseSlot()
         {
-            if (Interlocked.Exchange(ref m_HasSlot, 0) == 1)
+            if (Volatile.Read(ref m_HasSlot) != 0)
             {
                 lock (s_SlotLock)
                 {
-                    m_Speculative = false;
-                    for (int i = 0; i < MaxConcurrent; i++)
+                    if (m_HasSlot != 0)
                     {
-                        if (ReferenceEquals(s_Active[i], this))
+                        Volatile.Write(ref m_HasSlot, 0);
+                        bool wasSpeculative = m_Speculative;
+                        m_Speculative = false;
+                        for (int i = 0; i < MaxConcurrent; i++)
                         {
-                            s_Active[i] = null;
-                            Volatile.Write(ref s_ActiveCount, s_ActiveCount - 1);
-                            break;
+                            if (ReferenceEquals(s_Active[i], this))
+                            {
+                                s_Active[i] = null;
+                                Volatile.Write(ref s_ActiveCount, s_ActiveCount - 1);
+                                if (!wasSpeculative)
+                                    Volatile.Write(ref s_QueueActiveCount, s_QueueActiveCount - 1);
+                                break;
+                            }
                         }
                     }
                 }

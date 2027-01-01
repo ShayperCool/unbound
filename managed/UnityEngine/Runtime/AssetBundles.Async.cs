@@ -26,7 +26,8 @@ namespace UnityEngine
                 Preparation = preparation
             });
             AsyncOperations.CompleteAsAssetLoad(request);
-            preparation.TryPreStart();
+            if (!SceneManagement.SceneManagerInternal.IsLoading)
+                preparation.TryPreStart();
             return request;
         }
 
@@ -65,6 +66,7 @@ namespace UnityEngine
             string m_Key, m_ReloadKey;
             List<YDocument> m_Documents, m_Reload;
             ulong m_NativeId;
+            int m_UnloadEpoch;
             List<string> m_Audio;
             NameMatches m_Matches;
             int m_Next;
@@ -80,6 +82,7 @@ namespace UnityEngine
                 if (m_Owner.m_AssetFile == null) return false;
                 m_NativeId = m_Owner.m_NativeId;
                 var guid = m_Owner.AssetGuid;
+                m_UnloadEpoch = BundleFiles.UnloadEpoch(guid);
                 if (m_Kind != RequestKind.All && m_Next == 0) m_Matches = m_Owner.Lookup(m_Name);
                 int count = m_Kind == RequestKind.All ? m_Owner.m_Container.Count : m_Matches.Count;
                 if (count == 0) return false;
@@ -169,7 +172,11 @@ namespace UnityEngine
             protected override bool Integrate(AsyncOperationState state)
             {
                 if (m_Owner.m_NativeId == 0) return true;
-                if (m_Ids != null) BundleFiles.LoadSubset(m_Owner.AssetGuid, m_Ids, m_Documents, m_Reload);
+                if (m_Ids != null)
+                {
+                    bool stale = BundleFiles.UnloadEpoch(m_Owner.AssetGuid) != m_UnloadEpoch;
+                    BundleFiles.LoadSubset(m_Owner.AssetGuid, m_Ids, stale ? null : m_Documents, stale ? null : m_Reload);
+                }
                 Release();
                 if (Cancelled || state.Generation?.Retired == true) return true;
                 if (m_Kind != RequestKind.Single && m_Owner.m_AssetFile != null
