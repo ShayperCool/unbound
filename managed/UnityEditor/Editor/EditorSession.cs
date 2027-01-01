@@ -27,6 +27,30 @@ namespace Unbound.Editor
 
         static bool s_ClosingPrefabEditSessions;
 
+        internal readonly record struct OpenDocument(SceneData Data, PrefabStage Stage = null)
+        {
+            internal int Handle => Data.Handle.Value;
+            internal string Path => Stage?.assetPath ?? Data.Path ?? "";
+        }
+
+        internal static List<OpenDocument> DirtyDocuments(SceneData only = null, bool includeStages = true, bool includeUntitled = false)
+        {
+            Undo.FlushDirtiness();
+            var docs = new List<OpenDocument>();
+            if (includeStages)
+            {
+                var history = StageNavigationManager.instance.stageHistory;
+                for (int i = history.Count - 1; i > 0; i--)
+                    if (history[i] is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
+                        docs.Add(new(ps.scene.Data, ps));
+            }
+            foreach (var scene in SceneRegistry.Loaded)
+                if ((scene.IsDirty || (includeUntitled && scene.IsLoaded && string.IsNullOrEmpty(scene.Path)))
+                    && !SceneRegistry.IsDontDestroyOnLoad(scene) && (only == null || only == scene))
+                    docs.Add(new(scene));
+            return docs;
+        }
+
         /// <summary>Closes any open non-main stages (saving dirty <see cref="PrefabStage"/>
         /// instances in reverse history order when <paramref name="save"/> is true and the
         /// project is writable) and bumps the scene hierarchy revision if a stage closed.</summary>

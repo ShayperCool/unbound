@@ -38,15 +38,13 @@ namespace Unbound.Mcp
                 EditorSession.ApplyRequest();
             }
 
-            var dirtyScenes = new List<SceneData>();
-            foreach (var s in SceneRegistry.Loaded)
+            var documents = EditorSession.DirtyDocuments();
+            var dirtyScenes = documents.Where(d => d.Stage == null).Select(d => d.Data).ToList();
+            if (documents.Count > 0 && !save && !discard)
             {
-                if (s != null && !SceneRegistry.IsDontDestroyOnLoad(s) && s.IsDirty)
-                    dirtyScenes.Add(s);
-            }
-
-            if (dirtyScenes.Count > 0 && !save && !discard)
-            {
+                var stages = new JsonArray();
+                foreach (var doc in documents)
+                    if (doc.Stage != null) stages.Add(doc.Path);
                 var list = new JsonArray();
                 foreach (var s in dirtyScenes)
                 {
@@ -61,8 +59,9 @@ namespace Unbound.Mcp
                 {
                     ["closed"] = false,
                     ["refused"] = true,
-                    ["reason"] = "Unsaved changes exist in open scenes. Pass save: true or discard: true to close.",
+                    ["reason"] = "Unsaved scene or prefab changes exist. Pass save: true or discard: true to close.",
                     ["dirtyScenes"] = list,
+                    ["dirtyPrefabStages"] = stages,
                 };
             }
 
@@ -81,6 +80,14 @@ namespace Unbound.Mcp
                 AssetDatabase.SaveAssets();
             }
 
+            if (save)
+            {
+                foreach (var doc in documents)
+                    if (doc.Stage != null && (ProjectInfo.ReadOnly || !doc.Stage.Save()))
+                        throw new McpError("save_failed", $"Failed to save prefab '{doc.Path}'.");
+                if (EditorSession.DirtyDocuments().Count > 0)
+                    throw new McpError("save_failed", "Documents changed during save. Retry close.");
+            }
             CloseAllPrefabEditSessions(save: save);
             PlayerLoopDriver.RequestQuit(0);
             return new JsonObject

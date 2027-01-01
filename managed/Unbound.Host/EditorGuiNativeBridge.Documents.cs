@@ -8,6 +8,7 @@ using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using EditorSession = Unbound.Editor.EditorSession;
+using Document = Unbound.Editor.EditorSession.OpenDocument;
 
 namespace Unbound.Host;
 
@@ -15,12 +16,6 @@ public static unsafe partial class EditorGuiNativeBridge
 {
     // A prompt describes the live documents affected by this command, including those
     // outside the visible hierarchy. Recreate it on confirmation to detect stale decisions.
-    readonly record struct Document(SceneData Data, PrefabStage? Stage = null)
-    {
-        internal int Handle => Data.Handle.Value;
-        internal string Path => Stage?.assetPath ?? Data.Path ?? "";
-    }
-
     sealed class DocumentPrompt(List<Document> documents) : Exception
     {
         internal readonly List<Document> Documents = documents;
@@ -79,26 +74,9 @@ public static unsafe partial class EditorGuiNativeBridge
             throw new GuiOpError("save_failed", SceneFiles.LastWriteError ?? $"Failed to save scene '{destination}'.");
     }
 
-    static List<Document> DirtyDocuments(SceneData? only, bool includeStages)
-    {
-        Undo.FlushDirtiness();
-        var docs = new List<Document>();
-        if (includeStages)
-        {
-            var history = StageNavigationManager.instance.stageHistory;
-            for (int i = history.Count - 1; i > 0; i--)
-                if (history[i] is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
-                    docs.Add(new(ps.scene.Data, ps));
-        }
-        foreach (var scene in SceneRegistry.Loaded)
-            if (scene.IsDirty && !SceneRegistry.IsDontDestroyOnLoad(scene) && (only == null || only == scene))
-                docs.Add(new(scene));
-        return docs;
-    }
-
     static void GuardDocuments(ReadOnlySpan<byte> req, ref int pos, SceneData? only = null, bool saveAll = false)
     {
-        var docs = DirtyDocuments(only, includeStages: only == null && !saveAll);
+        var docs = EditorSession.DirtyDocuments(only, includeStages: only == null && !saveAll, includeUntitled: saveAll);
         if (docs.Count == 0) return;
         if (saveAll && !docs.Exists(d => string.IsNullOrEmpty(d.Path)))
         {
@@ -130,7 +108,7 @@ public static unsafe partial class EditorGuiNativeBridge
             else SaveGuiScene(doc.Data, string.IsNullOrEmpty(doc.Path) ? paths[i] : doc.Path);
         }
         // A save callback can dirty a different document. Do not close it implicitly.
-        var remaining = DirtyDocuments(only, includeStages: only == null && !saveAll);
+        var remaining = EditorSession.DirtyDocuments(only, includeStages: only == null && !saveAll);
         if (remaining.Count != 0) throw new DocumentPrompt(remaining);
     }
 

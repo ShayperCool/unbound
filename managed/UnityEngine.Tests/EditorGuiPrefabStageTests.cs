@@ -978,6 +978,20 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SessionCloseWithoutDecisionRefusesHiddenPrefab()
+        {
+            var (parent, child) = OpenDirtyParent();
+            Assert.False(m_MainScene.IsDirty);
+            using var reply = System.Text.Json.JsonDocument.Parse(EditMcpBridge.Execute(
+                """{"tool":"session_close","arguments":{}}"""u8));
+            var result = reply.RootElement.GetProperty("result");
+            Assert.False(result.GetProperty("closed").GetBoolean());
+            Assert.Equal(parent.assetPath, result.GetProperty("dirtyPrefabStages")[0].GetString());
+            Assert.Same(child, StageUtility.GetCurrentStage());
+            Assert.True(parent.hasUnsavedChanges);
+        }
+
+        [Fact]
         public void StageSaveFailure()
         {
             var (parent, child) = OpenDirtyParent();
