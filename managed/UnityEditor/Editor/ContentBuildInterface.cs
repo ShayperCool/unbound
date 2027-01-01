@@ -1242,8 +1242,16 @@ namespace UnityEditor.Build.Content
             try
             {
                 foreach (var o in AssetDatabaseRuntime.LoadAll(guid))
-                    if (o != null && AssetDatabaseRuntime.TryGetLocation(o, out _, out var local))
+                {
+                    if (o == null) continue;
+                    if (o is AnimationClip clip
+                        && (clip.HideFlagsNoThrow & HideFlags.HideInHierarchy) != 0
+                        && clip.name != null
+                        && clip.name.StartsWith("__preview__", StringComparison.Ordinal))
+                        continue;
+                    if (AssetDatabaseRuntime.TryGetLocation(o, out _, out var local))
                         result.Add(ObjectIdentifier.Of(guid, local));
+                }
             }
             catch (Exception e)
             {

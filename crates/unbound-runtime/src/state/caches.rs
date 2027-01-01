@@ -457,11 +457,15 @@ pub(crate) fn model_documents_for_guid(guid: Guid) -> Result<Vec<unbound_yaml::D
 }
 
 /// Self-contained documents of a model's prefab for AssetBundle serialization (serialized `Mesh`
-/// vertex streams written into `res_s_buf` and eager `AnimationClip` curves).
+/// vertex streams written into `res_s_buf` and eager `AnimationClip` curves). When `needed_ids`
+/// is `Some`, only model sub-assets whose `file_id` is in `needed_ids` are materialized into
+/// `res_s_buf` or expanded into curve arrays so unreferenced meshes cannot leave orphaned bytes
+/// in `.resS`.
 pub(crate) fn model_documents_for_bundle(
     guid: Guid,
     res_s_internal: &str,
     res_s_buf: &mut Vec<u8>,
+    needed_ids: Option<&std::collections::HashSet<i64>>,
 ) -> Result<Vec<unbound_yaml::Document>> {
     let model = imported_model(guid)?;
     let s = state();
@@ -474,6 +478,7 @@ pub(crate) fn model_documents_for_bundle(
         &db,
         res_s_internal,
         res_s_buf,
+        needed_ids,
     ))
 }
 

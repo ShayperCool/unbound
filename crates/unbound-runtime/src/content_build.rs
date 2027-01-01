@@ -1083,28 +1083,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
         if let Some(parsed_guid) = Guid::parse(&guid)
             && let Ok(docs) = crate::state::model_documents_for_guid(parsed_guid)
         {
-            let mut has_main = false;
-            for doc in &docs {
-                extract_doc_pptr_refs(doc.file_id, &guid, &doc.body, &mut references);
-                let is_main = !has_main && doc.class_id == 1;
-                if is_main {
-                    has_main = true;
-                }
-                // Model importers emit hidden Editor-only `__preview__<take>` AnimationClips
-                // (`HideInHierarchy`). Do not mark them as top-level representations so SBP does
-                // not pack unreferenced preview clips into AssetBundles (referenced additive-pose
-                // preview clips are still discovered through `extract_pptr_refs`).
-                let is_rep = is_main
-                    || (matches!(doc.class_id, 43 | 74 | 21 | 90) && !is_hidden_preview_clip(doc));
-                objects.push(InspectedObject {
-                    local_id: doc.file_id,
-                    class_id: doc.class_id,
-                    is_main,
-                    is_representation: is_rep,
-                    script_guid: None,
-                    script_local_id: None,
-                });
-            }
+            inspect_model_documents(&docs, &guid, &mut objects, &mut references);
         }
         if objects.is_empty() {
             objects.push(InspectedObject {
@@ -1320,10 +1299,12 @@ fn normalize_scene_file_name(raw: &str) -> &str {
     strip_shared_assets_suffix(base).unwrap_or(base)
 }
 
-/// Normalizes YAML-loaded `Texture2D`/`Cubemap` and `Mesh` documents for binary `SerializedFile`
-/// output:
+/// Normalizes YAML-loaded `Texture2D`/`Cubemap`, `AnimationClip`, and `Mesh` documents for binary
+/// `SerializedFile` output:
 /// - YAML `Texture2D`/`Cubemap` stores pixel bytes in `_typelessdata` and a decimal byte count in
 ///   `image data`; binary `SerializedFile` expects raw bytes under `image data` (`TypelessData`).
+/// - YAML `AnimationClip` carries Editor-only `m_EditorCurves` and `m_EulerEditorCurves` caches
+///   that Unity strips from player builds.
 /// - YAML `Mesh` stores inline vertex bytes in `m_VertexData._typelessdata` with a byte count in
 ///   `m_DataSize`; moving those bytes into `.resS` via `m_StreamData` lets `inline_mesh` hydrate
 ///   them identically to Unity-built bundles.
@@ -1336,6 +1317,15 @@ fn normalize_yaml_doc_for_bundle(
     let Value::Map(map) = &mut doc.body else {
         return;
     };
+    if doc.class_id == 74 {
+        for key in ["m_EditorCurves", "m_EulerEditorCurves"] {
+            if let Some((_, val)) = map.0.iter_mut().find(|(k, _)| k == key) {
+                *val = Value::Seq(Vec::new());
+            }
+        }
+        compact_clip_keyframes_for_bundle(map);
+        return;
+    }
     if matches!(doc.class_id, 28 | 89) {
         if let Some(pos) = map.0.iter().position(|(k, _)| k == "_typelessdata") {
             let (_, typeless) = map.0.remove(pos);
@@ -1390,6 +1380,56 @@ fn normalize_yaml_doc_for_bundle(
                 *existing = stream_val;
             } else {
                 map.0.push(("m_StreamData".to_string(), stream_val));
+            }
+        }
+    }
+}
+
+/// Strips Editor-only `serializedVersion` and `tangentMode` from `AnimationClip` Hermite
+/// keyframes in player bundles, and omits default `weightedMode`/`inWeight`/`outWeight` on
+/// unweighted keyframes (`weightedMode == 0`) while preserving weighted Bezier keys verbatim.
+fn compact_clip_keyframes_for_bundle(clip_map: &mut Map) {
+    for curve_list_key in [
+        "m_RotationCurves",
+        "m_PositionCurves",
+        "m_ScaleCurves",
+        "m_EulerCurves",
+        "m_FloatCurves",
+    ] {
+        let Some((_, Value::Seq(curves))) =
+            clip_map.0.iter_mut().find(|(k, _)| k == curve_list_key)
+        else {
+            continue;
+        };
+        for curve_entry in curves.iter_mut() {
+            let Value::Map(entry_map) = curve_entry else {
+                continue;
+            };
+            let Some((_, Value::Map(curve_map))) =
+                entry_map.0.iter_mut().find(|(k, _)| k == "curve")
+            else {
+                continue;
+            };
+            let Some((_, Value::Seq(frames))) =
+                curve_map.0.iter_mut().find(|(k, _)| k == "m_Curve")
+            else {
+                continue;
+            };
+            for frame in frames.iter_mut() {
+                let Value::Map(kf) = frame else { continue };
+                let weighted = kf
+                    .get("weightedMode")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|w| w != 0);
+                kf.0.retain(|(k, _)| {
+                    if k == "serializedVersion" || k == "tangentMode" {
+                        return false;
+                    }
+                    if !weighted && (k == "weightedMode" || k == "inWeight" || k == "outWeight") {
+                        return false;
+                    }
+                    true
+                });
             }
         }
     }
@@ -2214,6 +2254,68 @@ fn is_hidden_preview_clip(doc: &Document) -> bool {
         .unwrap_or(0);
     let name = map.get("m_Name").and_then(Value::as_str).unwrap_or("");
     (hide_flags & 1) != 0 && name.starts_with("__preview__")
+}
+
+/// Inspects a model asset's documents for SBP (`GetPlayerObjectIdentifiersInAsset` /
+/// `GetPlayerAssetRepresentations` / `GetPlayerDependenciesForObject`).
+///
+/// Model importers emit Editor-only `__preview__<take>` `AnimationClip`s (`HideInHierarchy`).
+/// Unity excludes unreferenced `__preview__*` clips from player object lists and AssetBundles,
+/// while preserving any preview clip explicitly referenced by another sub-asset (for example an
+/// additive reference pose clip) as a non-representation dependency.
+fn inspect_model_documents(
+    docs: &[Document],
+    guid: &str,
+    objects: &mut Vec<InspectedObject>,
+    references: &mut Vec<InspectedRef>,
+) {
+    let preview_ids: HashSet<i64> = docs
+        .iter()
+        .filter(|doc| is_hidden_preview_clip(doc))
+        .map(|doc| doc.file_id)
+        .collect();
+
+    let ref_start = references.len();
+    for doc in docs {
+        if !preview_ids.contains(&doc.file_id) {
+            extract_doc_pptr_refs(doc.file_id, guid, &doc.body, references);
+        }
+    }
+    let referenced_previews: HashSet<i64> = if preview_ids.is_empty() {
+        HashSet::new()
+    } else {
+        references[ref_start..]
+            .iter()
+            .filter(|r| {
+                r.target_guid.eq_ignore_ascii_case(guid) && preview_ids.contains(&r.target_local_id)
+            })
+            .map(|r| r.target_local_id)
+            .collect()
+    };
+
+    let mut has_main = false;
+    for doc in docs {
+        let is_preview = preview_ids.contains(&doc.file_id);
+        if is_preview && !referenced_previews.contains(&doc.file_id) {
+            continue;
+        }
+        if is_preview {
+            extract_doc_pptr_refs(doc.file_id, guid, &doc.body, references);
+        }
+        let is_main = !has_main && doc.class_id == 1;
+        if is_main {
+            has_main = true;
+        }
+        let is_rep = is_main || (matches!(doc.class_id, 43 | 74 | 21 | 90) && !is_preview);
+        objects.push(InspectedObject {
+            local_id: doc.file_id,
+            class_id: doc.class_id,
+            is_main,
+            is_representation: is_rep,
+            script_guid: None,
+            script_local_id: None,
+        });
+    }
 }
 
 fn encode_bundle_audio_fsb5(imported: &unbound_assets::audio::ImportedAudio) -> (Vec<u8>, i32) {
@@ -3896,8 +3998,14 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         } else if is_model_ext(&ext) {
             let parsed_guid =
                 Guid::parse(&guid).with_context(|| format!("invalid model asset GUID '{guid}'"))?;
-            crate::state::model_documents_for_bundle(parsed_guid, &res_s_internal, &mut res_s_buf)
-                .with_context(|| format!("loading model documents for {}", file.display()))?
+            let needed_ids = requested_ids_by_guid.get(&guid);
+            crate::state::model_documents_for_bundle(
+                parsed_guid,
+                &res_s_internal,
+                &mut res_s_buf,
+                needed_ids,
+            )
+            .with_context(|| format!("loading model documents for {}", file.display()))?
         } else {
             Vec::new()
         };
@@ -7960,5 +8068,209 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_model_documents_excludes_unreferenced_hidden_preview_clips() {
+        let model_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let docs = vec![
+            Document {
+                class_id: 1,
+                file_id: 100000,
+                stripped: false,
+                type_name: "GameObject".to_string(),
+                body: Value::Map(Map::from(vec![("m_Name".into(), scalar("Rig"))])),
+            },
+            // Hidden Editor-only preview clip (not referenced by anything) -> MUST be excluded.
+            Document {
+                class_id: 74,
+                file_id: 7400000,
+                stripped: false,
+                type_name: "AnimationClip".to_string(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), scalar("__preview__Idle")),
+                    ("m_ObjectHideFlags".into(), scalar(9)),
+                ])),
+            },
+            // Hidden preview clip explicitly referenced as additive pose -> kept as non-representation.
+            Document {
+                class_id: 74,
+                file_id: 7400002,
+                stripped: false,
+                type_name: "AnimationClip".to_string(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), scalar("__preview__AdditiveBase")),
+                    ("m_ObjectHideFlags".into(), scalar(9)),
+                ])),
+            },
+            // Real clip whose name contains "preview" without `__preview__` prefix (control).
+            Document {
+                class_id: 74,
+                file_id: 7400004,
+                stripped: false,
+                type_name: "AnimationClip".to_string(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), scalar("idlePreview")),
+                    ("m_ObjectHideFlags".into(), scalar(8)),
+                    (
+                        "m_AnimationClipSettings".into(),
+                        Value::Map(Map::from(vec![(
+                            "m_AdditiveReferencePoseClip".into(),
+                            Value::Map(Map::from(vec![("fileID".into(), scalar(7400002))])),
+                        )])),
+                    ),
+                ])),
+            },
+            // Control: visible user clip starting with `__preview__` (hideFlags == 0) MUST stay.
+            Document {
+                class_id: 74,
+                file_id: 7400006,
+                stripped: false,
+                type_name: "AnimationClip".to_string(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), scalar("__preview__UserClip")),
+                    ("m_ObjectHideFlags".into(), scalar(0)),
+                ])),
+            },
+        ];
+
+        let mut objects = Vec::new();
+        let mut references = Vec::new();
+        inspect_model_documents(&docs, model_guid, &mut objects, &mut references);
+
+        assert!(
+            objects.iter().all(|o| o.local_id != 7400000),
+            "unreferenced hidden __preview__* clip must be excluded from bundle inspection"
+        );
+        let additive_preview = objects
+            .iter()
+            .find(|o| o.local_id == 7400002)
+            .expect("referenced additive preview clip must be preserved");
+        assert!(!additive_preview.is_representation);
+
+        let real_preview_named = objects
+            .iter()
+            .find(|o| o.local_id == 7400004)
+            .expect("real clip `idlePreview` must be preserved (control)");
+        assert!(real_preview_named.is_representation);
+
+        let visible_preview = objects
+            .iter()
+            .find(|o| o.local_id == 7400006)
+            .expect("visible clip with hideFlags=0 must be preserved (control)");
+        assert!(visible_preview.is_representation);
+    }
+
+    #[test]
+    fn normalize_yaml_doc_strips_editor_curves_and_compacts_unweighted_keyframes() {
+        let make_kf = |t: &str, v: &str, weighted: i32| {
+            Value::Map(Map::from(vec![
+                ("serializedVersion".into(), scalar(3)),
+                ("time".into(), scalar(t)),
+                ("value".into(), scalar(v)),
+                ("inSlope".into(), scalar(0)),
+                ("outSlope".into(), scalar(0)),
+                ("tangentMode".into(), scalar(136)),
+                ("weightedMode".into(), scalar(weighted)),
+                ("inWeight".into(), scalar(0.33333334f32)),
+                ("outWeight".into(), scalar(0.5f32)),
+            ]))
+        };
+        let make_curve_entry = |path: &str, frames: Vec<Value>| {
+            Value::Map(Map::from(vec![
+                ("path".into(), scalar(path)),
+                ("attribute".into(), scalar("m_Alpha")),
+                ("classID".into(), scalar(225)),
+                (
+                    "curve".into(),
+                    Value::Map(Map::from(vec![
+                        ("serializedVersion".into(), scalar(2)),
+                        ("m_Curve".into(), Value::Seq(frames)),
+                    ])),
+                ),
+            ]))
+        };
+
+        let mut clip_doc = Document {
+            class_id: 74,
+            file_id: 7400000,
+            stripped: false,
+            type_name: "AnimationClip".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), scalar("UiFade")),
+                (
+                    "m_FloatCurves".into(),
+                    Value::Seq(vec![
+                        make_curve_entry("Panel", vec![make_kf("0", "0", 0), make_kf("1", "1", 0)]),
+                        // Control: weightedMode=3 (Both) must preserve weights.
+                        make_curve_entry("WeightedPanel", vec![make_kf("0", "0", 3)]),
+                    ]),
+                ),
+                (
+                    "m_EditorCurves".into(),
+                    Value::Seq(vec![make_curve_entry("Panel", vec![make_kf("0", "0", 0)])]),
+                ),
+                (
+                    "m_EulerEditorCurves".into(),
+                    Value::Seq(vec![make_curve_entry("Panel", vec![make_kf("0", "0", 0)])]),
+                ),
+            ])),
+        };
+
+        let mut res_s = Vec::new();
+        normalize_yaml_doc_for_bundle(&mut clip_doc, "CAB-anim.resS", &mut res_s);
+
+        assert_eq!(
+            clip_doc
+                .body
+                .get("m_EditorCurves")
+                .and_then(Value::as_seq)
+                .map(<[Value]>::len),
+            Some(0),
+            "m_EditorCurves must be stripped in player bundles"
+        );
+        assert_eq!(
+            clip_doc
+                .body
+                .get("m_EulerEditorCurves")
+                .and_then(Value::as_seq)
+                .map(<[Value]>::len),
+            Some(0),
+            "m_EulerEditorCurves must be stripped in player bundles"
+        );
+
+        let float_curves = clip_doc
+            .body
+            .get("m_FloatCurves")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(float_curves.len(), 2);
+
+        let unweighted_kf = &float_curves[0]
+            .get("curve")
+            .and_then(|c| c.get("m_Curve"))
+            .and_then(Value::as_seq)
+            .unwrap()[0];
+        assert!(unweighted_kf.get("serializedVersion").is_none());
+        assert!(unweighted_kf.get("tangentMode").is_none());
+        assert!(unweighted_kf.get("weightedMode").is_none());
+        assert!(unweighted_kf.get("inWeight").is_none());
+        assert!(unweighted_kf.get("outWeight").is_none());
+        assert_eq!(unweighted_kf.get("time").and_then(Value::as_str), Some("0"));
+
+        let weighted_kf = &float_curves[1]
+            .get("curve")
+            .and_then(|c| c.get("m_Curve"))
+            .and_then(Value::as_seq)
+            .unwrap()[0];
+        assert!(weighted_kf.get("serializedVersion").is_none());
+        assert!(weighted_kf.get("tangentMode").is_none());
+        assert_eq!(
+            weighted_kf.get("weightedMode").and_then(Value::as_str),
+            Some("3"),
+            "weighted keyframes must preserve weightedMode (control)"
+        );
+        assert!(weighted_kf.get("inWeight").is_some());
+        assert!(weighted_kf.get("outWeight").is_some());
     }
 }

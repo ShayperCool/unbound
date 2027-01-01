@@ -110,7 +110,7 @@ fn doc(class_id: i32, file_id: i64, type_name: &str, body: Value) -> Document {
 /// The documents of a model's prefab. `path` is the model's asset path; `db` finds the textures
 /// and external materials its materials name.
 pub fn documents(guid: Guid, path: &str, model: &ImportedModel, db: &AssetDb) -> Vec<Document> {
-    documents_inner(guid, path, model, db, false, false, None, None)
+    documents_inner(guid, path, model, db, false, false, None, None, None)
 }
 
 /// Like [`documents`], but emits lightweight metadata stubs for model `AnimationClip` sub-assets
@@ -122,7 +122,7 @@ pub fn documents_for_runtime(
     model: &ImportedModel,
     db: &AssetDb,
 ) -> Vec<Document> {
-    documents_inner(guid, path, model, db, true, false, None, None)
+    documents_inner(guid, path, model, db, true, false, None, None, None)
 }
 
 /// Like [`documents_for_runtime`], but tailored for standalone `.umesh` v6 containers:
@@ -148,14 +148,17 @@ pub fn documents_and_clips_for_umesh(
         true,
         Some(&mut clip_payloads),
         None,
+        None,
     );
     (docs, clip_payloads)
 }
 
 /// Like [`documents`], but writes every `Mesh` sub-asset in Unity's serialized mesh layout
-/// (vertex streams appended 16-byte aligned into `res_s_buf` via `m_StreamData`, `m_IndexBuffer`,
-/// `m_SubMeshes`, `m_BindPose`, `m_Shapes`, and `m_LocalAABB`) and keeps `AnimationClip` curves
-/// eager so AssetBundle objects are self-contained with no source-model GUID lookup at runtime.
+/// (using `m_CompressedMesh` when `model.settings.mesh_compression` is Low/Medium/High, or vertex
+/// streams appended 16-byte aligned into `res_s_buf` via `m_StreamData`, `m_IndexBuffer`,
+/// `m_SubMeshes`, `m_BindPose`, `m_Shapes`, and `m_LocalAABB` when uncompressed) and keeps
+/// `AnimationClip` curves eager and compact so AssetBundle objects are self-contained with no
+/// source-model GUID lookup at runtime.
 pub fn documents_for_bundle(
     guid: Guid,
     path: &str,
@@ -163,6 +166,7 @@ pub fn documents_for_bundle(
     db: &AssetDb,
     res_s_internal: &str,
     res_s_buf: &mut Vec<u8>,
+    needed_ids: Option<&std::collections::HashSet<i64>>,
 ) -> Vec<Document> {
     documents_inner(
         guid,
@@ -173,6 +177,7 @@ pub fn documents_for_bundle(
         false,
         None,
         Some((res_s_internal, res_s_buf)),
+        needed_ids,
     )
 }
 
@@ -185,6 +190,330 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     }
     // SAFETY: LUT is pure ASCII.
     unsafe { String::from_utf8_unchecked(out) }
+}
+
+fn pack_bits_lsb(values: &[u32], bit_size: u8) -> Vec<u8> {
+    if values.is_empty() || bit_size == 0 {
+        return Vec::new();
+    }
+    let bit_size = bit_size.min(32) as usize;
+    let total_bytes = (values.len() * bit_size).div_ceil(8);
+    let mut out = vec![0u8; total_bytes];
+    let mask = if bit_size == 32 {
+        u32::MAX
+    } else {
+        (1u32 << bit_size) - 1
+    };
+    let mut byte_pos = 0usize;
+    let mut bit_pos = 0usize;
+    for &raw in values {
+        let mut v = raw & mask;
+        let mut remaining = bit_size;
+        while remaining > 0 {
+            let take = remaining.min(8 - bit_pos);
+            let low = (v & ((1u32 << take) - 1)) as u8;
+            out[byte_pos] |= low << bit_pos;
+            v >>= take;
+            bit_pos += take;
+            remaining -= take;
+            if bit_pos == 8 {
+                bit_pos = 0;
+                byte_pos += 1;
+            }
+        }
+    }
+    out
+}
+
+fn pack_int_vector(values: &[u32]) -> Value {
+    if values.is_empty() {
+        return map(vec![
+            ("m_NumItems", scalar(0)),
+            ("m_Data", Value::Bytes(Vec::new())),
+            ("m_BitSize", scalar(0)),
+        ]);
+    }
+    let max_val = values.iter().copied().max().unwrap_or(0);
+    let bit_size = if max_val == 0 {
+        0u8
+    } else {
+        (32 - max_val.leading_zeros()) as u8
+    };
+    let data = pack_bits_lsb(values, bit_size);
+    map(vec![
+        ("m_NumItems", scalar(values.len())),
+        ("m_Data", Value::Bytes(data)),
+        ("m_BitSize", scalar(bit_size)),
+    ])
+}
+
+fn pack_float_vector(values: &[f32], bit_size: u8, clamp_unit_unorm: bool) -> Option<Value> {
+    if values.is_empty() {
+        return Some(map(vec![
+            ("m_NumItems", scalar(0)),
+            ("m_Range", scalar(0.0f32)),
+            ("m_Start", scalar(0.0f32)),
+            ("m_Data", Value::Bytes(Vec::new())),
+            ("m_BitSize", scalar(0)),
+        ]));
+    }
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in values {
+        if !v.is_finite() {
+            return None;
+        }
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    let mut range = (max_v as f64 - min_v as f64) as f32;
+    if !range.is_finite() || range < 0.0 {
+        return None;
+    }
+    if clamp_unit_unorm && min_v >= 0.0 && max_v <= 1.0 && min_v + range > 1.0 {
+        range = (1.0 - min_v).max(0.0);
+    }
+    if range == 0.0 || bit_size == 0 {
+        return Some(map(vec![
+            ("m_NumItems", scalar(values.len())),
+            ("m_Range", scalar(0.0f32)),
+            ("m_Start", scalar(min_v)),
+            ("m_Data", Value::Bytes(Vec::new())),
+            ("m_BitSize", scalar(0)),
+        ]));
+    }
+    let bit_size = bit_size.clamp(1, 32);
+    let mask = if bit_size == 32 {
+        u32::MAX as f64
+    } else {
+        ((1u64 << bit_size) - 1) as f64
+    };
+    let inv_range = mask / (range as f64);
+    let mut quantized = Vec::with_capacity(values.len());
+    for &v in values {
+        let q = ((v as f64 - min_v as f64) * inv_range)
+            .round()
+            .clamp(0.0, mask) as u32;
+        quantized.push(q);
+    }
+    let data = pack_bits_lsb(&quantized, bit_size);
+    Some(map(vec![
+        ("m_NumItems", scalar(values.len())),
+        ("m_Range", scalar(range)),
+        ("m_Start", scalar(min_v)),
+        ("m_Data", Value::Bytes(data)),
+        ("m_BitSize", scalar(bit_size)),
+    ]))
+}
+
+/// Quantizes per-vertex skin weights into Unity's 5-bit `CompressedMesh` encoding (integer weights
+/// summing to 31, omitting the 4th weight when 4 influences are active). Returns `None` if any
+/// vertex has non-finite or zero total weight so the caller falls back to uncompressed streams.
+fn pack_compressed_weights(
+    bone_weights: &[unbound_assets::model::BoneWeight],
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    const WEIGHT_SUM: u32 = 31;
+    let mut weights_out = Vec::with_capacity(bone_weights.len() * 2);
+    let mut bones_out = Vec::with_capacity(bone_weights.len() * 2);
+    for bw in bone_weights {
+        let mut sum = 0.0f64;
+        for &w in &bw.weights {
+            if !w.is_finite() || w < 0.0 {
+                return None;
+            }
+            sum += w as f64;
+        }
+        if sum <= 1e-6 {
+            return None;
+        }
+        let mut pairs: [(f64, u32); 4] =
+            std::array::from_fn(|i| (bw.weights[i] as f64 / sum, u32::from(bw.bones[i])));
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut q = [0u32; 4];
+        let mut frac = [(0usize, 0.0f64); 4];
+        let mut q_sum = 0u32;
+        for i in 0..4 {
+            let scaled = pairs[i].0 * WEIGHT_SUM as f64;
+            let floor = scaled.floor() as u32;
+            q[i] = floor;
+            q_sum += floor;
+            frac[i] = (i, scaled - floor as f64);
+        }
+        frac.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let rem = WEIGHT_SUM.saturating_sub(q_sum) as usize;
+        for &(idx, _) in frac.iter().take(rem.min(4)) {
+            q[idx] += 1;
+        }
+        let mut qb: [(u32, u32); 4] = std::array::from_fn(|i| (q[i], pairs[i].1));
+        qb.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut acc = 0u32;
+        for (j, &(wq, bi)) in qb.iter().enumerate() {
+            if j == 3 {
+                // Decoder derives slot 3 weight as `(31 - acc) / 31.0` and reads only bone index.
+                bones_out.push(bi);
+                break;
+            }
+            weights_out.push(wq);
+            bones_out.push(bi);
+            acc += wq;
+            if acc >= WEIGHT_SUM {
+                break;
+            }
+        }
+    }
+    Some((weights_out, bones_out))
+}
+
+/// Builds Unity's `m_CompressedMesh` payload for `ModelImporterMeshCompression` Low (1), Medium (2),
+/// or High (3) matching Unity 6000.0.71f1 quantization bit widths. Returns `None` if any vertex
+/// attribute is non-finite or cannot be represented accurately, in which case the caller writes
+/// uncompressed vertex streams.
+fn try_build_compressed_mesh(
+    mesh: &ModelMesh,
+    compression: u8,
+    has_norm: bool,
+    has_tan: bool,
+    has_col: bool,
+    uv_present: &[bool; 8],
+    has_skin: bool,
+    all_indices: &[u32],
+) -> Option<Value> {
+    let (pos_bits, norm_bits, base_uv_bits, col_bits) = match compression {
+        1 => (20u8, 10u8, 16u8, 8u8),
+        2 => (16u8, 8u8, 10u8, 6u8),
+        3 => (10u8, 6u8, 8u8, 4u8),
+        _ => return None,
+    };
+    let vert_count = mesh.positions.len();
+    if vert_count == 0 {
+        return None;
+    }
+
+    let mut verts = Vec::with_capacity(vert_count * 3);
+    for p in &mesh.positions {
+        verts.extend_from_slice(p);
+    }
+    let packed_verts = pack_float_vector(&verts, pos_bits, false)?;
+
+    let mut uv_info: u32 = 0;
+    let mut uv_floats = Vec::new();
+    for (ch, &present) in uv_present.iter().enumerate() {
+        if present {
+            // Bit 2 = present (4), bits 0..1 = dimension - 1 (1 for 2D UV) => 5.
+            uv_info |= 5u32 << (ch * 4);
+            uv_floats.reserve(vert_count * 2);
+            for uv in &mesh.uvs[ch] {
+                uv_floats.extend_from_slice(uv);
+            }
+        }
+    }
+    let uv_bits = if uv_floats.is_empty() {
+        0u8
+    } else {
+        let (mut uv_min, mut uv_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &u in &uv_floats {
+            if !u.is_finite() {
+                return None;
+            }
+            uv_min = uv_min.min(u);
+            uv_max = uv_max.max(u);
+        }
+        let uv_range = uv_max as f64 - uv_min as f64;
+        if !uv_range.is_finite() {
+            return None;
+        }
+        let extra = if uv_range > 1.0 {
+            uv_range.log2().ceil().clamp(0.0, 16.0) as u8
+        } else {
+            0
+        };
+        base_uv_bits.saturating_add(extra).min(24)
+    };
+    let packed_uvs = pack_float_vector(&uv_floats, uv_bits, false)?;
+
+    let (packed_normals, packed_normal_signs) = if has_norm {
+        let mut n_xy = Vec::with_capacity(vert_count * 2);
+        let mut n_signs = Vec::with_capacity(vert_count);
+        for &[nx, ny, nz] in &mesh.normals {
+            if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
+                return None;
+            }
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            let (ux, uy, uz) = if len > 1e-12 {
+                (nx / len, ny / len, nz / len)
+            } else {
+                (0.0, 0.0, 1.0)
+            };
+            n_xy.push(ux);
+            n_xy.push(uy);
+            n_signs.push(u32::from(uz >= 0.0));
+        }
+        (
+            pack_float_vector(&n_xy, norm_bits, false)?,
+            pack_int_vector(&n_signs),
+        )
+    } else {
+        (pack_float_vector(&[], 0, false)?, pack_int_vector(&[]))
+    };
+
+    let (packed_tangents, packed_tangent_signs) = if has_tan {
+        let mut t_xy = Vec::with_capacity(vert_count * 2);
+        let mut t_signs = Vec::with_capacity(vert_count * 2);
+        for &[tx, ty, tz, tw] in &mesh.tangents {
+            if !tx.is_finite() || !ty.is_finite() || !tz.is_finite() || !tw.is_finite() {
+                return None;
+            }
+            let len = (tx * tx + ty * ty + tz * tz).sqrt();
+            let (ux, uy, uz) = if len > 1e-12 {
+                (tx / len, ty / len, tz / len)
+            } else {
+                (1.0, 0.0, 0.0)
+            };
+            t_xy.push(ux);
+            t_xy.push(uy);
+            t_signs.push(u32::from(uz >= 0.0));
+            t_signs.push(u32::from(tw >= 0.0));
+        }
+        (
+            pack_float_vector(&t_xy, norm_bits, false)?,
+            pack_int_vector(&t_signs),
+        )
+    } else {
+        (pack_float_vector(&[], 0, false)?, pack_int_vector(&[]))
+    };
+
+    let packed_colors = if has_col {
+        let mut cols = Vec::with_capacity(vert_count * 4);
+        for c in &mesh.colors {
+            cols.extend_from_slice(c);
+        }
+        pack_float_vector(&cols, col_bits, true)?
+    } else {
+        pack_float_vector(&[], 0, false)?
+    };
+
+    let (packed_weights, packed_bone_indices) = if has_skin {
+        let (w, bi) = pack_compressed_weights(&mesh.bone_weights)?;
+        (pack_int_vector(&w), pack_int_vector(&bi))
+    } else {
+        (pack_int_vector(&[]), pack_int_vector(&[]))
+    };
+
+    let packed_triangles = pack_int_vector(all_indices);
+
+    Some(map(vec![
+        ("m_Vertices", packed_verts),
+        ("m_UV", packed_uvs),
+        ("m_Normals", packed_normals),
+        ("m_Tangents", packed_tangents),
+        ("m_Weights", packed_weights),
+        ("m_NormalSigns", packed_normal_signs),
+        ("m_TangentSigns", packed_tangent_signs),
+        ("m_FloatColors", packed_colors),
+        ("m_BoneIndices", packed_bone_indices),
+        ("m_Triangles", packed_triangles),
+        ("m_UVInfo", scalar(uv_info)),
+    ]))
 }
 
 fn serialized_mesh_body_for_bundle(
@@ -212,76 +541,6 @@ fn serialized_mesh_body_for_bundle(
             ("dimension", scalar(dimension)),
         ])
     };
-    let mut stride: i32 = 0;
-    let mut channels = Vec::with_capacity(14);
-    let mut add_ch = |present: bool, format: i32, dim: i32, bytes: i32| {
-        if present {
-            let off = stride;
-            stride += bytes;
-            channels.push(channel(0, off, format, dim));
-        } else {
-            channels.push(channel(0, 0, 0, 0));
-        }
-    };
-    add_ch(has_pos, 0, 3, 12); // 0: Position (Float32 x3)
-    add_ch(has_norm, 0, 3, 12); // 1: Normal (Float32 x3)
-    add_ch(has_tan, 0, 4, 16); // 2: Tangent (Float32 x4)
-    add_ch(has_col, 2, 4, 4); // 3: Color (UNorm8 x4)
-    for &present in &uv_present {
-        add_ch(present, 0, 2, 8); // 4..=11: TexCoord0..7 (Float32 x2)
-    }
-    add_ch(has_skin, 0, 4, 16); // 12: BlendWeight (Float32 x4)
-    add_ch(has_skin, 10, 4, 16); // 13: BlendIndices (UInt32 x4)
-
-    let vert_bytes_len = (stride as usize) * vert_count;
-    let stream_offset = if vert_bytes_len > 0 {
-        while !res_s_buf.len().is_multiple_of(16) {
-            res_s_buf.push(0);
-        }
-        let offset = res_s_buf.len();
-        res_s_buf.reserve(vert_bytes_len);
-        for v in 0..vert_count {
-            if has_pos {
-                for f in mesh.positions[v] {
-                    res_s_buf.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            if has_norm {
-                for f in mesh.normals[v] {
-                    res_s_buf.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            if has_tan {
-                for f in mesh.tangents[v] {
-                    res_s_buf.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            if has_col {
-                for c in mesh.colors[v] {
-                    res_s_buf.push((c.clamp(0.0, 1.0) * 255.0).round() as u8);
-                }
-            }
-            for (u, &present) in uv_present.iter().enumerate() {
-                if present {
-                    for f in mesh.uvs[u][v] {
-                        res_s_buf.extend_from_slice(&f.to_le_bytes());
-                    }
-                }
-            }
-            if has_skin {
-                let bw = &mesh.bone_weights[v];
-                for f in bw.weights {
-                    res_s_buf.extend_from_slice(&f.to_le_bytes());
-                }
-                for b in bw.bones {
-                    res_s_buf.extend_from_slice(&(u32::from(b)).to_le_bytes());
-                }
-            }
-        }
-        offset
-    } else {
-        0
-    };
 
     let wide = vert_count > u16::MAX as usize
         || mesh
@@ -290,10 +549,11 @@ fn serialized_mesh_body_for_bundle(
             .flatten()
             .any(|&idx| idx > u16::MAX as u32);
     let total_indices: usize = mesh.submeshes.iter().map(Vec::len).sum();
-    let mut index_bytes = Vec::with_capacity(total_indices * if wide { 4 } else { 2 });
+    let index_stride = if wide { 4usize } else { 2usize };
+    let mut all_indices = Vec::with_capacity(total_indices);
     let mut submeshes_val = Vec::with_capacity(mesh.submeshes.len());
     for indices in &mesh.submeshes {
-        let first_byte = index_bytes.len();
+        let first_byte = all_indices.len() * index_stride;
         let mut min_v = u32::MAX;
         let mut max_v = 0u32;
         let mut bmin = [f32::INFINITY; 3];
@@ -301,11 +561,7 @@ fn serialized_mesh_body_for_bundle(
         let mut any_valid = false;
         let mut any_finite_pos = false;
         for &idx in indices {
-            if wide {
-                index_bytes.extend_from_slice(&idx.to_le_bytes());
-            } else {
-                index_bytes.extend_from_slice(&(idx as u16).to_le_bytes());
-            }
+            all_indices.push(idx);
             if let Some(&p) = mesh.positions.get(idx as usize) {
                 any_valid = true;
                 min_v = min_v.min(idx);
@@ -355,6 +611,128 @@ fn serialized_mesh_body_for_bundle(
             ),
         ]));
     }
+
+    let compressed_mesh = if model.settings.mesh_compression > 0 {
+        try_build_compressed_mesh(
+            mesh,
+            model.settings.mesh_compression,
+            has_norm,
+            has_tan,
+            has_col,
+            &uv_present,
+            has_skin,
+            &all_indices,
+        )
+    } else {
+        None
+    };
+
+    let (
+        effective_compression,
+        vertex_data_count,
+        channels,
+        index_bytes,
+        stream_offset,
+        vert_bytes_len,
+    ) = if compressed_mesh.is_some() {
+        let empty_channels = (0..14).map(|_| channel(0, 0, 0, 0)).collect();
+        (
+            model.settings.mesh_compression,
+            0usize,
+            empty_channels,
+            Vec::new(),
+            0usize,
+            0usize,
+        )
+    } else {
+        let mut stride: i32 = 0;
+        let mut channels = Vec::with_capacity(14);
+        let mut add_ch = |present: bool, format: i32, dim: i32, bytes: i32| {
+            if present {
+                let off = stride;
+                stride += bytes;
+                channels.push(channel(0, off, format, dim));
+            } else {
+                channels.push(channel(0, 0, 0, 0));
+            }
+        };
+        add_ch(has_pos, 0, 3, 12); // 0: Position (Float32 x3)
+        add_ch(has_norm, 0, 3, 12); // 1: Normal (Float32 x3)
+        add_ch(has_tan, 0, 4, 16); // 2: Tangent (Float32 x4)
+        add_ch(has_col, 2, 4, 4); // 3: Color (UNorm8 x4)
+        for &present in &uv_present {
+            add_ch(present, 0, 2, 8); // 4..=11: TexCoord0..7 (Float32 x2)
+        }
+        add_ch(has_skin, 0, 4, 16); // 12: BlendWeight (Float32 x4)
+        add_ch(has_skin, 10, 4, 16); // 13: BlendIndices (UInt32 x4)
+
+        let vert_bytes_len = (stride as usize) * vert_count;
+        let stream_offset = if vert_bytes_len > 0 {
+            while !res_s_buf.len().is_multiple_of(16) {
+                res_s_buf.push(0);
+            }
+            let offset = res_s_buf.len();
+            res_s_buf.reserve(vert_bytes_len);
+            for v in 0..vert_count {
+                if has_pos {
+                    for f in mesh.positions[v] {
+                        res_s_buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                if has_norm {
+                    for f in mesh.normals[v] {
+                        res_s_buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                if has_tan {
+                    for f in mesh.tangents[v] {
+                        res_s_buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                if has_col {
+                    for c in mesh.colors[v] {
+                        res_s_buf.push((c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    }
+                }
+                for (u, &present) in uv_present.iter().enumerate() {
+                    if present {
+                        for f in mesh.uvs[u][v] {
+                            res_s_buf.extend_from_slice(&f.to_le_bytes());
+                        }
+                    }
+                }
+                if has_skin {
+                    let bw = &mesh.bone_weights[v];
+                    for f in bw.weights {
+                        res_s_buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for b in bw.bones {
+                        res_s_buf.extend_from_slice(&(u32::from(b)).to_le_bytes());
+                    }
+                }
+            }
+            offset
+        } else {
+            0
+        };
+
+        let mut index_bytes = Vec::with_capacity(all_indices.len() * index_stride);
+        for &idx in &all_indices {
+            if wide {
+                index_bytes.extend_from_slice(&idx.to_le_bytes());
+            } else {
+                index_bytes.extend_from_slice(&(idx as u16).to_le_bytes());
+            }
+        }
+        (
+            0u8,
+            vert_count,
+            channels,
+            index_bytes,
+            stream_offset,
+            vert_bytes_len,
+        )
+    };
 
     let bind_poses_val: Vec<Value> = mesh
         .bind_poses
@@ -439,7 +817,7 @@ fn serialized_mesh_body_for_bundle(
         ([0.0; 3], [0.0; 3])
     };
 
-    vec![
+    let mut body = vec![
         ("m_Name", scalar(&mesh.name)),
         ("m_SubMeshes", Value::Seq(submeshes_val)),
         (
@@ -452,18 +830,23 @@ fn serialized_mesh_body_for_bundle(
             ]),
         ),
         ("m_BindPose", Value::Seq(bind_poses_val)),
-        ("m_MeshCompression", scalar(0)),
+        ("m_MeshCompression", scalar(effective_compression)),
         ("m_IsReadable", scalar(u8::from(model.settings.is_readable))),
         ("m_IndexFormat", scalar(if wide { 1 } else { 0 })),
         ("m_IndexBuffer", scalar(hex_lower(&index_bytes))),
         (
             "m_VertexData",
             map(vec![
-                ("m_VertexCount", scalar(vert_count)),
+                ("m_VertexCount", scalar(vertex_data_count)),
                 ("m_Channels", Value::Seq(channels)),
                 ("m_DataSize", scalar(0)),
             ]),
         ),
+    ];
+    if let Some(cm) = compressed_mesh {
+        body.push(("m_CompressedMesh", cm));
+    }
+    body.extend([
         (
             "m_LocalAABB",
             map(vec![
@@ -488,7 +871,8 @@ fn serialized_mesh_body_for_bundle(
                 ),
             ]),
         ),
-    ]
+    ]);
+    body
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,6 +885,7 @@ fn documents_inner(
     strip_unreferenced_previews: bool,
     mut clip_payloads_out: Option<&mut Vec<Vec<u8>>>,
     mut bundle_stream: Option<(&str, &mut Vec<u8>)>,
+    needed_ids: Option<&std::collections::HashSet<i64>>,
 ) -> Vec<Document> {
     let mut docs = Vec::with_capacity(
         model.materials.len() + model.meshes.len() + model.clips.len() + model.nodes.len() * 2 + 2,
@@ -601,6 +986,9 @@ fn documents_inner(
     };
 
     for (index, mesh) in model.meshes.iter().enumerate() {
+        if needed_ids.is_some_and(|ids| !ids.contains(&mesh.file_id.id)) {
+            continue;
+        }
         let mut body = if let Some((res_s_internal, res_s_buf)) = bundle_stream.as_mut() {
             serialized_mesh_body_for_bundle(model, mesh, res_s_internal, res_s_buf)
         } else {
@@ -669,6 +1057,9 @@ fn documents_inner(
     // and YAML-parsed once while still warning per clip on missing masks.
     let mut mask_cache: FxHashMap<&str, Option<Vec<(String, f32)>>> = FxHashMap::default();
     for (clip_index, clip) in model.clips.iter().enumerate() {
+        if needed_ids.is_some_and(|ids| !ids.contains(&clip.file_id.id)) {
+            continue;
+        }
         if strip_unreferenced_previews
             && clip.preview
             && !referenced_previews.contains(&clip.file_id.id)
@@ -712,9 +1103,9 @@ fn documents_inner(
             clip_index
         };
         let mut document = if defer_clips {
-            clip_document_inner(clip, mask, Some((&guid_text, deferred_index)))
+            clip_document_inner(clip, mask, Some((&guid_text, deferred_index)), false)
         } else {
-            clip_document(clip, mask)
+            clip_document_inner(clip, mask, None, bundle_stream.is_some())
         };
         if let (false, Value::Map(map)) = (clip.legacy, &mut document.body) {
             if let Some(avatar) = &human_avatar {
@@ -1546,14 +1937,40 @@ fn avatar_body(model: &ImportedModel, auto_generate: bool) -> Vec<(&'static str,
     body
 }
 
-fn clip_document(clip: &ModelClip, mask: Option<&[(String, f32)]>) -> Document {
-    clip_document_inner(clip, mask, None)
+fn collapse_exact_constant_curve<const N: usize>(
+    keys: &[Key<N>],
+    slopes: curves::Slopes<N>,
+) -> (Vec<Key<N>>, curves::Slopes<N>) {
+    if keys.len() < 3 || slopes.len() != keys.len() {
+        return (keys.to_vec(), slopes);
+    }
+    let first = keys[0].value;
+    let zero = [0.0f32; N];
+    let is_exact_constant = keys.iter().all(|k| k.value == first)
+        && slopes
+            .iter()
+            .all(|(in_s, out_s)| *in_s == zero && *out_s == zero);
+    if is_exact_constant {
+        (
+            vec![
+                keys[0],
+                Key {
+                    time: keys[keys.len() - 1].time,
+                    value: first,
+                },
+            ],
+            vec![(zero, zero); 2],
+        )
+    } else {
+        (keys.to_vec(), slopes)
+    }
 }
 
 fn clip_document_inner(
     clip: &ModelClip,
     mask: Option<&[(String, f32)]>,
     deferred: Option<(&str, usize)>,
+    for_bundle: bool,
 ) -> Document {
     fn axes<const N: usize>(names: &[&'static str; N], v: [f32; N]) -> Value {
         // A float curve's values are plain numbers.
@@ -1567,23 +1984,36 @@ fn clip_document_inner(
         keys: &[Key<N>],
         slopes: curves::Slopes<N>,
         names: &[&'static str; N],
+        compact_unweighted: bool,
     ) -> Value {
         let third = [1.0 / 3.0; N];
         let frames = keys
             .iter()
             .zip(slopes)
             .map(|(key, (incoming, outgoing))| {
-                map(vec![
-                    ("serializedVersion", scalar(3)),
-                    ("time", scalar(key.time)),
-                    ("value", axes(names, key.value)),
-                    ("inSlope", axes(names, incoming)),
-                    ("outSlope", axes(names, outgoing)),
-                    ("tangentMode", scalar(0)),
-                    ("weightedMode", scalar(0)),
-                    ("inWeight", axes(names, third)),
-                    ("outWeight", axes(names, third)),
-                ])
+                if compact_unweighted {
+                    // Unweighted imported keyframes carry default `tangentMode = 0`,
+                    // `weightedMode = 0`, and `inWeight = outWeight = 1/3`, which the runtime
+                    // reader defaults identically when omitted.
+                    map(vec![
+                        ("time", scalar(key.time)),
+                        ("value", axes(names, key.value)),
+                        ("inSlope", axes(names, incoming)),
+                        ("outSlope", axes(names, outgoing)),
+                    ])
+                } else {
+                    map(vec![
+                        ("serializedVersion", scalar(3)),
+                        ("time", scalar(key.time)),
+                        ("value", axes(names, key.value)),
+                        ("inSlope", axes(names, incoming)),
+                        ("outSlope", axes(names, outgoing)),
+                        ("tangentMode", scalar(0)),
+                        ("weightedMode", scalar(0)),
+                        ("inWeight", axes(names, third)),
+                        ("outWeight", axes(names, third)),
+                    ])
+                }
             })
             .collect();
         map(vec![
@@ -1702,29 +2132,76 @@ fn clip_document_inner(
                 )),
             )
         } else {
+            // Humanoid model clips retain dense per-frame transform curves at import time so
+            // muscle retargeting runs on smooth source transforms. When serializing directly into
+            // a player AssetBundle, reduce redundant constant/collinear transform keys using
+            // tight tolerances (or lossless constant-curve collapse when compression is Off) so
+            // muscle retargeting evaluates identically without multi-megabyte dense keyframe arrays.
+            let reduce_human_bundle = for_bundle && clip.human_transforms.is_some();
+            let step = if clip.sample_rate > 0.0 {
+                1.0 / clip.sample_rate
+            } else {
+                1.0 / 30.0
+            };
+            let human_tols = clip.human_key_reduction.map(|err| {
+                let pos_tol = err.clamp(1e-5, 0.005);
+                let rot_tol = (err * 100.0).clamp(0.05, 0.5);
+                (pos_tol, rot_tol)
+            });
+
             for node in &clip.curves {
                 if !clip_keeps_node(clip, mask, &node.path) {
                     continue;
                 }
                 if !node.positions.is_empty() {
-                    positions.push(curve(
-                        &node.path,
-                        &node.positions,
-                        node.positions_slopes(),
-                        &XYZ,
-                    ));
+                    let (keys, slopes) = if reduce_human_bundle {
+                        if let Some((pos_tol, _)) = human_tols {
+                            let smooth_slopes = curves::key_slopes(&node.positions, true);
+                            curves::reduce(
+                                &node.positions,
+                                &smooth_slopes,
+                                step,
+                                curves::vector_within(pos_tol),
+                            )
+                        } else {
+                            let slopes = node.positions_slopes();
+                            collapse_exact_constant_curve(&node.positions, slopes)
+                        }
+                    } else {
+                        (node.positions.clone(), node.positions_slopes())
+                    };
+                    positions.push(curve(&node.path, &keys, slopes, &XYZ, for_bundle));
                 }
                 if !node.rotations.is_empty() {
                     let (keys, slopes) = node.rotation_track(clip.smooth);
-                    rotations.push(curve(&node.path, &keys, slopes, &XYZW));
+                    let (keys, slopes) = if reduce_human_bundle {
+                        if let Some((_, rot_tol)) = human_tols {
+                            curves::reduce(&keys, &slopes, step, curves::rotation_within(rot_tol))
+                        } else {
+                            collapse_exact_constant_curve(&keys, slopes)
+                        }
+                    } else {
+                        (keys, slopes)
+                    };
+                    rotations.push(curve(&node.path, &keys, slopes, &XYZW, for_bundle));
                 }
                 if !node.scales.is_empty() {
-                    scales.push(curve(
-                        &node.path,
-                        &node.scales,
-                        node.scales_slopes(clip.smooth),
-                        &XYZ,
-                    ));
+                    let slopes = node.scales_slopes(clip.smooth);
+                    let (keys, slopes) = if reduce_human_bundle {
+                        if let Some((pos_tol, _)) = human_tols {
+                            curves::reduce(
+                                &node.scales,
+                                &slopes,
+                                step,
+                                curves::vector_within(pos_tol),
+                            )
+                        } else {
+                            collapse_exact_constant_curve(&node.scales, slopes)
+                        }
+                    } else {
+                        (node.scales.clone(), slopes)
+                    };
+                    scales.push(curve(&node.path, &keys, slopes, &XYZ, for_bundle));
                 }
             }
             let float_curve = |curve: Value, attribute: &str, class_id: i32| {
@@ -1741,8 +2218,18 @@ fn clip_document_inner(
                 .floats
                 .iter()
                 .map(|f| {
+                    let slopes = f.key_slopes();
+                    let (keys, slopes) = if reduce_human_bundle {
+                        if let Some((pos_tol, _)) = human_tols {
+                            curves::reduce(&f.keys, &slopes, step, curves::float_within(pos_tol))
+                        } else {
+                            collapse_exact_constant_curve(&f.keys, slopes)
+                        }
+                    } else {
+                        (f.keys.clone(), slopes)
+                    };
                     float_curve(
-                        curve(&f.path, &f.keys, f.key_slopes(), &[""]),
+                        curve(&f.path, &keys, slopes, &[""], for_bundle),
                         &f.attribute,
                         f.class_id,
                     )
@@ -1751,17 +2238,32 @@ fn clip_document_inner(
             // Parameter curves: on the root's Animator, keys with their own tangents.
             for parameter in &clip.parameters {
                 let key = |k: &CurveKey| {
-                    map(vec![
-                        ("serializedVersion", scalar(3)),
-                        ("time", scalar(k.time)),
-                        ("value", scalar(k.value)),
-                        ("inSlope", scalar(k.in_slope)),
-                        ("outSlope", scalar(k.out_slope)),
-                        ("tangentMode", scalar(k.tangent_mode)),
-                        ("weightedMode", scalar(k.weighted_mode)),
-                        ("inWeight", scalar(k.in_weight)),
-                        ("outWeight", scalar(k.out_weight)),
-                    ])
+                    if for_bundle {
+                        let mut fields = vec![
+                            ("time", scalar(k.time)),
+                            ("value", scalar(k.value)),
+                            ("inSlope", scalar(k.in_slope)),
+                            ("outSlope", scalar(k.out_slope)),
+                        ];
+                        if k.weighted_mode != 0 {
+                            fields.push(("weightedMode", scalar(k.weighted_mode)));
+                            fields.push(("inWeight", scalar(k.in_weight)));
+                            fields.push(("outWeight", scalar(k.out_weight)));
+                        }
+                        map(fields)
+                    } else {
+                        map(vec![
+                            ("serializedVersion", scalar(3)),
+                            ("time", scalar(k.time)),
+                            ("value", scalar(k.value)),
+                            ("inSlope", scalar(k.in_slope)),
+                            ("outSlope", scalar(k.out_slope)),
+                            ("tangentMode", scalar(k.tangent_mode)),
+                            ("weightedMode", scalar(k.weighted_mode)),
+                            ("inWeight", scalar(k.in_weight)),
+                            ("outWeight", scalar(k.out_weight)),
+                        ])
+                    }
                 };
                 let curve = map(vec![
                     (
@@ -2223,6 +2725,11 @@ pub fn mesh_json(mesh: &ModelMesh) -> Json {
 /// Standard base64 with padding.
 pub(crate) fn base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[cfg(test)]
+fn clip_document(clip: &ModelClip, mask: Option<&[(String, f32)]>) -> Document {
+    clip_document_inner(clip, mask, None, false)
 }
 
 #[cfg(test)]
@@ -3148,6 +3655,7 @@ mod tests {
             &db,
             "CAB-mesh/CAB-mesh.resS",
             &mut res_s,
+            None,
         );
         let mesh_doc = docs
             .iter()
@@ -3250,6 +3758,7 @@ mod tests {
             &db,
             "CAB-nan/CAB-nan.resS",
             &mut res_s,
+            None,
         );
         let mesh_doc = docs
             .iter()
@@ -3451,5 +3960,601 @@ mod tests {
             "lex-smallest path Assets/A/tex.PNG must win over Assets/Z/Tex.png"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn documents_for_bundle_mesh_compression_roundtrips_and_controls() {
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{
+            BoneWeight, FileId, ModelBlendFrame, ModelBlendShape, ModelMesh, ModelSettings,
+        };
+        use unbound_bundle::serialized::{
+            documents as read_serialized_docs, write_serialized_file,
+        };
+
+        let make_rich_mesh = |id: i64, name: &str| ModelMesh {
+            name: name.to_string(),
+            file_id: FileId {
+                id,
+                source: FileIdSource::Fixed,
+            },
+            positions: vec![
+                [-1.5, 0.25, 2.0],
+                [1.25, -0.75, 0.5],
+                [0.0, 2.5, -1.0],
+                [0.75, 1.0, 1.5],
+            ],
+            normals: vec![
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+                [0.6, 0.8, 0.0],
+                [-0.36, 0.48, -0.8],
+            ],
+            tangents: vec![
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, -1.0],
+                [0.0, -0.6, 0.8, 1.0],
+                [0.6, 0.0, -0.8, -1.0],
+            ],
+            uvs: vec![
+                vec![[0.0, 0.0], [1.0, 0.5], [0.25, 1.0], [0.75, 0.25]],
+                // Tiled UV1 range > 1.0 exercises extra bit allocation.
+                vec![[-2.0, 0.0], [3.5, 4.25], [1.0, -1.5], [2.25, 3.0]],
+            ],
+            colors: vec![
+                [1.0, 0.0, 0.5, 1.0],
+                [0.25, 0.75, 1.0, 0.5],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0, 0.25],
+            ],
+            submeshes: vec![vec![0, 1, 2], vec![0, 2, 3]],
+            bone_weights: vec![
+                BoneWeight {
+                    bones: [3, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+                BoneWeight {
+                    bones: [1, 4, 0, 0],
+                    weights: [0.6, 0.4, 0.0, 0.0],
+                },
+                BoneWeight {
+                    bones: [0, 2, 5, 0],
+                    weights: [0.5, 0.3, 0.2, 0.0],
+                },
+                BoneWeight {
+                    bones: [2, 1, 6, 7],
+                    weights: [0.25, 0.25, 0.25, 0.25],
+                },
+            ],
+            bind_poses: vec![[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ]],
+            bounds_min: [-1.5, -0.75, -1.0],
+            bounds_max: [1.25, 2.5, 2.0],
+            blend_shapes: vec![ModelBlendShape {
+                name: "Smile".to_string(),
+                frames: vec![ModelBlendFrame {
+                    weight: 100.0,
+                    vertices: vec![[0.0, 0.1, 0.0], [0.0; 3], [0.0; 3], [0.0; 3]],
+                    normals: Vec::new(),
+                    tangents: Vec::new(),
+                }],
+            }],
+        };
+
+        let guid = unbound_yaml::Guid::parse("66666666666666666666666666666666").unwrap();
+        let db = unbound_project::AssetDb::default();
+
+        for (mc, pos_tol, norm_tol, uv_tol, col_tol) in [
+            (1u8, 1e-4f32, 0.01f32, 5e-4f32, 0.01f32),
+            (2u8, 5e-4f32, 0.03f32, 0.02f32, 0.03f32),
+            (3u8, 0.02f32, 0.10f32, 0.06f32, 0.08f32),
+        ] {
+            let mut settings = ModelSettings::read(&Value::Null);
+            settings.mesh_compression = mc;
+            let src = make_rich_mesh(4300000, "RichMesh");
+            let model = unbound_assets::ImportedModel {
+                name: "RichModel".to_string(),
+                settings,
+                materials: Vec::new(),
+                meshes: vec![src.clone()],
+                nodes: Vec::new(),
+                clips: Vec::new(),
+                avatar: None,
+                animator: None,
+                lod_group: None,
+                file_order: Vec::new(),
+                human_description: None,
+                scale: 1.0,
+                warnings: Vec::new(),
+                user_properties: Vec::new(),
+                animated_user_properties: Vec::new(),
+                takes: Vec::new(),
+                root_node_name: None,
+                file_id_table: Default::default(),
+                read_error: None,
+            };
+            let mut res_s = Vec::new();
+            let docs = super::documents_for_bundle(
+                guid,
+                "Assets/Rich.fbx",
+                &model,
+                &db,
+                "CAB-test.resS",
+                &mut res_s,
+                None,
+            );
+            assert!(
+                res_s.is_empty(),
+                "compressed mesh (mc={mc}) must not dump uncompressed vertices into .resS"
+            );
+            let written = write_serialized_file("6000.0.71f1", 13, &docs, &[])
+                .expect("write_serialized_file");
+            let decoded_docs = read_serialized_docs(&written.bytes).expect("read_serialized_docs");
+            let mesh_doc = decoded_docs
+                .iter()
+                .find(|d| d.class_id == super::MESH)
+                .expect("mesh doc");
+            assert_eq!(
+                mesh_doc
+                    .body
+                    .get("m_MeshCompression")
+                    .and_then(Value::as_i64),
+                Some(mc as i64)
+            );
+            let parsed = unbound_assets::serialized_mesh::read_mesh(&mesh_doc.body)
+                .expect("read_mesh compressed");
+            assert_eq!(parsed.positions.len(), src.positions.len());
+            for (got, want) in parsed.positions.iter().zip(&src.positions) {
+                for k in 0..3 {
+                    assert!(
+                        (got[k] - want[k]).abs() <= pos_tol,
+                        "mc={mc} pos[{k}] got {} want {}",
+                        got[k],
+                        want[k]
+                    );
+                }
+            }
+            assert_eq!(parsed.normals.len(), src.normals.len());
+            for (got, want) in parsed.normals.iter().zip(&src.normals) {
+                let dot = got[0] * want[0] + got[1] * want[1] + got[2] * want[2];
+                assert!(
+                    dot >= 1.0 - norm_tol,
+                    "mc={mc} normal dot {dot} too low: got {got:?} want {want:?}"
+                );
+            }
+            assert_eq!(parsed.tangents.len(), src.tangents.len());
+            for (got, want) in parsed.tangents.iter().zip(&src.tangents) {
+                assert_eq!(
+                    got[3], want[3],
+                    "mc={mc} tangent handedness sign must match"
+                );
+                let dot = got[0] * want[0] + got[1] * want[1] + got[2] * want[2];
+                assert!(
+                    dot >= 1.0 - norm_tol,
+                    "mc={mc} tangent dot {dot} too low: got {got:?} want {want:?}"
+                );
+            }
+            for ch in 0..2 {
+                assert_eq!(parsed.uvs[ch].len(), src.uvs[ch].len());
+                for (got, want) in parsed.uvs[ch].iter().zip(&src.uvs[ch]) {
+                    for k in 0..2 {
+                        assert!(
+                            (got[k] - want[k]).abs() <= uv_tol,
+                            "mc={mc} uv{ch}[{k}] got {} want {}",
+                            got[k],
+                            want[k]
+                        );
+                    }
+                }
+            }
+            assert_eq!(parsed.colors.len(), src.colors.len());
+            for (got, want) in parsed.colors.iter().zip(&src.colors) {
+                for k in 0..4 {
+                    assert!(
+                        (got[k] - want[k]).abs() <= col_tol,
+                        "mc={mc} color[{k}] got {} want {}",
+                        got[k],
+                        want[k]
+                    );
+                }
+            }
+            assert_eq!(parsed.bone_weights.len(), src.bone_weights.len());
+            for (v, want) in src.bone_weights.iter().enumerate() {
+                let sum: f32 = parsed.bone_weights[v].iter().sum();
+                assert!((sum - 1.0).abs() <= 1e-4, "mc={mc} bone weights sum={sum}");
+                for slot in 0..4 {
+                    if want.weights[slot] > 0.0 {
+                        let b = u32::from(want.bones[slot]);
+                        let matched = (0..4)
+                            .find(|&j| {
+                                parsed.bone_indices[v][j] == b && parsed.bone_weights[v][j] > 0.0
+                            })
+                            .expect("matching bone index");
+                        assert!(
+                            (parsed.bone_weights[v][matched] - want.weights[slot]).abs() <= 0.05,
+                            "mc={mc} bone {b} weight mismatch: got {} want {}",
+                            parsed.bone_weights[v][matched],
+                            want.weights[slot]
+                        );
+                    }
+                }
+            }
+            assert_eq!(parsed.indices, vec![0, 1, 2, 0, 2, 3]);
+            assert_eq!(parsed.submeshes, vec![[0, 3, 0, 0], [3, 3, 0, 0]]);
+            // Blendshapes are preserved alongside compressed vertices.
+            assert_eq!(
+                mesh_doc
+                    .body
+                    .get("m_Shapes")
+                    .and_then(|s| s.get("channels"))
+                    .and_then(Value::as_seq)
+                    .map(<[Value]>::len),
+                Some(1)
+            );
+        }
+
+        // Control 1: mesh_compression == 0 keeps uncompressed vertices in .resS.
+        let mut settings_off = ModelSettings::read(&Value::Null);
+        settings_off.mesh_compression = 0;
+        let model_off = unbound_assets::ImportedModel {
+            name: "Uncompressed".to_string(),
+            settings: settings_off,
+            materials: Vec::new(),
+            meshes: vec![
+                make_rich_mesh(4300000, "Included"),
+                make_rich_mesh(4300002, "Excluded"),
+            ],
+            nodes: Vec::new(),
+            clips: Vec::new(),
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+        let mut res_s_all = Vec::new();
+        let _ = super::documents_for_bundle(
+            guid,
+            "Assets/Uncomp.fbx",
+            &model_off,
+            &db,
+            "CAB-all.resS",
+            &mut res_s_all,
+            None,
+        );
+        let mut res_s_one = Vec::new();
+        let needed: std::collections::HashSet<i64> = [4300000].into_iter().collect();
+        let docs_one = super::documents_for_bundle(
+            guid,
+            "Assets/Uncomp.fbx",
+            &model_off,
+            &db,
+            "CAB-one.resS",
+            &mut res_s_one,
+            Some(&needed),
+        );
+        assert!(
+            !res_s_one.is_empty() && res_s_one.len() < res_s_all.len(),
+            "needed_ids filter must avoid dumping unrequested meshes into .resS"
+        );
+        assert_eq!(
+            docs_one
+                .iter()
+                .filter(|d| d.class_id == super::MESH)
+                .count(),
+            1
+        );
+
+        // Control 2: non-finite vertex position falls back cleanly to uncompressed (m_MeshCompression == 0).
+        let mut bad_mesh = make_rich_mesh(4300000, "BadVert");
+        bad_mesh.positions[1][0] = f32::NAN;
+        let mut settings_hi = ModelSettings::read(&Value::Null);
+        settings_hi.mesh_compression = 3;
+        let bad_model = unbound_assets::ImportedModel {
+            name: "BadModel".to_string(),
+            settings: settings_hi,
+            materials: Vec::new(),
+            meshes: vec![bad_mesh],
+            nodes: Vec::new(),
+            clips: Vec::new(),
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+        let mut res_s_bad = Vec::new();
+        let bad_docs = super::documents_for_bundle(
+            guid,
+            "Assets/Bad.fbx",
+            &bad_model,
+            &db,
+            "CAB-bad.resS",
+            &mut res_s_bad,
+            None,
+        );
+        let bad_doc = bad_docs.iter().find(|d| d.class_id == super::MESH).unwrap();
+        assert_eq!(
+            bad_doc
+                .body
+                .get("m_MeshCompression")
+                .and_then(Value::as_i64),
+            Some(0),
+            "non-finite vertex data must fall back to uncompressed streams"
+        );
+        assert!(!res_s_bad.is_empty());
+    }
+
+    #[test]
+    fn documents_for_bundle_reduces_humanoid_clip_curves_and_compacts_keyframes() {
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{
+            ClipMask, ClipSettings, FileId, Key, ModelClip, ModelSettings, NodeCurves,
+        };
+
+        let sample_count = 121usize;
+        let sample_rate = 30.0f32;
+        let const_pos: Vec<Key<3>> = (0..sample_count)
+            .map(|i| Key {
+                time: i as f32 / sample_rate,
+                value: [1.5, -2.0, 0.25],
+            })
+            .collect();
+        let linear_pos: Vec<Key<3>> = (0..sample_count)
+            .map(|i| {
+                let t = i as f32 / sample_rate;
+                Key {
+                    time: t,
+                    value: [t * 2.0, 0.0, -t],
+                }
+            })
+            .collect();
+        // Control: non-linear sinusoidal curve must retain enough keys to evaluate accurately.
+        let wave_pos: Vec<Key<3>> = (0..sample_count)
+            .map(|i| {
+                let t = i as f32 / sample_rate;
+                Key {
+                    time: t,
+                    value: [(t * std::f32::consts::TAU * 0.5).sin(), 0.0, 0.0],
+                }
+            })
+            .collect();
+        let const_rot: Vec<Key<4>> = (0..sample_count)
+            .map(|i| Key {
+                time: i as f32 / sample_rate,
+                value: [0.0, 0.0, 0.0, 1.0],
+            })
+            .collect();
+
+        let make_clip = |human_key_reduction: Option<f32>| ModelClip {
+            file_id: FileId {
+                id: 7400000,
+                source: FileIdSource::Fixed,
+            },
+            name: "HumanoidIdle".to_string(),
+            sample_rate,
+            take_start: 0.0,
+            length: (sample_count - 1) as f32 / sample_rate,
+            legacy: false,
+            preview: false,
+            wrap_mode: 0,
+            loop_time: false,
+            loop_blend: false,
+            cycle_offset: 0.0,
+            settings: ClipSettings::default(),
+            curves: vec![
+                NodeCurves {
+                    path: "Hips/ConstBone".to_string(),
+                    positions: const_pos.clone(),
+                    rotations: const_rot.clone(),
+                    scales: Vec::new(),
+                    position_slopes: Vec::new(),
+                    rotation_slopes: Vec::new(),
+                    scale_slopes: Vec::new(),
+                },
+                NodeCurves {
+                    path: "Hips/LinearBone".to_string(),
+                    positions: linear_pos.clone(),
+                    rotations: Vec::new(),
+                    scales: Vec::new(),
+                    position_slopes: Vec::new(),
+                    rotation_slopes: Vec::new(),
+                    scale_slopes: Vec::new(),
+                },
+                NodeCurves {
+                    path: "Hips/WaveBone".to_string(),
+                    positions: wave_pos.clone(),
+                    rotations: Vec::new(),
+                    scales: Vec::new(),
+                    position_slopes: Vec::new(),
+                    rotation_slopes: Vec::new(),
+                    scale_slopes: Vec::new(),
+                },
+            ],
+            floats: Vec::new(),
+            parameters: Vec::new(),
+            events: Vec::new(),
+            smooth: true,
+            mask: ClipMask::None,
+            human_transforms: Some(vec![
+                "Hips/ConstBone".to_string(),
+                "Hips/LinearBone".to_string(),
+                "Hips/WaveBone".to_string(),
+            ]),
+            human_transform_channels: Vec::new(),
+            human_key_reduction,
+            human_parts_off: 0,
+            human_clip_range: None,
+            additive_reference: Default::default(),
+        };
+
+        let guid = unbound_yaml::Guid::parse("77777777777777777777777777777777").unwrap();
+        let db = unbound_project::AssetDb::default();
+        let mut settings = ModelSettings::read(&Value::Null);
+        settings.animation_type = 3;
+
+        let build_clip_doc = |reduction: Option<f32>| {
+            let model = unbound_assets::ImportedModel {
+                name: "HumanModel".to_string(),
+                settings: settings.clone(),
+                materials: Vec::new(),
+                meshes: Vec::new(),
+                nodes: Vec::new(),
+                clips: vec![make_clip(reduction)],
+                avatar: None,
+                animator: None,
+                lod_group: None,
+                file_order: Vec::new(),
+                human_description: None,
+                scale: 1.0,
+                warnings: Vec::new(),
+                user_properties: Vec::new(),
+                animated_user_properties: Vec::new(),
+                takes: Vec::new(),
+                root_node_name: None,
+                file_id_table: Default::default(),
+                read_error: None,
+            };
+            let mut res_s = Vec::new();
+            let docs = super::documents_for_bundle(
+                guid,
+                "Assets/Human.fbx",
+                &model,
+                &db,
+                "CAB-h.resS",
+                &mut res_s,
+                None,
+            );
+            docs.into_iter()
+                .find(|d| d.class_id == super::ANIMATION_CLIP)
+                .expect("AnimationClip doc")
+        };
+
+        let pos_curve_keys = |doc: &unbound_yaml::Document, path: &str| -> Vec<Value> {
+            doc.body
+                .get("m_PositionCurves")
+                .and_then(Value::as_seq)
+                .unwrap()
+                .iter()
+                .find(|c| c.get("path").and_then(Value::as_str) == Some(path))
+                .and_then(|c| c.get("curve"))
+                .and_then(|c| c.get("m_Curve"))
+                .and_then(Value::as_seq)
+                .unwrap()
+                .to_vec()
+        };
+
+        let eval_hermite_x = |frames: &[Value], t: f32| -> f32 {
+            let f = |v: &Value, k: &str| -> f32 {
+                v.get(k)
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0)
+            };
+            let fx = |v: &Value, k: &str| -> f32 {
+                v.get(k)
+                    .and_then(|m| m.get("x"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0)
+            };
+            for pair in frames.windows(2) {
+                let t0 = f(&pair[0], "time");
+                let t1 = f(&pair[1], "time");
+                if t >= t0 - 1e-5 && t <= t1 + 1e-5 {
+                    let dt = (t1 - t0).max(1e-6);
+                    let u = ((t - t0) / dt).clamp(0.0, 1.0);
+                    let u2 = u * u;
+                    let u3 = u2 * u;
+                    let p0 = fx(&pair[0], "value");
+                    let p1 = fx(&pair[1], "value");
+                    let m0 = fx(&pair[0], "outSlope") * dt;
+                    let m1 = fx(&pair[1], "inSlope") * dt;
+                    return (2.0 * u3 - 3.0 * u2 + 1.0) * p0
+                        + (u3 - 2.0 * u2 + u) * m0
+                        + (-2.0 * u3 + 3.0 * u2) * p1
+                        + (u3 - u2) * m1;
+                }
+            }
+            fx(frames.last().unwrap(), "value")
+        };
+
+        // 1. Optimal / KeyframeReduction enabled (human_key_reduction = Some(0.005)):
+        let reduced_doc = build_clip_doc(Some(0.005));
+        let const_frames = pos_curve_keys(&reduced_doc, "Hips/ConstBone");
+        let linear_frames = pos_curve_keys(&reduced_doc, "Hips/LinearBone");
+        let wave_frames = pos_curve_keys(&reduced_doc, "Hips/WaveBone");
+        assert_eq!(
+            const_frames.len(),
+            2,
+            "constant curve must collapse to 2 keys"
+        );
+        assert!(
+            linear_frames.len() <= 5,
+            "collinear 121-frame curve must reduce to minimal span keys, got {}",
+            linear_frames.len()
+        );
+        for key in &linear_pos {
+            let got = eval_hermite_x(&linear_frames, key.time);
+            assert!(
+                (got - key.value[0]).abs() <= 1e-4,
+                "linear curve drift at t={}: got {got}, want {}",
+                key.time,
+                key.value[0]
+            );
+        }
+        assert!(
+            wave_frames.len() > 4 && wave_frames.len() < sample_count,
+            "non-collinear sine wave must keep interior keys (control), got {}",
+            wave_frames.len()
+        );
+        // Verify compact unweighted keyframes omit constant default editor/weight fields.
+        let kf0 = &wave_frames[0];
+        assert!(kf0.get("inWeight").is_none());
+        assert!(kf0.get("outWeight").is_none());
+        assert!(kf0.get("weightedMode").is_none());
+        assert!(kf0.get("tangentMode").is_none());
+        assert!(kf0.get("serializedVersion").is_none());
+        // Verify evaluated sine wave stays within the 0.5% reduction tolerance across all 121 sample times.
+        for key in &wave_pos {
+            let got = eval_hermite_x(&wave_frames, key.time);
+            assert!(
+                (got - key.value[0]).abs() <= 0.005,
+                "wave curve drift at t={}: got {got}, want {}",
+                key.time,
+                key.value[0]
+            );
+        }
+
+        // 2. Control: compression Off (`human_key_reduction = None`) collapses ONLY exact
+        // constant curves and preserves all animated keyframes verbatim.
+        let off_doc = build_clip_doc(None);
+        assert_eq!(
+            pos_curve_keys(&off_doc, "Hips/ConstBone").len(),
+            2,
+            "exact constant curve collapses losslessly even when compression is Off"
+        );
+        assert_eq!(
+            pos_curve_keys(&off_doc, "Hips/WaveBone").len(),
+            sample_count,
+            "animated curve preserves all keys when compression is Off (control)"
+        );
     }
 }
