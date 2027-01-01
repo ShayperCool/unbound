@@ -4172,8 +4172,17 @@ Shader "Tests/LitStreamMask" {
 
         backend.read_pixels(rt_h, [0, 0, 8, 8], false).unwrap()
     };
+    let assert_center_normal = |pixels: &[u8], blue: u8| {
+        let center = &pixels[4 * (4 * 8 + 4)..][..4];
+        // The zero X/Y components encode to 0.5, halfway between two UNORM8 values.
+        assert!(
+            matches!(&center[..2], [127..=128, 127..=128]),
+            "unexpected encoded normal {center:?}"
+        );
+        assert_eq!(&center[2..], &[blue, 255]);
+    };
     let lit_pixels = draw(&[mat_unlit, mat_lit]);
-    assert_eq!(&lit_pixels[4 * (4 * 8 + 4)..][..4], &[128, 128, 255, 255]);
+    assert_center_normal(&lit_pixels, 255);
     {
         let guard = masks.read().unwrap();
         let unlit_mask = *guard
@@ -4195,6 +4204,9 @@ Shader "Tests/LitStreamMask" {
     }
 
     assert!(!backend.material_needs_normal_tangent(mat_unlit));
+    // Packing again with the published unlit mask drops the normal. The lit
+    // pass now sees the -Z fallback, exactly the failure a stale mask would cause.
+    assert_center_normal(&draw(&[mat_unlit, mat_lit]), 0);
 
     // Same name and material handle, only the shader source changes. The first
     // packing decision precedes publication of any mask from the new programs.
