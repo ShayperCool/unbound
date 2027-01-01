@@ -846,9 +846,17 @@ namespace UnityEngine
         internal NameMatches Lookup(string name)
         {
             bool lower = (m_PathFlags & PathFlagLowerCase) != 0;
-            if (!name.Contains('\\') && (!lower || !name.AsSpan().ContainsAnyInRange('A', 'Z')))
-                return LookupNormalized(name.AsMemory());
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                if (c == '\\' || (lower && AsciiLower(c) != c))
+                    return NormalizeAndLookup(name, lower);
+            }
+            return LookupNormalized(name.AsMemory());
+        }
 
+        NameMatches NormalizeAndLookup(string name, bool lower)
+        {
             var buffer = ArrayPool<char>.Shared.Rent(name.Length);
             try
             {
