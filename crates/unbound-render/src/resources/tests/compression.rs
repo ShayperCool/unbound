@@ -1043,10 +1043,21 @@ fn decode_blocks_mobile_tracks_non_hdr_expansion_counter() {
     );
 }
 
-#[test]
-fn upload_texture_with_respects_custom_allocator_for_npot_etc2() {
-    let _gpu_lock = crate::gpu_test_lock();
-    let mut tested = 0usize;
+/// Runs `body` sequentially on each headless GPU backend (`PRIMARY`, `GL`) that exposes an
+/// adapter, opening a device with `adapter.features() & wanted_features` and `adapter.limits()`.
+///
+/// Returns `0` only when no headless GPU adapter is available on the host (e.g. headless CI
+/// runners without Vulkan/EGL drivers), so callers can skip cleanly with an informative
+/// `eprintln!`. If one or more adapters are discovered but every `request_device` call fails,
+/// panics with the errors so broken device creation cannot masquerade as an adapter-less host.
+fn for_each_headless_compression_device(
+    label: &'static str,
+    wanted_features: wgpu::Features,
+    mut body: impl FnMut(&wgpu::Adapter, &wgpu::Device, &wgpu::Queue),
+) -> usize {
+    let mut found_adapters = 0usize;
+    let mut tested_adapters = 0usize;
+    let mut device_errors = Vec::new();
     for backends in [wgpu::Backends::PRIMARY, wgpu::Backends::GL] {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
@@ -1060,67 +1071,94 @@ fn upload_texture_with_respects_custom_allocator_for_npot_etc2() {
         else {
             continue;
         };
-        let wanted = wgpu::Features::TEXTURE_COMPRESSION_ETC2;
-        let Ok((device, queue)) =
-            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("custom-allocator-npot-etc2-test"),
-                required_features: adapter.features() & wanted,
-                required_limits: adapter.limits(),
-                ..Default::default()
-            }))
-        else {
-            continue;
-        };
-        tested += 1;
-
-        // First allocate a real NPOT ETC2 texture via upload_texture (native when ETC2 is
-        // supported, RGBA8 fallback otherwise), then alias it through upload_texture_with as
-        // `CreateExternalTexture` does (`data: empty`, `allocate: |_| existing.clone()`).
-        let (w, h) = (137i32, 91i32);
-        let initial = owned::Texture {
-            width: w,
-            height: h,
-            format: texture_format::ETC_RGB_DATA,
-            mip_count: 1,
-            layers: 1,
-            dimension: 2,
-            data: vec![0u8; (w as u32).div_ceil(4) as usize * (h as u32).div_ceil(4) as usize * 8],
-            ..owned::Texture::default()
-        };
-        let original = crate::resources::upload_texture(&device, &queue, None, &initial, 1);
-
-        let alias_pkt = owned::Texture {
-            width: w,
-            height: h,
-            format: texture_format::ETC_RGB_DATA,
-            mip_count: 1,
-            layers: 1,
-            dimension: 2,
-            data: Vec::new(),
-            ..owned::Texture::default()
-        };
-        let mut allocator_called = false;
-        let aliased = crate::resources::upload_texture_with(
-            &device,
-            &queue,
-            None,
-            &alias_pkt,
-            2,
-            &mut |_| {
-                allocator_called = true;
-                original.texture.clone()
-            },
-        );
+        found_adapters += 1;
+        let info = adapter.get_info();
+        match crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some(label),
+            required_features: adapter.features() & wanted_features,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) {
+            Ok((device, queue)) => {
+                tested_adapters += 1;
+                body(&adapter, &device, &queue);
+            }
+            Err(err) => device_errors.push(format!("{:?} ({}): {err}", info.backend, info.name)),
+        }
+    }
+    if found_adapters > 0 {
         assert!(
-            allocator_called,
-            "upload_texture_with must invoke caller-supplied allocate closure for NPOT ETC2"
-        );
-        assert_eq!(
-            aliased.texture, original.texture,
-            "upload_texture_with must return the aliased texture rather than allocating a new one"
+            tested_adapters >= 1,
+            "{label}: discovered {found_adapters} headless GPU adapter(s) but request_device failed on all of them: {}",
+            device_errors.join("; ")
         );
     }
-    assert!(tested >= 1);
+    tested_adapters
+}
+
+#[test]
+fn upload_texture_with_respects_custom_allocator_for_npot_etc2() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let tested = for_each_headless_compression_device(
+        "custom-allocator-npot-etc2-test",
+        wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+        |_adapter, device, queue| {
+            // First allocate a real NPOT ETC2 texture via upload_texture (native when ETC2 is
+            // supported, RGBA8 fallback otherwise), then alias it through upload_texture_with as
+            // `CreateExternalTexture` does (`data: empty`, `allocate: |_| existing.clone()`).
+            let (w, h) = (137i32, 91i32);
+            let initial = owned::Texture {
+                width: w,
+                height: h,
+                format: texture_format::ETC_RGB_DATA,
+                mip_count: 1,
+                layers: 1,
+                dimension: 2,
+                data: vec![
+                    0u8;
+                    (w as u32).div_ceil(4) as usize * (h as u32).div_ceil(4) as usize * 8
+                ],
+                ..owned::Texture::default()
+            };
+            let original = crate::resources::upload_texture(device, queue, None, &initial, 1);
+
+            let alias_pkt = owned::Texture {
+                width: w,
+                height: h,
+                format: texture_format::ETC_RGB_DATA,
+                mip_count: 1,
+                layers: 1,
+                dimension: 2,
+                data: Vec::new(),
+                ..owned::Texture::default()
+            };
+            let mut allocator_called = false;
+            let aliased = crate::resources::upload_texture_with(
+                device,
+                queue,
+                None,
+                &alias_pkt,
+                2,
+                &mut |_| {
+                    allocator_called = true;
+                    original.texture.clone()
+                },
+            );
+            assert!(
+                allocator_called,
+                "upload_texture_with must invoke caller-supplied allocate closure for NPOT ETC2"
+            );
+            assert_eq!(
+                aliased.texture, original.texture,
+                "upload_texture_with must return the aliased texture rather than allocating a new one"
+            );
+        },
+    );
+    if tested == 0 {
+        eprintln!(
+            "skipping upload_texture_with_respects_custom_allocator_for_npot_etc2: no headless GPU adapter available"
+        );
+    }
 }
 
 #[test]
@@ -1262,40 +1300,17 @@ fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
 
     // Probe both PRIMARY (Vulkan/Metal/DX12) and GL (OpenGL/GLES) backends so native compressed
     // hardware paths AND software fallback paths are exercised wherever the host driver supports them.
-    let mut tested_adapters = 0usize;
-    for backends in [wgpu::Backends::PRIMARY, wgpu::Backends::GL] {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
-        });
-        let Ok(adapter) =
-            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            }))
-        else {
-            continue;
-        };
-        let wanted = wgpu::Features::TEXTURE_COMPRESSION_ASTC
-            | wgpu::Features::TEXTURE_COMPRESSION_ETC2
-            | wgpu::Features::TEXTURE_COMPRESSION_BC;
-        let required_features = adapter.features() & wanted;
-        let Ok((device, queue)) =
-            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("compression-gpu-test"),
-                required_features,
-                required_limits: adapter.limits(),
-                ..Default::default()
-            }))
-        else {
-            continue;
-        };
-        tested_adapters += 1;
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("compressed-wrap-readback"),
-            source: wgpu::ShaderSource::Wgsl(
-                r#"
+    let wanted = wgpu::Features::TEXTURE_COMPRESSION_ASTC
+        | wgpu::Features::TEXTURE_COMPRESSION_ETC2
+        | wgpu::Features::TEXTURE_COMPRESSION_BC;
+    let tested_adapters = for_each_headless_compression_device(
+        "compression-gpu-test",
+        wanted,
+        |adapter, device, queue| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("compressed-wrap-readback"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r#"
                 struct Params { uv_min: vec2<f32>, uv_scale: vec2<f32>, lod: f32, _pad: f32 };
                 @group(0) @binding(0) var tex: texture_2d<f32>;
                 @group(0) @binding(1) var samp: sampler;
@@ -1327,332 +1342,338 @@ fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
                     return textureSampleLevel(tex, samp, uv, params.lod);
                 }
                 "#
-                .into(),
-            ),
-        });
-
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("compressed-wrap-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compressed-wrap-pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("compressed-wrap-pso"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let rt_size = 64u32;
-        let rt = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("compressed-wrap-rt"),
-            size: wgpu::Extent3d {
-                width: rt_size,
-                height: rt_size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let rt_view = rt.create_view(&Default::default());
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("compressed-wrap-readback"),
-            size: (rt_size * rt_size * 4) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-        let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-        let repeat_params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("repeat-params"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // Repeat: sample uv in [0.0, 2.0] across the exact wrap seam at 1.0 (mip 0)!
-        let repeat_data: [f32; 8] = [0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0];
-        queue.write_buffer(&repeat_params, 0, bytemuck::cast_slice(&repeat_data));
-
-        let clamp_params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("clamp-params"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // ClampToEdge: sample uv in [-0.25, 1.25] past all 4 edges (mip 0)!
-        let clamp_data: [f32; 8] = [-0.25, -0.25, 1.5, 1.5, 0.0, 0.0, 0.0, 0.0];
-        queue.write_buffer(&clamp_params, 0, bytemuck::cast_slice(&clamp_data));
-
-        let view_formats_supported = adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
-
-        for (name, pkt, truth, expected_native_fmt) in &packets {
-            let gpu = crate::resources::upload_texture_with_options(
-                &device,
-                &queue,
-                None,
-                pkt,
-                1,
-                false,
-                view_formats_supported,
-                false,
-                &mut |desc| device.create_texture(desc),
-            );
-            let expected_native = device
-                .features()
-                .contains(expected_native_fmt.required_features());
-            if expected_native {
-                assert_eq!(
-                    gpu.texture.format(),
-                    *expected_native_fmt,
-                    "{name} on {:?} must upload natively as {expected_native_fmt:?} (NOT RGBA8)",
-                    adapter.get_info().backend
-                );
-            } else {
-                assert_eq!(gpu.texture.format(), wgpu::TextureFormat::Rgba8Unorm);
-            }
-            assert_eq!(
-                (gpu.texture.size().width, gpu.texture.size().height),
-                (pkt.width as u32, pkt.height as u32),
-                "{name} must preserve exact logical texture dimensions"
-            );
-            assert_eq!(
-                gpu.texture.mip_level_count(),
-                pkt.mip_count as u32,
-                "{name} must preserve mip level count"
-            );
-            if texture_format::block_color(pkt.format) && view_formats_supported {
-                assert!(
-                    gpu.srgb_view.is_some(),
-                    "{name} color compressed texture must expose srgb_view when view_formats are supported"
-                );
-            }
-
-            for (mode_name, sampler, params_buf, uv_min, uv_scale, is_repeat) in [
-                (
-                    "Repeat",
-                    &repeat_sampler,
-                    &repeat_params,
-                    0.0f32,
-                    2.0f32,
-                    true,
+                    .into(),
                 ),
-                (
-                    "ClampToEdge",
-                    &clamp_sampler,
-                    &clamp_params,
-                    -0.25f32,
-                    1.5f32,
+            });
+
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("compressed-wrap-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("compressed-wrap-pl"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("compressed-wrap-pso"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+            let rt_size = 64u32;
+            let rt = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("compressed-wrap-rt"),
+                size: wgpu::Extent3d {
+                    width: rt_size,
+                    height: rt_size,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let rt_view = rt.create_view(&Default::default());
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("compressed-wrap-readback"),
+                size: (rt_size * rt_size * 4) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
+                ..Default::default()
+            });
+            let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
+                ..Default::default()
+            });
+            let repeat_params = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("repeat-params"),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            // Repeat: sample uv in [0.0, 2.0] across the exact wrap seam at 1.0 (mip 0)!
+            let repeat_data: [f32; 8] = [0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0];
+            queue.write_buffer(&repeat_params, 0, bytemuck::cast_slice(&repeat_data));
+
+            let clamp_params = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("clamp-params"),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            // ClampToEdge: sample uv in [-0.25, 1.25] past all 4 edges (mip 0)!
+            let clamp_data: [f32; 8] = [-0.25, -0.25, 1.5, 1.5, 0.0, 0.0, 0.0, 0.0];
+            queue.write_buffer(&clamp_params, 0, bytemuck::cast_slice(&clamp_data));
+
+            let view_formats_supported = adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+
+            for (name, pkt, truth, expected_native_fmt) in &packets {
+                let gpu = crate::resources::upload_texture_with_options(
+                    device,
+                    queue,
+                    None,
+                    pkt,
+                    1,
                     false,
-                ),
-            ] {
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("compressed-wrap-bg"),
-                    layout: &bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&gpu.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: params_buf.as_entire_binding(),
-                        },
-                    ],
-                });
-                let mut encoder = device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("compressed-wrap-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &rt_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
+                    view_formats_supported,
+                    false,
+                    &mut |desc| device.create_texture(desc),
+                );
+                let expected_native = device
+                    .features()
+                    .contains(expected_native_fmt.required_features());
+                if expected_native {
+                    assert_eq!(
+                        gpu.texture.format(),
+                        *expected_native_fmt,
+                        "{name} on {:?} must upload natively as {expected_native_fmt:?} (NOT RGBA8)",
+                        adapter.get_info().backend
+                    );
+                } else {
+                    assert_eq!(gpu.texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+                }
+                assert_eq!(
+                    (gpu.texture.size().width, gpu.texture.size().height),
+                    (pkt.width as u32, pkt.height as u32),
+                    "{name} must preserve exact logical texture dimensions"
+                );
+                assert_eq!(
+                    gpu.texture.mip_level_count(),
+                    pkt.mip_count as u32,
+                    "{name} must preserve mip level count"
+                );
+                if texture_format::block_color(pkt.format) && view_formats_supported {
+                    assert!(
+                        gpu.srgb_view.is_some(),
+                        "{name} color compressed texture must expose srgb_view when view_formats are supported"
+                    );
+                }
+
+                for (mode_name, sampler, params_buf, uv_min, uv_scale, is_repeat) in [
+                    (
+                        "Repeat",
+                        &repeat_sampler,
+                        &repeat_params,
+                        0.0f32,
+                        2.0f32,
+                        true,
+                    ),
+                    (
+                        "ClampToEdge",
+                        &clamp_sampler,
+                        &clamp_params,
+                        -0.25f32,
+                        1.5f32,
+                        false,
+                    ),
+                ] {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("compressed-wrap-bg"),
+                        layout: &bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&gpu.view),
                             },
-                        })],
-                        ..Default::default()
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: params_buf.as_entire_binding(),
+                            },
+                        ],
                     });
-                    pass.set_pipeline(&pipeline);
-                    pass.set_bind_group(0, &bg, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &rt,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &readback,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(rt_size * 4),
-                            rows_per_image: Some(rt_size),
-                        },
-                    },
-                    wgpu::Extent3d {
-                        width: rt_size,
-                        height: rt_size,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                queue.submit([encoder.finish()]);
-
-                let slice = readback.slice(..);
-                let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |r| {
-                    let _ = tx.send(r);
-                });
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
-                rx.recv().unwrap().expect("map readback buffer");
-                let actual = slice.get_mapped_range().expect("mapped readback").to_vec();
-                readback.unmap();
-
-                // Verify BOTH global MAE and localized 8x8 tile MAE against exact reference sampling.
-                let (tw, th) = (pkt.width as u32, pkt.height as u32);
-                let mut total_abs_err = 0u64;
-                let mut worst_tile_mae = 0.0f64;
-                for tile_y in (0..rt_size).step_by(8) {
-                    for tile_x in (0..rt_size).step_by(8) {
-                        let mut tile_err = 0u64;
-                        for dy in 0..8 {
-                            for dx in 0..8 {
-                                let px = tile_x + dx;
-                                let py = tile_y + dy;
-                                let u = uv_min + ((px as f32 + 0.5) / rt_size as f32) * uv_scale;
-                                let v = uv_min + ((py as f32 + 0.5) / rt_size as f32) * uv_scale;
-                                let u_wrapped = if is_repeat {
-                                    u.rem_euclid(1.0)
-                                } else {
-                                    u.clamp(0.0, 1.0 - f32::EPSILON)
-                                };
-                                let v_wrapped = if is_repeat {
-                                    v.rem_euclid(1.0)
-                                } else {
-                                    v.clamp(0.0, 1.0 - f32::EPSILON)
-                                };
-                                let sx = ((u_wrapped * tw as f32).floor() as u32).min(tw - 1);
-                                let sy = ((v_wrapped * th as f32).floor() as u32).min(th - 1);
-                                // Allow +/-1 texel nearest-neighbor tie tolerance on exact borders.
-                                let mut best_px_err = u32::MAX;
-                                let actual_idx = ((py * rt_size + px) * 4) as usize;
-                                let a = &actual[actual_idx..actual_idx + 4];
-                                for ox in -1i32..=1 {
-                                    for oy in -1i32..=1 {
-                                        let nx = if is_repeat {
-                                            (sx as i32 + ox).rem_euclid(tw as i32) as u32
-                                        } else {
-                                            (sx as i32 + ox).clamp(0, tw as i32 - 1) as u32
-                                        };
-                                        let ny = if is_repeat {
-                                            (sy as i32 + oy).rem_euclid(th as i32) as u32
-                                        } else {
-                                            (sy as i32 + oy).clamp(0, th as i32 - 1) as u32
-                                        };
-                                        let ti = ((ny * tw + nx) * 4) as usize;
-                                        let t_px = &truth[ti..ti + 4];
-                                        let err: u32 = (0..4)
-                                            .map(|c| (a[c] as i32 - t_px[c] as i32).unsigned_abs())
-                                            .sum();
-                                        best_px_err = best_px_err.min(err);
-                                    }
-                                }
-                                tile_err += u64::from(best_px_err);
-                            }
-                        }
-                        total_abs_err += tile_err;
-                        let tile_mae = tile_err as f64 / (64.0 * 4.0);
-                        worst_tile_mae = worst_tile_mae.max(tile_mae);
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("compressed-wrap-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &rt_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                        pass.set_pipeline(&pipeline);
+                        pass.set_bind_group(0, &bg, &[]);
+                        pass.draw(0..3, 0..1);
                     }
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &rt,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &readback,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(rt_size * 4),
+                                rows_per_image: Some(rt_size),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: rt_size,
+                            height: rt_size,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    queue.submit([encoder.finish()]);
+
+                    let slice = readback.slice(..);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    slice.map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx.send(r);
+                    });
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    rx.recv().unwrap().expect("map readback buffer");
+                    let actual = slice.get_mapped_range().expect("mapped readback").to_vec();
+                    readback.unmap();
+
+                    // Verify BOTH global MAE and localized 8x8 tile MAE against exact reference sampling.
+                    let (tw, th) = (pkt.width as u32, pkt.height as u32);
+                    let mut total_abs_err = 0u64;
+                    let mut worst_tile_mae = 0.0f64;
+                    for tile_y in (0..rt_size).step_by(8) {
+                        for tile_x in (0..rt_size).step_by(8) {
+                            let mut tile_err = 0u64;
+                            for dy in 0..8 {
+                                for dx in 0..8 {
+                                    let px = tile_x + dx;
+                                    let py = tile_y + dy;
+                                    let u =
+                                        uv_min + ((px as f32 + 0.5) / rt_size as f32) * uv_scale;
+                                    let v =
+                                        uv_min + ((py as f32 + 0.5) / rt_size as f32) * uv_scale;
+                                    let u_wrapped = if is_repeat {
+                                        u.rem_euclid(1.0)
+                                    } else {
+                                        u.clamp(0.0, 1.0 - f32::EPSILON)
+                                    };
+                                    let v_wrapped = if is_repeat {
+                                        v.rem_euclid(1.0)
+                                    } else {
+                                        v.clamp(0.0, 1.0 - f32::EPSILON)
+                                    };
+                                    let sx = ((u_wrapped * tw as f32).floor() as u32).min(tw - 1);
+                                    let sy = ((v_wrapped * th as f32).floor() as u32).min(th - 1);
+                                    // Allow +/-1 texel nearest-neighbor tie tolerance on exact borders.
+                                    let mut best_px_err = u32::MAX;
+                                    let actual_idx = ((py * rt_size + px) * 4) as usize;
+                                    let a = &actual[actual_idx..actual_idx + 4];
+                                    for ox in -1i32..=1 {
+                                        for oy in -1i32..=1 {
+                                            let nx = if is_repeat {
+                                                (sx as i32 + ox).rem_euclid(tw as i32) as u32
+                                            } else {
+                                                (sx as i32 + ox).clamp(0, tw as i32 - 1) as u32
+                                            };
+                                            let ny = if is_repeat {
+                                                (sy as i32 + oy).rem_euclid(th as i32) as u32
+                                            } else {
+                                                (sy as i32 + oy).clamp(0, th as i32 - 1) as u32
+                                            };
+                                            let ti = ((ny * tw + nx) * 4) as usize;
+                                            let t_px = &truth[ti..ti + 4];
+                                            let err: u32 = (0..4)
+                                                .map(|c| {
+                                                    (a[c] as i32 - t_px[c] as i32).unsigned_abs()
+                                                })
+                                                .sum();
+                                            best_px_err = best_px_err.min(err);
+                                        }
+                                    }
+                                    tile_err += u64::from(best_px_err);
+                                }
+                            }
+                            total_abs_err += tile_err;
+                            let tile_mae = tile_err as f64 / (64.0 * 4.0);
+                            worst_tile_mae = worst_tile_mae.max(tile_mae);
+                        }
+                    }
+                    let global_mae = total_abs_err as f64 / (f64::from(rt_size * rt_size) * 4.0);
+                    assert!(
+                        global_mae <= 2.0 && worst_tile_mae <= 4.0,
+                        "{name} ({mode_name}, backend={:?}, native={expected_native}) pixel mismatch: global_mae={global_mae:.2}, worst_8x8_tile_mae={worst_tile_mae:.2}",
+                        adapter.get_info().backend
+                    );
                 }
-                let global_mae = total_abs_err as f64 / (f64::from(rt_size * rt_size) * 4.0);
-                assert!(
-                    global_mae <= 2.0 && worst_tile_mae <= 4.0,
-                    "{name} ({mode_name}, backend={:?}, native={expected_native}) pixel mismatch: global_mae={global_mae:.2}, worst_8x8_tile_mae={worst_tile_mae:.2}",
-                    adapter.get_info().backend
-                );
             }
-        }
-    }
-    assert!(
-        tested_adapters >= 1,
-        "at least one headless GPU adapter must execute compressed texture upload/readback tests"
+        },
     );
+    if tested_adapters == 0 {
+        eprintln!(
+            "skipping non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp GPU upload/readback: no headless GPU adapter available"
+        );
+    }
 }
