@@ -21,6 +21,15 @@ namespace UnityEngine
 
             internal PendingResource(string path, Type type) => (m_Path, m_Type) = (path, type);
 
+            static bool Resident(string guid)
+            {
+                var file = AssetDatabaseRuntime.LoadedOrNull(guid);
+                return file?.MainObject != null && !file.MainObject.IsAssetUnloaded
+                    && file.DeferredPrefabRoot == null && !file.HasDeferredModelHierarchy
+                    && file.UnloadedObjects is not { Count: > 0 } && file.DomainEvictedSubAssets is not { Count: > 0 }
+                    && file.MainObject is not TextAsset { NeedsFileRead: true };
+            }
+
             protected override bool NeedsWorker()
             {
                 m_Revision = AssetDatabaseRuntime.ResourceRevision;
@@ -28,14 +37,14 @@ namespace UnityEngine
                     && AssetDatabaseRuntime.InfoOverride == null)
                 {
                     if (m_Path != null && s_LoadedHints.TryGetValue(m_Path, out var guid)
-                        && AssetDatabaseRuntime.IsFileLoaded(guid)) m_LoadedGuid = guid;
+                        && Resident(guid)) m_LoadedGuid = guid;
                     return true;
                 }
                 m_Entries = Find(m_Path, false);
                 bool prepare = false;
                 foreach (var entry in m_Entries)
                 {
-                    if (AssetDatabaseRuntime.IsFileLoaded(entry.Guid)) continue;
+                    if (Resident(entry.Guid)) continue;
                     if (AssetDatabaseRuntime.TryInfo(entry.Guid, out var info))
                     {
                         entry.Info = info;
@@ -49,7 +58,7 @@ namespace UnityEngine
             protected override void Prepare()
             {
                 bool nativeLookup = m_Entries == null;
-                m_Entries ??= Find(m_Path, false);
+                m_Entries ??= FindNative((m_Path ?? "").Replace('\\', '/').Trim('/'), false);
                 List<string> roots = null;
                 foreach (var entry in m_Entries)
                 {

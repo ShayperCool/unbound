@@ -218,12 +218,12 @@ namespace Unbound.Runtime
             target.NotifyEngineObjectUnloadedOrDestroyed(destroyed: false);
         }
 
-        static bool TryFindDocument(string guid, long fileId, LoadedFile file, int expectedClassId, out YDocument document)
+        static bool TryFindDocument(string guid, long fileId, LoadedFile file, int expectedClassId, out YDocument document, List<YDocument> prepared = null)
         {
             document = null;
             if (file.UnknownFileIds) return false;
             List<YDocument> docs;
-            try { docs = ReloadDocuments(guid); }
+            try { docs = prepared ?? ReloadDocuments(guid); }
             catch (Exception) { return false; }
             if (docs == null) return false;
             foreach (var doc in docs)
@@ -346,7 +346,7 @@ namespace Unbound.Runtime
         /// <paramref name="file"/> across a domain reload (for example a <c>.shadergraph</c>'s
         /// metadata sub-asset) without disturbing the surviving pure-engine main object or its
         /// siblings.</summary>
-        internal static void ReloadDomainEvictedSubAssets(LoadedFile file)
+        internal static void ReloadDomainEvictedSubAssets(LoadedFile file, List<YDocument> prepared = null)
         {
             if (file == null || file.DomainEvictedSubAssets == null || file.DomainEvictedSubAssets.Count == 0) return;
             if (string.IsNullOrEmpty(file.Guid) || !s_Files.TryGetValue(file.Guid, out var current) || !ReferenceEquals(current, file))
@@ -357,7 +357,7 @@ namespace Unbound.Runtime
             var missing = file.DomainEvictedSubAssets;
             file.DomainEvictedSubAssets = null;
             if (!Native.IsReady && InfoOverride == null) return;
-            var (fresh, registered) = ReadFileAgain(file.Guid, suppressCallbacks: true);
+            var (fresh, registered) = ReadFileAgain(file.Guid, suppressCallbacks: true, prepared: prepared);
             if (fresh == null) return;
             try
             {
@@ -410,11 +410,11 @@ namespace Unbound.Runtime
 
         /// <summary>Reloads a single individually-unloaded object (e.g. a ScriptableObject in a
         /// shared asset file) from its document without touching live siblings.</summary>
-        internal static Object ReloadUnloadedObject(LoadedFile file, long fileId)
+        internal static Object ReloadUnloadedObject(LoadedFile file, long fileId, List<YDocument> prepared = null)
         {
             if (file == null || file.UnloadedObjects == null || !file.UnloadedObjects.ContainsKey(fileId))
                 return file != null && file.Objects.TryGetValue(fileId, out var existing) ? existing : null;
-            if (!TryFindDocument(file.Guid, fileId, file, 0, out var doc)) return null;
+            if (!TryFindDocument(file.Guid, fileId, file, 0, out var doc, prepared)) return null;
             Object obj;
             using (ObjectRegistry.AsAssets())
                 obj = ObjectGraphBuilder.CreateAsset(doc, file.Guid, ObjectGraphBuilder.Kind.Asset);

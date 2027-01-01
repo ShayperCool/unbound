@@ -251,6 +251,39 @@ namespace UnityEngine.Tests
             Assert.IsType<Material>(request.asset);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AsyncPrefabConsumesPreparedHierarchyEvenWithAnExistingStub(bool createStub)
+        {
+            var saved = AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests;
+            try
+            {
+                AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests = true;
+                AssetDatabaseRuntime.InfoOverride = guid => new()
+                {
+                    Guid = guid, Path = "Assets/Resources/stone.prefab", Kind = "prefab",
+                    MainFileId = 42, MainName = "EnemyBoss"
+                };
+                Native.DocumentLoaderOverride = key =>
+                {
+                    m_Reads++;
+                    m_Reader = Environment.CurrentManagedThreadId;
+                    return DeferredPrefabHydrationTests.BuildSyntheticPrefabDocs(42, 43, 44, 45, 46);
+                };
+                var stub = createStub ? Resources.Load<GameObject>("stone") : null;
+                Assert.Equal(0, m_Reads);
+                var op = Resources.LoadAsync<GameObject>("stone");
+                Pump(op);
+                var prefab = Assert.IsType<GameObject>(op.asset);
+                if (createStub) Assert.Same(stub, prefab);
+                Assert.Equal(1, prefab.transform.childCount);
+                Assert.Equal(1, m_Reads);
+                Assert.NotEqual(m_Main, m_Reader);
+            }
+            finally { AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests = saved; }
+        }
+
         [Fact]
         public void TypedShortNamePreparesOnlyThroughFirstMatchingCandidate()
         {

@@ -39,6 +39,11 @@ namespace UnityEngine
                     list.Add(new Entry { Guid = found[i].Guid, Path = found[i].Path });
                 return list;
             }
+            return FindNative(path, folder);
+        }
+
+        static List<Entry> FindNative(string path, bool folder)
+        {
             var req = "{\"path\":\"" + JsonEncodedText.Encode(path) + "\",\"folder\":" + (folder ? "true" : "false") + "}";
             var text = Native.Call("resources-find", req);
             var result = new List<Entry>();

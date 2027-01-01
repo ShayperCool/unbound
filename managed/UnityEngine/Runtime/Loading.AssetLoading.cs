@@ -81,7 +81,7 @@ namespace Unbound.Runtime
         static Object LoadMainObject(string guid, Type expected, List<YDocument> prepared)
         {
             guid = CanonicalizeGuid(guid);
-            if (!s_Files.ContainsKey(guid)
+            if (prepared == null && !s_Files.ContainsKey(guid)
                 && (expected == null || expected == typeof(GameObject) || expected == typeof(Object))
                 && TryInfoCore(guid, out var info, out _)
                 && info != null && info.MainFileId != 0)
@@ -96,6 +96,8 @@ namespace Unbound.Runtime
             var file = LoadFile(guid, prepared);
             if (file == null) return null;
             if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, file.Guid ?? guid);
+            if (prepared != null && file.DeferredPrefabRoot is { } stub)
+                HydrateDeferredPrefab(file.Guid ?? guid, stub, prepared);
             if (file.DeferredPrefabRoot != null
                 && expected != null && expected != typeof(GameObject) && expected != typeof(Object))
             {
@@ -105,7 +107,7 @@ namespace Unbound.Runtime
                 && file.UnloadedObjects != null
                 && file.UnloadedObjects.TryGetValue(file.MainFileId, out var mainType)
                 && (expected == null || expected.IsAssignableFrom(mainType)))
-                ReloadUnloadedObject(file, file.MainFileId);
+                ReloadUnloadedObject(file, file.MainFileId, prepared);
             if (file.MainObject != null && (expected == null || expected.IsInstanceOfType(file.MainObject)))
                 return file.MainObject;
             if (expected != null)
@@ -119,7 +121,7 @@ namespace Unbound.Runtime
                     if (expected.IsInstanceOfType(o)) return o;
                 if (file.DomainEvictedSubAssets is { Count: > 0 })
                 {
-                    ReloadDomainEvictedSubAssets(file);
+                    ReloadDomainEvictedSubAssets(file, prepared);
                     foreach (var o in file.Objects.Values)
                         if (expected.IsInstanceOfType(o)) return o;
                 }
@@ -133,7 +135,7 @@ namespace Unbound.Runtime
                     {
                         foreach (var unloadedId in matching)
                         {
-                            var reloaded = ReloadUnloadedObject(file, unloadedId);
+                            var reloaded = ReloadUnloadedObject(file, unloadedId, prepared);
                             if (reloaded != null && expected.IsInstanceOfType(reloaded)) return reloaded;
                         }
                     }
@@ -228,7 +230,7 @@ namespace Unbound.Runtime
             return true;
         }
 
-        internal static void HydrateDeferredPrefab(string guid, GameObject stub)
+        internal static void HydrateDeferredPrefab(string guid, GameObject stub, List<YDocument> prepared = null)
         {
             if (string.IsNullOrEmpty(guid) || stub == null) return;
             if (!s_Files.TryGetValue(guid, out var file) || file == null) return;
@@ -241,7 +243,7 @@ namespace Unbound.Runtime
             try
             {
                 var existing = new Dictionary<long, Object>(1) { [file.MainFileId] = stub };
-                var documents = Native.LoadDocuments(guid);
+                var documents = prepared ?? Native.LoadDocuments(guid);
                 void PublishHydrated(LoadedFile f)
                 {
                     f.Guid = guid;

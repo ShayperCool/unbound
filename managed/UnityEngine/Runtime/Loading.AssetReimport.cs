@@ -973,7 +973,7 @@ namespace Unbound.Runtime
         /// loaded file and its registered objects, also returned, stay registered). When
         /// <paramref name="suppressCallbacks"/> is true, load-time validation, <c>OnValidate</c>,
         /// and <see cref="FileRead"/> are skipped on the temporary copy.</summary>
-        internal static (LoadedFile Fresh, Dictionary<(string, long), Object> Registered) ReadFileAgain(string guid, bool suppressCallbacks = false)
+        internal static (LoadedFile Fresh, Dictionary<(string, long), Object> Registered) ReadFileAgain(string guid, bool suppressCallbacks = false, List<YDocument> prepared = null)
         {
             var loaded = s_Files[guid];
             var objects = new Dictionary<(string, long), Object>();
@@ -981,7 +981,7 @@ namespace Unbound.Runtime
             s_Files.Remove(guid);
             bool addedReadingAgain = !string.IsNullOrEmpty(guid) && s_ReadingAgainGuids.Add(guid);
             using var _ = suppressCallbacks ? SuppressLoadCallbacksScope(guid) : null;
-            try { return (LoadFile(guid), objects); }
+            try { return (LoadFile(guid, prepared), objects); }
             finally
             {
                 if (addedReadingAgain) s_ReadingAgainGuids.Remove(guid);

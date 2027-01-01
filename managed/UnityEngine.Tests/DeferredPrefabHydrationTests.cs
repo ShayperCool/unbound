@@ -10,7 +10,7 @@ namespace UnityEngine.Tests
     [Collection("EngineState")]
     public class DeferredPrefabHydrationTests
     {
-        static List<YDocument> BuildSyntheticPrefabDocs(long rootGoId, long rootTrId, long childGoId, long childTrId, long boxColliderId)
+        internal static List<YDocument> BuildSyntheticPrefabDocs(long rootGoId, long rootTrId, long childGoId, long childTrId, long boxColliderId)
         {
             var rootGo = YNode.MakeMap(
                 ("m_Name", YNode.MakeScalar("EnemyBoss")),
