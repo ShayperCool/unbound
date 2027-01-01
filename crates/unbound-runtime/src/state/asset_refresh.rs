@@ -69,6 +69,22 @@ impl RuntimeState {
     /// assets. Each path's result says what it is now (an empty GUID: not an asset) or why it
     /// was not imported; one path's failure does not stop the others.
     pub(super) fn import_paths(&self, paths: &[ImportPath]) -> Vec<serde_json::Value> {
+        self.import_with_shader_changes(paths).0
+    }
+
+    pub(super) fn import_with_shader_changes(
+        &self,
+        paths: &[ImportPath],
+    ) -> (Vec<serde_json::Value>, bool) {
+        let (assets, shaders_changed) = self.import_asset_entries(paths);
+        if shaders_changed {
+            return (assets, true);
+        }
+        let dirty = paths.iter().filter_map(|p| self.file_of(&p.path)).collect();
+        (assets, self.refresh_shader_includes(Some(&dirty)))
+    }
+
+    fn import_asset_entries(&self, paths: &[ImportPath]) -> (Vec<serde_json::Value>, bool) {
         let mut found = Vec::with_capacity(paths.len());
         let mut entries: Vec<(String, Option<unbound_project::assetdb::Asset>)> =
             Vec::with_capacity(paths.len());
@@ -111,7 +127,9 @@ impl RuntimeState {
         let prefabs = entries
             .iter()
             .any(|(path, _)| path.to_ascii_lowercase().ends_with(".prefab"));
-        let shaders_changed = entries.iter().any(|(path, _)| is_shader_source_path(path));
+        let shaders_changed = entries
+            .iter()
+            .any(|(path, _)| shader_source(path) == Some(ShaderSource::Root));
         let had_entries = !entries.is_empty();
         // Release the local read-snapshot `Arc<AssetDb>` before acquiring the write lock so
         // `Arc::make_mut` mutates in place instead of cloning the full database.
@@ -139,7 +157,7 @@ impl RuntimeState {
             *self.build_atlas_index.write_or_recover() = None;
             self.loaded_atlas_blobs.write_or_recover().clear();
         }
-        found
+        (found, shaders_changed)
     }
 
     /// One path of [`Self::import_paths`]: the asset it is now (with the GUID it had and the
@@ -492,13 +510,13 @@ impl RuntimeState {
         &self,
         watcher: &crate::asset_watch::AssetRefreshWatcher,
         roots: &[unbound_project::assetdb::Root<'_>],
-        dirty_paths: HashSet<PathBuf>,
+        mut dirty_paths: HashSet<PathBuf>,
     ) -> Option<(
         Vec<String>,
         Vec<unbound_project::assetdb::Asset>,
         Vec<unbound_assets::new_meta::MissingMeta>,
         Vec<(String, (u128, u64, u64), u128)>,
-        HashSet<String>,
+        HashSet<PathBuf>,
     )> {
         if dirty_paths.is_empty() {
             return Some((
@@ -515,7 +533,9 @@ impl RuntimeState {
         let mut gone_map: HashMap<String, unbound_project::assetdb::Asset> = HashMap::new();
         let mut missing_map: HashMap<PathBuf, bool> = HashMap::new();
         let mut reverified: Vec<(String, (u128, u64, u64), u128)> = Vec::new();
-        let mut dirty_shaders: HashSet<String> = HashSet::new();
+        // Preserve physical watcher paths, including files with arbitrary suffixes or no
+        // .meta. Directory notifications can stand for a whole newly attached subtree.
+        let mut subtree_files = Vec::new();
         let mut checked_pairs: HashSet<PathBuf> = HashSet::new();
         let mut untracked_non_meta_vpaths: HashSet<String> = HashSet::new();
 
@@ -609,7 +629,7 @@ impl RuntimeState {
                                 self.has_symlinks.store(true, Ordering::Relaxed);
                                 return None;
                             }
-                            for (sub_vpath, sub_meta, _sub_file, sub_is_dir) in sub_metas {
+                            for (sub_vpath, sub_meta, sub_file, sub_is_dir) in sub_metas {
                                 let (is_chg, rev) = db.check_asset_meta_changed(
                                     &sub_vpath,
                                     &sub_meta,
@@ -623,16 +643,10 @@ impl RuntimeState {
                                 if let Some((s, v)) = rev {
                                     reverified.push((sub_vpath.clone(), s, v));
                                 }
-                                if is_shader_source_path(&sub_vpath) {
-                                    dirty_shaders.insert(sub_vpath);
-                                }
+                                subtree_files.push(sub_file);
                             }
                             for (sub_file, special_default) in sub_missing {
-                                if let Some(sub_vpath) = self.asset_path_of(&sub_file)
-                                    && is_shader_source_path(&sub_vpath)
-                                {
-                                    dirty_shaders.insert(sub_vpath);
-                                }
+                                subtree_files.push(sub_file.clone());
                                 missing_map.insert(sub_file, special_default);
                             }
                         }
@@ -685,9 +699,6 @@ impl RuntimeState {
                 {
                     gone_map.insert(normalize_unity_asset_key(&known.path), known.clone());
                 }
-                if is_shader_source_path(&asset_vpath) {
-                    dirty_shaders.insert(asset_vpath);
-                }
             } else if meta_exists {
                 let meta_was_dirty = dirty_paths.contains(&meta_file);
                 let asset_is_dir = asset_lmeta.as_ref().is_ok_and(|m| m.is_dir());
@@ -704,17 +715,11 @@ impl RuntimeState {
                 if let Some((s, v)) = rev {
                     reverified.push((asset_vpath.clone(), s, v));
                 }
-                if is_shader_source_path(&asset_vpath) {
-                    dirty_shaders.insert(asset_vpath);
-                }
             } else {
                 if is_editable {
                     let special_default =
                         unbound_project::assetdb::is_special_default_imported_folder(&asset_vpath);
                     missing_map.insert(asset_file, special_default);
-                }
-                if is_shader_source_path(&asset_vpath) {
-                    dirty_shaders.insert(asset_vpath);
                 }
             }
         }
@@ -738,7 +743,8 @@ impl RuntimeState {
             .collect();
         missing_metas.sort_by(|a, b| a.path.cmp(&b.path));
         let gone: Vec<unbound_project::assetdb::Asset> = gone_map.into_values().collect();
-        Some((changed, gone, missing_metas, reverified, dirty_shaders))
+        dirty_paths.extend(subtree_files);
+        Some((changed, gone, missing_metas, reverified, dirty_paths))
     }
 
     /// AssetDatabase.Refresh as the Editor refreshes: every new file and folder of the project's
@@ -749,10 +755,18 @@ impl RuntimeState {
     /// looked at. Returns each path that changed: what it is now, or for a gone asset its former
     /// GUID as `removed` (none when the GUID is listed again elsewhere: the asset moved).
     pub(crate) fn refresh_assets(&self) -> Vec<serde_json::Value> {
-        self.refresh_assets_impl(false)
+        self.refresh_with_shader_changes(false).0
     }
 
+    #[cfg(test)]
     pub(super) fn refresh_assets_impl(&self, force_full: bool) -> Vec<serde_json::Value> {
+        self.refresh_with_shader_changes(force_full).0
+    }
+
+    pub(super) fn refresh_with_shader_changes(
+        &self,
+        force_full: bool,
+    ) -> (Vec<serde_json::Value>, bool) {
         let roots: Vec<_> = self
             .asset_roots
             .iter()
@@ -777,14 +791,10 @@ impl RuntimeState {
             None
         };
 
-        let (mut changed, mut gone, missing_metas, reverified, dirty_shaders) = match incremental {
-            Some((changed, gone, missing_metas, reverified, dirty_shaders)) => (
-                changed,
-                gone,
-                missing_metas,
-                reverified,
-                Some(dirty_shaders),
-            ),
+        let (mut changed, mut gone, missing_metas, reverified, dirty_files) = match incremental {
+            Some((changed, gone, missing_metas, reverified, dirty_files)) => {
+                (changed, gone, missing_metas, reverified, Some(dirty_files))
+            }
             None => {
                 // Tier 2: single-pass parallel incremental scan (fallback for non-Linux, read-only,
                 // symlinks, watcher overflow, directory deletion/rename, or explicit full refresh).
@@ -819,8 +829,8 @@ impl RuntimeState {
             if !reverified.is_empty() {
                 self.mark_metas_verified(&reverified);
             }
-            self.sync_shader_sources_after_refresh(false, dirty_shaders.as_ref());
-            return Vec::new();
+            let shaders = self.sync_shader_sources_after_refresh(false, dirty_files.as_ref());
+            return (Vec::new(), shaders);
         }
 
         // Inspect GUIDs already claimed by new or modified `.meta` files on disk so recreated
@@ -869,15 +879,12 @@ impl RuntimeState {
                 baked: false,
             })
             .collect();
-        let results = self.import_paths(&requests);
+        let (results, shaders_invalidated) = self.import_asset_entries(&requests);
         if !reverified.is_empty() {
             self.mark_metas_verified(&reverified);
         }
-        let shaders_invalidated = requests
-            .iter()
-            .zip(&results)
-            .any(|(req, res)| res.get("error").is_none() && is_shader_source_path(&req.path));
-        self.sync_shader_sources_after_refresh(shaders_invalidated, dirty_shaders.as_ref());
+        let shaders =
+            self.sync_shader_sources_after_refresh(shaders_invalidated, dirty_files.as_ref());
         let gone: HashMap<&str, Guid> = gone
             .iter()
             .map(|asset| (asset.path.as_str(), asset.guid))
@@ -891,7 +898,7 @@ impl RuntimeState {
                     .map(str::to_string)
             })
             .collect();
-        requests
+        let assets = requests
             .iter()
             .zip(results)
             .map(|(request, mut result)| {
@@ -915,7 +922,8 @@ impl RuntimeState {
                 }
                 result
             })
-            .collect()
+            .collect();
+        (assets, shaders)
     }
 }
 

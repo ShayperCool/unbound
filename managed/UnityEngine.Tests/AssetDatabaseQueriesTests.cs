@@ -52,6 +52,27 @@ namespace UnityEngine.Tests
             m_Listing.Dispose();
         }
 
+        [Fact]
+        public void ShaderRefreshUsesRecordedChangesEvenWithoutListingChanges()
+        {
+            int before = ShaderPassInfo.s_Generation;
+            AssetDatabase.ApplyRefresh("""{"assets":[{"path":"Assets/Unused.h","kind":"default","guid":"1000000000000000000000000000000c"}],"shadersChanged":false}""");
+            Assert.Equal(before, ShaderPassInfo.s_Generation);
+            AssetDatabase.ApplyRefresh("""{"assets":[],"shadersChanged":true}""");
+            Assert.Equal(before + 1, ShaderPassInfo.s_Generation);
+        }
+
+        [Theory]
+        [InlineData("Assets/Nested.inc", true)]
+        [InlineData("Assets/Nested.H", true)]
+        [InlineData("Packages/local/Nested.hlslinc", true)]
+        [InlineData("Assets/Nested.cginc", true)]
+        [InlineData("Assets/Nested.hlsl", true)]
+        [InlineData("Assets/Nested.h.meta", false)]
+        [InlineData("Assets/Nested.hpp", false)]
+        public void ShaderSourceClassification(string path, bool expected) =>
+            Assert.Equal(expected, AssetDatabase.IsShaderSourcePath(path));
+
         sealed class Capture : ILogHandler
         {
             internal readonly List<string> Lines = new List<string>();

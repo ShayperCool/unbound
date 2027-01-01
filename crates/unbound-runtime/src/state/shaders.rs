@@ -118,7 +118,7 @@ impl RuntimeState {
     }
 
     /// Drops project shader lookup, declaration, and renderer shader/material caches so newly
-    /// imported, replaced, or deleted `.shader`/`.cginc`/`.hlsl`/`.compute` files take effect
+    /// imported, replaced, or deleted top-level shader files take effect
     /// immediately in a running session.
     pub(super) fn invalidate_shaders(&self) {
         *self.shaders.write_or_recover() = None;
@@ -128,36 +128,63 @@ impl RuntimeState {
         self.backend.read_or_recover().invalidate_shaders();
     }
 
-    /// Updates the stored per-shader BLAKE3 digests after `refresh_assets()` and triggers
-    /// [`Self::invalidate_shaders`] when an existing shader/include file changed in place without
-    /// changing its `.meta`. When `dirty_shaders` is `Some` (watcher fast path) and the cache is
-    /// already seeded, only the listed dirty shader paths are inspected.
+    pub(super) fn refresh_shader_includes(&self, dirty: Option<&HashSet<PathBuf>>) -> bool {
+        if dirty.is_some_and(HashSet::is_empty) {
+            return false;
+        }
+        let rendered = self
+            .backend
+            .read_or_recover()
+            .refresh_shader_includes(dirty);
+        #[cfg(feature = "runtime-shader-compile")]
+        if let Some(decls) = self.shader_declarations() {
+            return decls.refresh_includes(dirty) || rendered;
+        }
+        rendered
+    }
+
+    /// Detect content-only edits with an unchanged .meta. A top-level reload already retires
+    /// all include consumers. Otherwise use the compiler indices, including for non-assets.
     pub(super) fn sync_shader_sources_after_refresh(
         &self,
         already_invalidated: bool,
-        dirty_shaders: Option<&HashSet<String>>,
-    ) {
-        // Fast path: watcher reported no dirty shaders and the cache is already seeded.
-        if let Some(dirty) = dirty_shaders
-            && dirty.is_empty()
+        dirty_files: Option<&HashSet<PathBuf>>,
+    ) -> bool {
+        let changed = self.sync_shader_roots(dirty_files);
+        if already_invalidated {
+            return true;
+        }
+        if changed {
+            self.invalidate_shaders();
+            return true;
+        }
+        self.refresh_shader_includes(dirty_files)
+    }
+
+    fn sync_shader_roots(&self, dirty_files: Option<&HashSet<PathBuf>>) -> bool {
+        if dirty_files.is_some_and(HashSet::is_empty)
             && self.shader_file_cache.read_or_recover().is_some()
         {
-            return;
+            return false;
         }
 
         let scan_started_ns = unbound_project::assetdb::now_unix_ns();
         let db = self.db();
 
         // Incremental dirty-only path when watcher gave exact dirty shader paths and cache exists.
-        if let Some(dirty) = dirty_shaders {
+        if let Some(dirty) = dirty_files {
             let mut guard = self.shader_file_cache.write_or_recover();
             if let Some(cache) = guard.as_mut() {
                 let mut changed = false;
-                for path in dirty {
-                    let live = db.by_path(path).filter(|a| {
-                        !a.is_folder
-                            && is_shader_source_path(&a.path)
-                            && self.scan_roots.iter().any(|root| a.file.starts_with(root))
+                for file in dirty {
+                    let Some(path) = self.asset_path_of(file) else {
+                        continue;
+                    };
+                    if shader_source(&path) != Some(ShaderSource::Root) {
+                        continue;
+                    }
+                    let live = db.by_path(&path).filter(|a| {
+                        !a.is_folder && self.scan_roots.iter().any(|root| a.file.starts_with(root))
                     });
                     if let Some(asset) = live {
                         let (mtime_ns, len, ino) = file_stamp(&asset.file).unwrap_or((0, 0, 0));
@@ -177,15 +204,11 @@ impl RuntimeState {
                         if prev.is_none_or(|p| p.digest != digest) {
                             changed = true;
                         }
-                    } else if cache.remove(path).is_some() {
+                    } else if cache.remove(&path).is_some() {
                         changed = true;
                     }
                 }
-                drop(guard);
-                if changed && !already_invalidated {
-                    self.invalidate_shaders();
-                }
-                return;
+                return changed;
             }
         }
 
@@ -204,7 +227,7 @@ impl RuntimeState {
 
         for asset in db.iter() {
             if asset.is_folder
-                || !is_shader_source_path(&asset.path)
+                || shader_source(&asset.path) != Some(ShaderSource::Root)
                 || !self
                     .scan_roots
                     .iter()
@@ -258,15 +281,10 @@ impl RuntimeState {
         if !is_initial && cache.len() != prev_len {
             changed = true;
         }
-        drop(guard);
-
-        let should_invalidate = if is_initial {
+        if is_initial {
             modified_since_startup
         } else {
             changed
-        };
-        if should_invalidate && !already_invalidated {
-            self.invalidate_shaders();
         }
     }
 
@@ -370,20 +388,22 @@ pub(crate) fn compute_db_fingerprint(db: &AssetDb) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// Whether an asset path names a shader or shader-include source whose addition, modification, or
-/// removal invalidates live shader lookup, declaration, and renderer caches.
-pub(super) fn is_shader_source_path(path: &str) -> bool {
-    matches!(
-        path_extension(path).as_str(),
-        "shader"
-            | "cginc"
-            | "hlsl"
-            | "glslinc"
-            | "compute"
-            | "shadergraph"
-            | "shadersubgraph"
-            | "raytrace"
-    )
+/// Keep the source suffixes in sync with AssetDatabase.IsShaderSourcePath. Only roots
+/// participate in shader discovery. Includes are tracked by actual reads, whatever their suffix.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ShaderSource {
+    Root,
+    Include,
+}
+
+pub(super) fn shader_source(path: &str) -> Option<ShaderSource> {
+    match path_extension(path).as_str() {
+        "shader" | "compute" | "shadergraph" | "shadersubgraph" | "raytrace" => {
+            Some(ShaderSource::Root)
+        }
+        "cginc" | "hlsl" | "glslinc" | "inc" | "h" | "hlslinc" => Some(ShaderSource::Include),
+        _ => None,
+    }
 }
 
 /// The name a ShaderLab file declares: `Shader "Group/Name"` (case-insensitive, after any BOM,

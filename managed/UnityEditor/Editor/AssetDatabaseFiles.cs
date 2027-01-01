@@ -84,6 +84,8 @@ namespace UnityEditor
         sealed class ImportResult
         {
             public Imported[] Assets { get; set; }
+            // Content-only edits may invalidate an include without changing any asset entry.
+            public bool? ShadersChanged { get; set; }
         }
 
         /// <summary>The engine's asset database brought up to date for these paths (a missing
@@ -112,9 +114,12 @@ namespace UnityEditor
             foreach (var request in list)
                 if (!AssetPaths.Hidden(request.Path) && Exists(request.Path) && !File.Exists(FileOf(request.Path) + ".meta"))
                     AssetModificationProcessorInternal.OnWillCreateAsset(request.Path + ".meta");
-            var assets = Native.IsReady
-                ? (JsonSerializer.Deserialize<ImportResult>(Native.Call("asset-import", JsonSerializer.Serialize(new { paths = list }, s_Json)), s_Json)?.Assets ?? Array.Empty<Imported>())
-                : ImportOffline(list);
+            var result = Native.IsReady
+                ? JsonSerializer.Deserialize<ImportResult>(Native.Call("asset-import", JsonSerializer.Serialize(new { paths = list }, s_Json)), s_Json)
+                : null;
+            var assets = Native.IsReady ? result?.Assets ?? Array.Empty<Imported>() : ImportOffline(list);
+            if (result?.ShadersChanged ?? list.Any(r => IsShaderSourcePath(r.Path)))
+                InvalidateManagedShaderCaches();
             var guids = new string[list.Count];
             // A large batch is listed again from the engine when next asked (cheaper than each edit).
             bool relist = list.Count <= RelistLimit;
@@ -485,14 +490,6 @@ namespace UnityEditor
             }
             Import(requests.Select(p => new ImportRequest { Path = p }), out var newMetas);
             foreach (var p in requests) ProjectImports.Wrote(p);
-            for (int i = 0; i < requests.Count; i++)
-            {
-                if (IsShaderSourcePath(requests[i]))
-                {
-                    InvalidateManagedShaderCaches();
-                    break;
-                }
-            }
             // The import runs the assets' preprocessors (with importSettingsMissing true for newly
             // created .meta files, so PresetManager default presets apply and their .meta keeps them).
             foreach (var path in paths)
@@ -556,7 +553,7 @@ namespace UnityEditor
                     AssetDatabaseRuntime.BumpPrefabAssetRevision();
                     UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
                 }
-                if (changed.Count > 0) ReimportChanged(changed);
+                if (changed.Count > 0) ReimportChanged(changed, shadersChecked: true);
             }
             finally
             {
@@ -573,12 +570,12 @@ namespace UnityEditor
         /// refresh.events: a texture's and a scripted importer's, loaded or not); a native asset not
         /// loaded is read at its next load (a prefab's postprocessors too: not measured). An asset
         /// whose import fails is said and the others are imported.</summary>
-        internal static void ReimportChanged(IEnumerable<string> paths)
+        internal static void ReimportChanged(IEnumerable<string> paths, bool shadersChecked = false)
         {
             bool shadersChanged = false;
             foreach (var path in paths)
             {
-                if (IsShaderSourcePath(path)) shadersChanged = true;
+                if (!shadersChecked && RefreshShaderSource(path)) shadersChanged = true;
                 var guid = AssetPathToGUID(path);
                 if (string.IsNullOrEmpty(guid)) continue;
                 InvalidateDependencyHash(guid, path);
@@ -670,9 +667,17 @@ namespace UnityEditor
             path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".asmref", StringComparison.OrdinalIgnoreCase);
 
+        // An existing asset can be reimported without a native asset-import or refresh.
+        // Query actual include consumers even for files with unconventional suffixes.
+        static bool RefreshShaderSource(string path) =>
+            Native.IsReady ? Native.Call("shader-source-changed", path) == "1" : IsShaderSourcePath(path);
+
         internal static bool IsShaderSourcePath(string path) =>
             !string.IsNullOrEmpty(path) && (
                 path.EndsWith(".shader", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".inc", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".h", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".hlslinc", StringComparison.OrdinalIgnoreCase)
                 || path.EndsWith(".cginc", StringComparison.OrdinalIgnoreCase)
                 || path.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase)
                 || path.EndsWith(".glslinc", StringComparison.OrdinalIgnoreCase)
@@ -689,7 +694,11 @@ namespace UnityEditor
         }
 
         /// <summary>The listing brought up to date with what a refresh found changed.</summary>
-        internal static bool ApplyRefresh(string json) => ApplyRefresh(JsonSerializer.Deserialize<ImportResult>(json, s_Json)?.Assets, session: true);
+        internal static bool ApplyRefresh(string json)
+        {
+            var result = JsonSerializer.Deserialize<ImportResult>(json, s_Json);
+            return ApplyRefresh(result?.Assets, session: true, nativeShadersChanged: result?.ShadersChanged);
+        }
 
         /// <summary>The assets the engine imported when the project's ScriptedImporters became
         /// known (files left without a .meta as the project opened): listed, as imports of the
@@ -706,11 +715,11 @@ namespace UnityEditor
                     Unbound.Runtime.ScriptedImports.WriteOwnSection(asset.Path);
         }
 
-        static bool ApplyRefresh(Imported[] changes, bool session)
+        static bool ApplyRefresh(Imported[] changes, bool session, bool? nativeShadersChanged = null)
         {
             using var write = SessionImports.Write();
             changes ??= Array.Empty<Imported>();
-            bool shadersChanged = false;
+            bool shadersChanged = nativeShadersChanged == true;
             foreach (var change in changes)
             {
                 // A path the engine could not import (a .meta without a GUID line, ...) keeps its
@@ -720,7 +729,7 @@ namespace UnityEditor
                     Debug.LogWarning("Unbound: " + change.Error);
                     continue;
                 }
-                if (IsShaderSourcePath(change.Path) || change.Kind is "shader" or "compute")
+                if (!nativeShadersChanged.HasValue && (IsShaderSourcePath(change.Path) || change.Kind is "shader" or "compute"))
                     shadersChanged = true;
                 SayConflict(change.Path, change);
                 AssetDatabaseRuntime.InvalidateInfo(change.Guid, change.Path);

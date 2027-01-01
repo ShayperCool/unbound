@@ -2527,7 +2527,11 @@ namespace UnityEditor
                 if (Editing) s_PendingReimports.Add(existing);
                 // Not loaded yet: imported during the call, as an unchanged one (any asset when
                 // forced, tests/projects/toolapis imported.during).
-                else if (!IsValidFolder(existing) && !AssetDatabaseRuntime.IsLoaded(guid) && (force || (imports && !NativeFormat(existing)))) ImportNow(guid);
+                else if (!IsValidFolder(existing) && !AssetDatabaseRuntime.IsLoaded(guid) && (force || (imports && !NativeFormat(existing))))
+                {
+                    if (RefreshShaderSource(existing)) InvalidateManagedShaderCaches();
+                    ImportNow(guid);
+                }
                 else ReimportChanged(new[] { existing });
                 return;
             }

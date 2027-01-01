@@ -308,6 +308,128 @@ fn shader_passes_and_compute_kernel_threads_preserve_null_backend_and_reset_pipe
 }
 
 #[cfg(feature = "runtime-shader-compile")]
+fn live_declarations(dir: &Path) -> Arc<crate::shader_declarations::ShaderDeclarations> {
+    Arc::new(crate::shader_declarations::ShaderDeclarations::new(
+        crate::shader_declarations::Inputs {
+            project_roots: vec![dir.join("Assets")],
+            settings: unbound_shaders::Settings {
+                includes: unbound_shaders::Includes {
+                    project: dir.to_owned(),
+                    ..Default::default()
+                },
+                unity_version: 6000071,
+                ..Default::default()
+            },
+            install_cg_includes: dir.join("CGIncludes"),
+            unity_data: dir.join("UnityData"),
+            cache_root: dir.join("cache"),
+            declarations_cache_dir: None,
+            rules: Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
+            release: "6000.0.71f1".into(),
+            builtin_sources: Arc::new(|| anyhow::bail!("offline")),
+        },
+    ))
+}
+
+#[test]
+fn shader_source_classification() {
+    for suffix in ["inc", "H", "hlslinc", "cginc", "hlsl", "glslinc"] {
+        assert_eq!(
+            shader_source(&format!("Assets/Nested.{suffix}")),
+            Some(ShaderSource::Include)
+        );
+    }
+    assert_eq!(
+        shader_source("Assets/Root.Shader"),
+        Some(ShaderSource::Root)
+    );
+    assert_eq!(shader_source("Assets/Nested.h.meta"), None);
+    assert_eq!(shader_source("Assets/Nested.hpp"), None);
+}
+
+#[cfg(feature = "runtime-shader-compile")]
+#[test]
+fn nested_includes_reload_like_clean_compiles() {
+    for ext in ["inc", "h", "hlslinc", "hlsl", "cginc", "custom"] {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-live-includes-{}-{}-{ext}",
+            std::process::id(),
+            unbound_project::assetdb::now_unix_ns()
+        ));
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(assets.join("Nested")).unwrap();
+        std::fs::create_dir_all(dir.join("CGIncludes")).unwrap();
+        std::fs::write(dir.join("CGIncludes/UnityCG.cginc"), "").unwrap();
+        let file = assets.join("Live.compute");
+        let leaf = assets.join(format!("Nested/Width.{ext}"));
+        let outer = assets.join("Outer.hlsl");
+        let unused = assets.join("Unused.h");
+        std::fs::write(
+            &file,
+            r#"#pragma kernel Run
+#include "Outer.hlsl"
+RWStructuredBuffer<float> Result;
+[numthreads(WIDTH,1,1)]
+void Run(uint3 id : SV_DispatchThreadID) { Result[id.x] = 1.0; }
+"#,
+        )
+        .unwrap();
+        std::fs::write(&outer, format!("#include \"Nested/Width.{ext}\"\n")).unwrap();
+        std::fs::write(&leaf, "#define WIDTH 4\n").unwrap();
+        std::fs::write(&unused, "// unrelated\n").unwrap();
+        for (i, path) in [&file, &outer, &leaf, &unused].into_iter().enumerate() {
+            std::fs::write(
+                unbound_assets::new_meta::meta_path(path),
+                format!(
+                    "fileFormatVersion: 2\nguid: {:032x}\nDefaultImporter:\n",
+                    i + 1
+                ),
+            )
+            .unwrap();
+        }
+        let state = test_runtime_state(&dir, false);
+        let live = live_declarations(&dir);
+        state.set_shader_declarations(Some(live.clone()));
+        state.refresh_assets();
+        let query = |d: &crate::shader_declarations::ShaderDeclarations| {
+            d.compute_kernel_threads(file.to_str().unwrap(), "Run", &[])
+                .unwrap()
+        };
+        assert_eq!(query(&live), Ok([4, 1, 1]));
+        let runs = live.preprocess_runs();
+        std::fs::write(&unused, "// unrelated edit\n").unwrap();
+        state.refresh_assets();
+        assert_eq!(query(&live), Ok([4, 1, 1]));
+        assert_eq!(live.preprocess_runs(), runs, "unused .h recompiled {ext}");
+        for width in [Some(8), None, Some(2)] {
+            if let Some(width) = width {
+                std::fs::write(&leaf, format!("#define WIDTH {width}\n")).unwrap();
+            } else {
+                std::fs::remove_file(&leaf).unwrap();
+            }
+            assert!(
+                state.refresh_with_shader_changes(false).1,
+                "managed refresh signal: {ext} width={width:?}"
+            );
+            let clean = query(&live_declarations(&dir));
+            assert_eq!(clean.as_ref().ok().copied(), width.map(|w| [w, 1, 1]));
+            assert_eq!(query(&live), clean, "nested {ext} width={width:?}");
+        }
+        std::fs::write(&leaf, "#define WIDTH 6\n").unwrap();
+        state.refresh_assets_impl(true);
+        assert_eq!(query(&live), Ok([6, 1, 1]), "full refresh: {ext}");
+        std::fs::write(&leaf, "#define WIDTH 3\n").unwrap();
+        state.import_paths(&[ImportPath {
+            path: state.asset_path_of(&leaf).unwrap(),
+            main: None,
+            baked: false,
+        }]);
+        assert_eq!(query(&live), Ok([3, 1, 1]), "direct import: {ext}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(feature = "runtime-shader-compile")]
 #[test]
 fn refresh_assets_hot_reloads_added_and_modified_shaders_and_invalidates_backend() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -341,26 +463,7 @@ fn refresh_assets_hot_reloads_added_and_modified_shaders_and_invalidates_backend
     let invalidations = Arc::new(AtomicUsize::new(0));
     *state.backend.write_or_recover() = Arc::new(CountingBackend(invalidations.clone()));
 
-    let decls = Arc::new(crate::shader_declarations::ShaderDeclarations::new(
-        crate::shader_declarations::Inputs {
-            project_roots: vec![assets.clone()],
-            settings: unbound_shaders::Settings {
-                includes: unbound_shaders::Includes {
-                    project: dir.clone(),
-                    ..Default::default()
-                },
-                unity_version: 6000071,
-                ..Default::default()
-            },
-            install_cg_includes: dir.join("CGIncludes"),
-            unity_data: dir.join("UnityData"),
-            cache_root: dir.join("cache"),
-            declarations_cache_dir: None,
-            rules: Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
-            release: "6000.0.71f1".into(),
-            builtin_sources: Arc::new(|| anyhow::bail!("offline")),
-        },
-    ));
+    let decls = live_declarations(&dir);
     state.set_shader_declarations(Some(decls.clone()));
 
     // Prime caches before any shader exists.

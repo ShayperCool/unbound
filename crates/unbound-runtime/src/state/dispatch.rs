@@ -441,9 +441,24 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 paths: Vec<ImportPath>,
             }
             let r: Request = serde_json::from_str(request)?;
-            Ok(json!({ "assets": s.import_paths(&r.paths) }).to_string())
+            let (assets, shaders) = s.import_with_shader_changes(&r.paths);
+            Ok(json!({ "assets": assets, "shadersChanged": shaders }).to_string())
         }
-        "asset-refresh" => Ok(json!({ "assets": s.refresh_assets() }).to_string()),
+        // ImportAsset on an existing path reimports in place on the managed side, without
+        // asking asset-import to create metadata or change the asset listing.
+        "shader-source-changed" => {
+            let changed = if shader_source(request) == Some(ShaderSource::Root) {
+                s.invalidate_shaders();
+                true
+            } else {
+                s.file_of(request).is_some_and(|p| s.refresh_shader_includes(Some(&HashSet::from([p]))))
+            };
+            Ok(if changed { "1" } else { "0" }.into())
+        }
+        "asset-refresh" => {
+            let (assets, shaders) = s.refresh_with_shader_changes(false);
+            Ok(json!({ "assets": assets, "shadersChanged": shaders }).to_string())
+        }
         "startup-new-metas" => {
             let paths = std::mem::take(&mut *s.startup_new_metas.lock_or_recover());
             Ok(json!(paths).to_string())

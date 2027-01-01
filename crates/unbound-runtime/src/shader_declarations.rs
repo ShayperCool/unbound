@@ -34,8 +34,8 @@
 //! asked about, Unity's built-in shader sources only when a program needs their includes or a
 //! `UsePass` names one of their passes. A failure to get an input is reported as a transient
 //! unknown (asked again later), never as an empty or partial answer. Managed known answers are
-//! kept for the session. Authored shader, compute and include edits require a process restart,
-//! since content hot reload is not implemented. Generated files use content-hashed paths; missing
+//! kept until an asset refresh invalidates their source or a recorded include dependency.
+//! Generated files use content-hashed paths; missing
 //! shaders can appear later. Resource and source-discovery failures back off for 30s; resource
 //! changes allow an earlier retry.
 use serde::{Deserialize, Serialize};
@@ -762,6 +762,7 @@ struct State {
     builtin_failed: Option<(Option<Stamp>, Instant, Unknown)>,
     sources_failed: Option<(Instant, Unknown)>,
     compiler: Option<unbound_shaders::ShaderCompiler>,
+    includes: unbound_shaders::LiveIncludes,
     file_hashes: FileHashCache,
     declarations_cache_dir: Option<Option<PathBuf>>,
     lru_tick: u64,
@@ -788,6 +789,7 @@ impl Default for State {
             builtin_failed: None,
             sources_failed: None,
             compiler: None,
+            includes: Default::default(),
             file_hashes: FileHashCache::default(),
             declarations_cache_dir: None,
             lru_tick: 0,
@@ -820,6 +822,25 @@ impl ShaderDeclarations {
         }
     }
 
+    /// Existing declaration and kernel entries already validate their dependency hashes.
+    /// Drop the compiler's unchecked in-memory answers too, including negative include lookups.
+    pub(crate) fn refresh_includes(&self, dirty: Option<&HashSet<PathBuf>>) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let files = state.includes.changed_consumers(dirty);
+        if files.is_empty() {
+            return false;
+        }
+        state.includes.forget(&files);
+        state.file_hashes.clear();
+        if let Some(compiler) = state.compiler.as_mut() {
+            compiler.clear_caches();
+        }
+        true
+    }
+
     /// Drops project shader/include indices and in-memory declaration, pass, and compiler caches
     /// so newly imported, replaced, or deleted `.shader`/`.cginc`/`.hlsl`/`.compute` files take
     /// effect immediately on the next query without restarting the process.
@@ -829,6 +850,7 @@ impl ShaderDeclarations {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.project = None;
+        state.includes.clear();
         state.passes_resolver = None;
         if let Some(compiler) = state.compiler.as_mut() {
             compiler.clear_caches();
@@ -922,7 +944,7 @@ impl ShaderDeclarations {
     }
 
     #[cfg(test)]
-    fn preprocess_runs(&self) -> usize {
+    pub(crate) fn preprocess_runs(&self) -> usize {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1517,7 +1539,7 @@ impl State {
             let compiler = unbound_shaders::ShaderCompiler::new(settings).map_err(|e| {
                 Unknown::transient(format!("shader programs cannot be read: {e:#}"))
             })?;
-            self.compiler = Some(compiler);
+            self.compiler = Some(compiler.with_live_includes(self.includes.clone()));
         }
         Ok(self.compiler.as_ref().unwrap())
     }
@@ -1821,6 +1843,8 @@ impl State {
                 && let Some((cached, answer)) = read_cached_declaration(path)
                 && self.declaration_entry_valid(inputs, &cached)
             {
+                // A disk hit bypasses the compiler and its dependency recorder.
+                self.includes.record(Path::new(name), &cached.deps);
                 self.warn_reason(&cached.reason);
                 self.insert_shader_decl_mem(name.to_string(), cached);
                 return answer;
