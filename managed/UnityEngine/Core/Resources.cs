@@ -370,6 +370,10 @@ namespace UnityEngine
             var probe = MobileUnloadPressureOverride;
             if (probe != null) return probe();
             var info = GC.GetGCMemoryInfo();
+            // Always read fresh process RSS at scene-load boundaries so a 250 ms cached sample
+            // neither hides a sudden scene-load spike nor triggers a second blocking sweep on the
+            // next frame after cleanup already reclaimed memory.
+            Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
             long workingSetBytes = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
             long totalDeviceMemoryBytes = ProjectInfo.IsAndroidPlayer && MachineIdentity.AndroidSystemMemoryMb > 0
                 ? (long)MachineIdentity.AndroidSystemMemoryMb * 1024L * 1024L
@@ -460,6 +464,8 @@ namespace UnityEngine
                 else
                     BundleFiles.TrimNativeCaches();
             }
+            if (runGc || didTrimNative)
+                Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
             if (runGc && didTrimNative)
                 System.Threading.Volatile.Write(ref s_LastFullUnloadFrame, Time.frameCount);
         }

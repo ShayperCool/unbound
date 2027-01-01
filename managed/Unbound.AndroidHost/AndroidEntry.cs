@@ -160,8 +160,8 @@ public static unsafe class AndroidEntry
     static bool s_Initialized;
     static bool s_LazyBclHooked;
     static bool s_SceneLoadedHooked;
-    static bool s_PendingPostFirstFrameCleanup;
-    static bool s_PendingPostSceneLoadCleanup;
+    internal static bool s_PendingPostFirstFrameCleanup;
+    internal static bool s_PendingPostSceneLoadCleanup;
     static readonly object s_LazyBclLock = new();
     static AndroidBootConfig? s_PreparedConfig;
     static int s_PreparedAssemblyCount;
@@ -1320,18 +1320,6 @@ public static unsafe class AndroidEntry
     {
         s_PendingPostSceneLoadCleanup = true;
     }
-
-    internal static bool ShouldCompactAfterLoad(
-        bool gfxStreamTrimmed,
-        long fragmentedBytes,
-        long totalCommittedBytes,
-        long liveBytes) =>
-        StandaloneHostRuntime.ShouldCompactAfterLoad(
-            gfxStreamTrimmed,
-            fragmentedBytes,
-            totalCommittedBytes,
-            liveBytes,
-            mobileThresholds: true);
 
     [UnmanagedCallersOnly]
     public static void Shutdown()

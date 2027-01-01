@@ -1142,6 +1142,17 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, Resources.s_MobileSingleUnloadSinceGc);
                 Assert.False(AssetDatabaseRuntime.IsLoaded(pressuredGuid));
                 Assert.Null(ObjectRegistry.FindById(pressuredId));
+
+                // Control 5 (fresh OS RSS sample): IsMobileUnloadUnderMemoryPressure() invalidates
+                // ProfilerCore's 250 ms OS memory cache before sampling so adjacent-frame checks
+                // never act on stale pre-GC RSS or miss a scene-load RSS spike.
+                Resources.MobileUnloadPressureOverride = null;
+                long osReadsBefore = Unbound.Runtime.Profiling.ProfilerCore.OsMemoryReadCount;
+                _ = Resources.IsMobileUnloadUnderMemoryPressure();
+                long osReadsAfterFirst = Unbound.Runtime.Profiling.ProfilerCore.OsMemoryReadCount;
+                Assert.True(osReadsAfterFirst > osReadsBefore);
+                _ = Resources.IsMobileUnloadUnderMemoryPressure();
+                Assert.True(Unbound.Runtime.Profiling.ProfilerCore.OsMemoryReadCount > osReadsAfterFirst);
             }
             finally
             {

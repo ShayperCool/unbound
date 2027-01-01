@@ -188,28 +188,11 @@ namespace UnityEngine.Tests
                 totalCommittedBytes: 50 * mb,
                 liveBytes: 48 * mb));
 
-            // Android mobile host uses tighter thresholds (8 MB fragmentation / 16 MB slack)
-            // so startup spikes are reclaimed promptly, while desktop thresholds stay unchanged.
+            // Below desktop thresholds (16 MB fragmentation / 32 MB committed slack) does not compact.
             Assert.False(Unbound.PlayerHost.PlayerEntry.ShouldCompactAfterLoad(
                 gfxStreamTrimmed: false,
                 fragmentedBytes: 10 * mb,
                 totalCommittedBytes: 120 * mb,
-                liveBytes: 100 * mb));
-            Assert.True(Unbound.AndroidHost.AndroidEntry.ShouldCompactAfterLoad(
-                gfxStreamTrimmed: false,
-                fragmentedBytes: 10 * mb,
-                totalCommittedBytes: 105 * mb,
-                liveBytes: 100 * mb));
-            Assert.True(Unbound.AndroidHost.AndroidEntry.ShouldCompactAfterLoad(
-                gfxStreamTrimmed: false,
-                fragmentedBytes: 2 * mb,
-                totalCommittedBytes: 120 * mb,
-                liveBytes: 100 * mb));
-            // Control: tight mobile heap does not trigger unnecessary compaction.
-            Assert.False(Unbound.AndroidHost.AndroidEntry.ShouldCompactAfterLoad(
-                gfxStreamTrimmed: false,
-                fragmentedBytes: 4 * mb,
-                totalCommittedBytes: 108 * mb,
                 liveBytes: 100 * mb));
         }
 
@@ -317,16 +300,72 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, Resources.s_MobileSingleUnloadSinceGc);
 
                 // Control 2 (same-frame dedup): if UnloadAfterSingleLoad already ran a full sweep
-                // on the current frame, mobile post-load cleanup does not run a duplicate GC/trim.
+                // on the current frame, mobile post-load cleanup short-circuits before querying
+                // memory pressure and does not run a duplicate GC/trim.
                 nativeTrimCalls = 0;
+                int pressureChecks = 0;
+                Resources.MobileUnloadPressureOverride = () =>
+                {
+                    pressureChecks++;
+                    return true;
+                };
                 Resources.s_LastFullUnloadFrame = Time.s_FrameCount;
                 compacted = Unbound.StandaloneHost.StandaloneHostRuntime.RunPostLoadCleanup(
                     trimNativeCaches: true,
                     mobileThresholds: true);
                 Assert.False(compacted);
                 Assert.Equal(0, nativeTrimCalls);
+                Assert.Equal(0, pressureChecks);
 
-                // Control 3 (desktop): desktop RunPostLoadCleanup (mobileThresholds: false) keeps
+                // Control 3 (AndroidEntry.RunPendingPostLoadCleanup): clears both pending flags,
+                // respects QuitRequested, and delegates through the mobile low-pressure policy.
+                bool prevFirstFrame = Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup;
+                bool prevSceneLoad = Unbound.AndroidHost.AndroidEntry.s_PendingPostSceneLoadCleanup;
+                var quitRequestedField = typeof(PlayerLoopDriver).GetField(
+                    "s_QuitRequested",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                Assert.NotNull(quitRequestedField);
+                bool prevQuit = (bool)quitRequestedField.GetValue(null)!;
+                try
+                {
+                    Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup = false;
+                    Unbound.AndroidHost.AndroidEntry.s_PendingPostSceneLoadCleanup = false;
+                    Assert.False(Unbound.AndroidHost.AndroidEntry.RunPendingPostLoadCleanup());
+
+                    // QuitRequested clears flags without running cleanup.
+                    Resources.s_LastFullUnloadFrame = -1;
+                    Resources.MobileUnloadPressureOverride = () => true;
+                    quitRequestedField.SetValue(null, true);
+                    Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup = true;
+                    Unbound.AndroidHost.AndroidEntry.s_PendingPostSceneLoadCleanup = true;
+                    Assert.False(Unbound.AndroidHost.AndroidEntry.RunPendingPostLoadCleanup());
+                    Assert.False(Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup);
+                    Assert.False(Unbound.AndroidHost.AndroidEntry.s_PendingPostSceneLoadCleanup);
+                    Assert.Equal(0, nativeTrimCalls);
+
+                    // Low-pressure pending scene-load cleanup clears flags without compacting/trimming.
+                    quitRequestedField.SetValue(null, false);
+                    Resources.MobileUnloadPressureOverride = () => false;
+                    Unbound.AndroidHost.AndroidEntry.s_PendingPostSceneLoadCleanup = true;
+                    Assert.False(Unbound.AndroidHost.AndroidEntry.RunPendingPostLoadCleanup());
+                    Assert.False(Unbound.AndroidHost.AndroidEntry.s_PendingPostSceneLoadCleanup);
+                    Assert.Equal(0, nativeTrimCalls);
+
+                    // Pressured pending post-first-frame cleanup compacts and trims native caches.
+                    Resources.MobileUnloadPressureOverride = () => true;
+                    Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup = true;
+                    Assert.True(Unbound.AndroidHost.AndroidEntry.RunPendingPostLoadCleanup());
+                    Assert.False(Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup);
+                    Assert.Equal(1, nativeTrimCalls);
+                }
+                finally
+                {
+                    quitRequestedField.SetValue(null, prevQuit);
+                    Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup = prevFirstFrame;
+                    Unbound.AndroidHost.AndroidEntry.s_PendingPostSceneLoadCleanup = prevSceneLoad;
+                }
+
+                // Control 4 (desktop): desktop RunPostLoadCleanup (mobileThresholds: false) keeps
                 // existing eager native cache trim and GfxStream-growth compaction behavior.
                 Resources.MobileUnloadPressureOverride = () => false;
                 GfxStream.BufferData(1, 0, bigPayload);

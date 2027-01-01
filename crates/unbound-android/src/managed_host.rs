@@ -4162,27 +4162,31 @@ fn resolve_game_dll_pack_path(reg: &LazyDllRegistry, key: &str) -> Option<String
         return None;
     }
     let norm = normalize_slash_path(trimmed);
+    if norm.split('/').any(|seg| seg == "..") {
+        return None;
+    }
     if !reg.data_dir_norm.is_empty() {
         let prefix = format!("{}/", reg.data_dir_norm.trim_end_matches('/'));
-        if let Some(rel) = norm.strip_prefix(&prefix)
-            && let Some(found) = reg.game_by_pack_path.get(rel)
-        {
-            return Some(found.clone());
+        if let Some(rel) = norm.strip_prefix(&prefix) {
+            return reg.game_by_pack_path.get(rel).cloned();
         }
     }
-    let rel_no_leading = norm.trim_start_matches("./");
+    let mut rel_no_leading = norm.as_str();
+    while let Some(rest) = rel_no_leading.strip_prefix("./") {
+        rel_no_leading = rest;
+    }
     if let Some(found) = reg.game_by_pack_path.get(rel_no_leading) {
         return Some(found.clone());
     }
-    let base_name = std::path::Path::new(rel_no_leading)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel_no_leading);
-    let stem_lower = base_name
-        .to_ascii_lowercase()
-        .trim_end_matches(".dll")
-        .to_string();
-    reg.game_by_name_lower.get(&stem_lower).cloned()
+    // Only fall back to bare assembly/file name lookup when the caller passed a bare name
+    // (no directory separators). Path keys must match a registered pack path exactly so
+    // foreign paths or unregistered disk-fallback locations never alias an unrelated APK DLL.
+    if norm.contains('/') {
+        return None;
+    }
+    let lower = rel_no_leading.to_ascii_lowercase();
+    let stem_lower = lower.strip_suffix(".dll").unwrap_or(&lower);
+    reg.game_by_name_lower.get(stem_lower).cloned()
 }
 
 pub(crate) fn register_lazy_dll_tables(data_dir: PathBuf, manifest: &AndroidPackManifest) {
@@ -8135,6 +8139,10 @@ no colon here
             read_game("Assembly-CSharp").as_deref(),
             Some(b"GAMEDLL".as_slice())
         );
+        assert_eq!(
+            read_game("Assembly-CSharp.dll").as_deref(),
+            Some(b"GAMEDLL".as_slice())
+        );
 
         // Duplicate plugin assembly names disambiguate cleanly via full virtual path / pack_path.
         let v1_full = tmp
@@ -8145,11 +8153,20 @@ no colon here
             .join("game/v2/DupPlugin.dll")
             .to_string_lossy()
             .into_owned();
+        let v3_full = tmp
+            .join("game/v3/DupPlugin.dll")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(read_game(&v1_full).as_deref(), Some(b"PLUG_V1".as_slice()));
         assert_eq!(read_game(&v2_full).as_deref(), Some(b"PLUG_V2".as_slice()));
 
-        // Unregistered / path-traversal keys are rejected cleanly.
+        // Path-traversal, foreign paths, and unregistered subdirs sharing a registered filename
+        // must be rejected (never silently aliasing an unrelated APK game assembly).
         assert_eq!(read_game("../managed/System.Private.Xml.dll"), None);
+        assert_eq!(read_game("../managed/Assembly-CSharp.dll"), None);
+        assert_eq!(read_game("/other/dir/DupPlugin.dll"), None);
+        assert_eq!(read_game("game/v3/DupPlugin.dll"), None);
+        assert_eq!(read_game(&v3_full), None);
         assert_eq!(read_game("NonExistentAssembly"), None);
 
         let _ = std::fs::remove_dir_all(&tmp);

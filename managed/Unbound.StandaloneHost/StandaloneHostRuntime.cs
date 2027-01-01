@@ -64,8 +64,6 @@ internal static class StandaloneHostRuntime
 {
     const long PostLoadCompactFragmentationThresholdBytes = 16L * 1024 * 1024;
     const long PostLoadCompactCommittedSlackThresholdBytes = 32L * 1024 * 1024;
-    const long MobilePostLoadCompactFragmentationThresholdBytes = 8L * 1024 * 1024;
-    const long MobilePostLoadCompactCommittedSlackThresholdBytes = 16L * 1024 * 1024;
     static readonly List<(string Guid, string Path)> s_EmptyResourcesList = new(0);
 
     internal static bool IsAndroidLazyDiskKind(string? kind) => kind switch
@@ -490,33 +488,14 @@ internal static class StandaloneHostRuntime
         bool gfxStreamTrimmed,
         long fragmentedBytes,
         long totalCommittedBytes,
-        long liveBytes) =>
-        ShouldCompactAfterLoad(
-            gfxStreamTrimmed,
-            fragmentedBytes,
-            totalCommittedBytes,
-            liveBytes,
-            mobileThresholds: false);
-
-    internal static bool ShouldCompactAfterLoad(
-        bool gfxStreamTrimmed,
-        long fragmentedBytes,
-        long totalCommittedBytes,
-        long liveBytes,
-        bool mobileThresholds)
+        long liveBytes)
     {
         if (gfxStreamTrimmed)
             return true;
-        long fragThreshold = mobileThresholds
-            ? MobilePostLoadCompactFragmentationThresholdBytes
-            : PostLoadCompactFragmentationThresholdBytes;
-        if (fragmentedBytes >= fragThreshold)
+        if (fragmentedBytes >= PostLoadCompactFragmentationThresholdBytes)
             return true;
-        long slackThreshold = mobileThresholds
-            ? MobilePostLoadCompactCommittedSlackThresholdBytes
-            : PostLoadCompactCommittedSlackThresholdBytes;
         long committedSlack = totalCommittedBytes - liveBytes;
-        return committedSlack >= slackThreshold;
+        return committedSlack >= PostLoadCompactCommittedSlackThresholdBytes;
     }
 
     internal static void CompactManagedHeap()
@@ -546,6 +525,7 @@ internal static class StandaloneHostRuntime
             BundleFiles.TrimNativeCaches(force: true);
         CompactManagedHeap();
         DrainFinalizedGpuLeasesIfReady();
+        Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
     }
 
     /// <summary>Reclaims transient allocations after Frame 1 or a scene load completes.
@@ -567,19 +547,20 @@ internal static class StandaloneHostRuntime
             Transform.CompactPendingDirty();
             RenderTexture.ReleaseIdleTemporaries();
             GfxStream.TrimOversizedBuffer();
+            if (Resources.DidFullUnloadOnCurrentFrame())
+                return false;
             if (!Resources.IsMobileUnloadUnderMemoryPressure())
             {
                 if (Native.IsReady)
                     GpuHandleLease.DrainPendingReleases(flushStream: false);
                 return false;
             }
-            if (Resources.DidFullUnloadOnCurrentFrame())
-                return false;
             if (trimNativeCaches)
                 BundleFiles.TrimNativeCaches(force: true);
             CompactManagedHeap();
             System.Threading.Volatile.Write(ref Resources.s_MobileSingleUnloadSinceGc, 0);
             DrainFinalizedGpuLeasesIfReady();
+            Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
             return true;
         }
 
@@ -592,11 +573,11 @@ internal static class StandaloneHostRuntime
                 trimmed,
                 gcInfo.FragmentedBytes,
                 gcInfo.TotalCommittedBytes,
-                liveBytes,
-                mobileThresholds: false))
+                liveBytes))
             return false;
         CompactManagedHeap();
         DrainFinalizedGpuLeasesIfReady();
+        Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
         return true;
     }
 
@@ -616,6 +597,7 @@ internal static class StandaloneHostRuntime
             BundleFiles.TrimNativeCaches(force: true);
         CompactManagedHeap();
         DrainFinalizedGpuLeasesIfReady();
+        Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
     }
 
     internal static void ShutdownEngine()
