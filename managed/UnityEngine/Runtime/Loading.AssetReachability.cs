@@ -416,9 +416,10 @@ namespace Unbound.Runtime
                 }, epoch);
             }
 
-            /// <summary>The engine classes whose statics hold active scene/graphics/settings state,
-            /// all of it a root: RenderSettings, LightmapSettings, Shader, GraphicsSettings,
-            /// QualitySettings, Cursor, GUIStyle, and VFXManager.</summary>
+            /// <summary>The engine classes whose statics hold active scene/graphics/settings/preload
+            /// state, all of it a root: RenderSettings, LightmapSettings, Shader, GraphicsSettings,
+            /// RenderPipelineManager, QualitySettings, Cursor, GUIStyle, VFXManager, and
+            /// PreloadedAssets.</summary>
             internal static readonly Type[] EngineRoots =
             {
                 typeof(RenderSettings),
@@ -430,6 +431,7 @@ namespace Unbound.Runtime
                 typeof(Cursor),
                 typeof(GUIStyle),
                 typeof(UnityEngine.VFX.VFXManager),
+                typeof(PreloadedAssets),
             };
 
             static FieldInfo[] EngineRootFields()

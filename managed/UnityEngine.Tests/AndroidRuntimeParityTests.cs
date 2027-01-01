@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Xml.Linq;
 using Unbound.AndroidHost;
 using Unbound.Runtime;
@@ -735,6 +736,292 @@ public static class HashShimProbe
                 PreloadedAssets.Loaded = prevLoaded;
                 PreloadedAssets.ConfigLoaded = prevConfigLoaded;
                 UnityEngine.Object.DestroyImmediate(configAsset);
+            }
+        }
+
+        [Serializable]
+        sealed class PreloadedDatabasePayload
+        {
+            public string TableName;
+            public TextAsset TransitiveTable;
+        }
+
+        sealed class PreloadedReachabilitySettings : ScriptableObject
+        {
+            public string DefaultTable;
+            [SerializeReference] public PreloadedDatabasePayload Database;
+        }
+
+        sealed class UnreferencedControlSettings : ScriptableObject
+        {
+            public string Label;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void RegisterPreloadedReachabilityFixture(
+            string settingsGuid,
+            string textGuid,
+            string configGuid,
+            string tempTextPath)
+        {
+            const long scriptableFileId = 11400000;
+            const long textFileId = 4900000;
+
+            var textAsset = new TextAsset(tempTextPath, "PreloadedTransitiveTable", new FileInfo(tempTextPath).Length)
+            {
+                IsPersistentAsset = true,
+            };
+            var textFile = new LoadedFile
+            {
+                Guid = textGuid,
+                Path = "Assets/Settings/PreloadedTransitiveTable.txt",
+                MainObject = textAsset,
+            };
+            textFile.Objects[textFileId] = textAsset;
+            AssetDatabaseRuntime.AddLoaded(textFile);
+
+            var settings = ScriptableObject.CreateInstance<PreloadedReachabilitySettings>();
+            settings.name = "PreloadedReachabilitySettings";
+            settings.IsPersistentAsset = true;
+            settings.DefaultTable = "UI";
+            settings.Database = new PreloadedDatabasePayload
+            {
+                TableName = "UI",
+                TransitiveTable = textAsset,
+            };
+            var settingsFile = new LoadedFile
+            {
+                Guid = settingsGuid,
+                Path = "Assets/Settings/PreloadedReachabilitySettings.asset",
+                MainObject = settings,
+            };
+            settingsFile.Objects[scriptableFileId] = settings;
+            AssetDatabaseRuntime.AddLoaded(settingsFile);
+
+            var configAsset = ScriptableObject.CreateInstance<PreloadedSingletonFixture>();
+            configAsset.name = "PreloadedConfigRootFixture";
+            configAsset.IsPersistentAsset = true;
+            var configFile = new LoadedFile
+            {
+                Guid = configGuid,
+                Path = "Assets/Settings/PreloadedConfigRootFixture.asset",
+                MainObject = configAsset,
+            };
+            configFile.Objects[scriptableFileId] = configAsset;
+            AssetDatabaseRuntime.AddLoaded(configFile);
+
+            PreloadedAssets.Refs.Clear();
+            PreloadedAssets.Refs.Add((settingsGuid, scriptableFileId));
+            PreloadedAssets.ConfigRefs.Clear();
+            PreloadedAssets.ConfigRefs.Add((configGuid, scriptableFileId));
+            PreloadedAssets.Loaded = new UnityEngine.Object[] { settings };
+            PreloadedAssets.ConfigLoaded = new UnityEngine.Object[] { configAsset };
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static (WeakReference<UnityEngine.Object> SettingsWeak, TextAsset TextAsset) RegisterUnreferencedControlAssets(
+            string controlSettingsGuid,
+            string controlTextGuid,
+            string tempTextPath)
+        {
+            var settings = ScriptableObject.CreateInstance<UnreferencedControlSettings>();
+            settings.name = "UnreferencedControlSettings";
+            settings.IsPersistentAsset = true;
+            settings.Label = "transient";
+            var settingsFile = new LoadedFile
+            {
+                Guid = controlSettingsGuid,
+                Path = "Assets/Settings/UnreferencedControlSettings.asset",
+                MainObject = settings,
+            };
+            settingsFile.Objects[11400000] = settings;
+            AssetDatabaseRuntime.AddLoaded(settingsFile);
+
+            var text = new TextAsset(tempTextPath, "UnreferencedControlText", new FileInfo(tempTextPath).Length)
+            {
+                IsPersistentAsset = true,
+            };
+            var textFile = new LoadedFile
+            {
+                Guid = controlTextGuid,
+                Path = "Assets/Settings/UnreferencedControlText.txt",
+                MainObject = text,
+            };
+            textFile.Objects[4900000] = text;
+            AssetDatabaseRuntime.AddLoaded(textFile);
+
+            return (new WeakReference<UnityEngine.Object>(settings), text);
+        }
+
+        [Fact]
+        public void PreloadedAssets_AreRootedInReachabilityAndSurviveUnloadUnusedAndSingleSceneLoad()
+        {
+            var prevRefs = new List<(string Guid, long FileId)>(PreloadedAssets.Refs);
+            var prevConfigRefs = new List<(string Guid, long FileId)>(PreloadedAssets.ConfigRefs);
+            var prevLoaded = PreloadedAssets.Loaded;
+            var prevConfigLoaded = PreloadedAssets.ConfigLoaded;
+            var prevScenes = new List<(string Path, string Guid)>(ProjectInfo.BuildScenes);
+            var prevDocReader = SceneLoader.DocumentReader;
+            bool prevPlaying = EditorSession.IsPlaying;
+
+            const string settingsGuid = "f1000000000000000000000000000001";
+            const string textGuid = "f1000000000000000000000000000002";
+            const string configGuid = "f1000000000000000000000000000003";
+            const string sceneGuid = "f1000000000000000000000000000004";
+            string tempTextPath = Path.Combine(Path.GetTempPath(), $"unbound-preloaded-{Guid.NewGuid():N}.txt");
+            File.WriteAllText(tempTextPath, "UI=Hello");
+
+            try
+            {
+                RegisterPreloadedReachabilityFixture(settingsGuid, textGuid, configGuid, tempTextPath);
+
+                // 1) Reachability.Walk() and WalkTargets() must treat PreloadedAssets.Loaded and
+                //    PreloadedAssets.ConfigLoaded as live roots (and walk transitively through them).
+                var preloadedObj = Assert.Single(PreloadedAssets.Loaded);
+                var preloadedSettings = Assert.IsType<PreloadedReachabilitySettings>(preloadedObj);
+                var transitiveText = preloadedSettings.Database.TransitiveTable;
+                var configObj = Assert.Single(PreloadedAssets.ConfigLoaded);
+
+                var reached = AssetDatabaseRuntime.Reachability.Walk();
+                Assert.Contains(preloadedSettings, reached);
+                Assert.Contains(transitiveText, reached);
+                Assert.Contains(configObj, reached);
+
+                var textTargets = new HashSet<UnityEngine.Object>(ReferenceEqualityComparer.Instance) { transitiveText };
+                var textReached = AssetDatabaseRuntime.Reachability.WalkTargets(textTargets);
+                Assert.Contains(transitiveText, textReached);
+
+                // 2) DetachCandidates must not detach preloaded assets or lazily unload their transitive TextAssets.
+                Assert.True(AssetDatabaseRuntime.CollectUnloadCandidates(out var candidates, out var candidateSet));
+                var detached = AssetDatabaseRuntime.DetachCandidates(candidates, candidateSet, reached, out _);
+                Assert.True(detached == null || !detached.Exists(d => string.Equals(d.Guid, settingsGuid, StringComparison.OrdinalIgnoreCase)));
+                Assert.True(detached == null || !detached.Exists(d => string.Equals(d.Guid, configGuid, StringComparison.OrdinalIgnoreCase)));
+                Assert.False(transitiveText.Unloaded);
+
+                // Drop local strong refs before running Resources.UnloadUnusedAssets and a Single scene load.
+                preloadedObj = null;
+                preloadedSettings = null;
+                transitiveText = null;
+                configObj = null;
+                reached = null;
+                textTargets = null;
+                textReached = null;
+                candidates = null;
+                candidateSet = null;
+                detached = null;
+
+                // 3) Single scene transition + Resources.UnloadUnusedAssets must keep preloaded assets
+                //    and their transitive references loaded with serialized/SerializeReference fields intact.
+                EditorSession.IsPlaying = true;
+                ProjectInfo.BuildScenes.Clear();
+                ProjectInfo.BuildScenes.Add(("Assets/Scenes/PreloadedSurvival.unity", sceneGuid));
+                SceneLoader.DocumentReader = key => string.Equals(key, "Assets/Scenes/PreloadedSurvival.unity", StringComparison.OrdinalIgnoreCase)
+                    ? new List<YDocument>()
+                    : prevDocReader?.Invoke(key);
+                SceneManager.LoadScene("Assets/Scenes/PreloadedSurvival.unity", LoadSceneMode.Single);
+
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var op = Resources.UnloadUnusedAssets();
+                    Assert.True(op.isDone);
+                }
+
+                var foundSettings = Resources.FindObjectsOfTypeAll<PreloadedReachabilitySettings>();
+                var surviving = Assert.Single(foundSettings);
+                Assert.Equal("UI", surviving.DefaultTable);
+                Assert.NotNull(surviving.Database);
+                Assert.Equal("UI", surviving.Database.TableName);
+                Assert.NotNull(surviving.Database.TransitiveTable);
+                Assert.False(surviving.Database.TransitiveTable.Unloaded);
+                Assert.Contains(surviving.Database.TransitiveTable, Resources.FindObjectsOfTypeAll<TextAsset>());
+                Assert.Contains(
+                    Resources.FindObjectsOfTypeAll<PreloadedSingletonFixture>(),
+                    o => o.name == "PreloadedConfigRootFixture");
+            }
+            finally
+            {
+                if (PreloadedAssets.Loaded != null)
+                {
+                    foreach (var o in PreloadedAssets.Loaded)
+                        if (o != null) UnityEngine.Object.DestroyImmediate(o);
+                }
+                if (PreloadedAssets.ConfigLoaded != null)
+                {
+                    foreach (var o in PreloadedAssets.ConfigLoaded)
+                        if (o != null) UnityEngine.Object.DestroyImmediate(o);
+                }
+                AssetDatabaseRuntime.EvictForDomainReload(settingsGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(textGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(configGuid);
+                PreloadedAssets.Refs.Clear();
+                PreloadedAssets.Refs.AddRange(prevRefs);
+                PreloadedAssets.ConfigRefs.Clear();
+                PreloadedAssets.ConfigRefs.AddRange(prevConfigRefs);
+                PreloadedAssets.Loaded = prevLoaded;
+                PreloadedAssets.ConfigLoaded = prevConfigLoaded;
+                ProjectInfo.BuildScenes.Clear();
+                ProjectInfo.BuildScenes.AddRange(prevScenes);
+                SceneLoader.DocumentReader = prevDocReader;
+                EditorSession.IsPlaying = prevPlaying;
+                if (File.Exists(tempTextPath)) File.Delete(tempTextPath);
+            }
+        }
+
+        [Fact]
+        public void UnloadUnusedAssets_Control_UnloadsUnreferencedNonPreloadedAssets()
+        {
+            var prevRefs = new List<(string Guid, long FileId)>(PreloadedAssets.Refs);
+            var prevConfigRefs = new List<(string Guid, long FileId)>(PreloadedAssets.ConfigRefs);
+            var prevLoaded = PreloadedAssets.Loaded;
+            var prevConfigLoaded = PreloadedAssets.ConfigLoaded;
+
+            const string controlSettingsGuid = "f1000000000000000000000000000011";
+            const string controlTextGuid = "f1000000000000000000000000000012";
+            string tempTextPath = Path.Combine(Path.GetTempPath(), $"unbound-control-unload-{Guid.NewGuid():N}.txt");
+            File.WriteAllText(tempTextPath, "control");
+
+            try
+            {
+                PreloadedAssets.ClearCache();
+                PreloadedAssets.Refs.Clear();
+                PreloadedAssets.ConfigRefs.Clear();
+
+                var (weakSettings, controlText) = RegisterUnreferencedControlAssets(
+                    controlSettingsGuid,
+                    controlTextGuid,
+                    tempTextPath);
+
+                // Control: neither non-preloaded asset is reached by Reachability.Walk().
+                var reached = AssetDatabaseRuntime.Reachability.Walk();
+                Assert.DoesNotContain(controlText, reached);
+                if (weakSettings.TryGetTarget(out var liveSettings))
+                    Assert.DoesNotContain(liveSettings, reached);
+                liveSettings = null;
+                reached = null;
+
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var op = Resources.UnloadUnusedAssets();
+                    Assert.True(op.isDone);
+                }
+
+                // Both non-preloaded unreferenced assets are unloaded by Resources.UnloadUnusedAssets().
+                Assert.True(controlText.Unloaded);
+                Assert.DoesNotContain(controlText, Resources.FindObjectsOfTypeAll<TextAsset>());
+                Assert.Empty(Resources.FindObjectsOfTypeAll<UnreferencedControlSettings>());
+                Assert.False(weakSettings.TryGetTarget(out _));
+            }
+            finally
+            {
+                AssetDatabaseRuntime.EvictForDomainReload(controlSettingsGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(controlTextGuid);
+                PreloadedAssets.Refs.Clear();
+                PreloadedAssets.Refs.AddRange(prevRefs);
+                PreloadedAssets.ConfigRefs.Clear();
+                PreloadedAssets.ConfigRefs.AddRange(prevConfigRefs);
+                PreloadedAssets.Loaded = prevLoaded;
+                PreloadedAssets.ConfigLoaded = prevConfigLoaded;
+                if (File.Exists(tempTextPath)) File.Delete(tempTextPath);
             }
         }
 
