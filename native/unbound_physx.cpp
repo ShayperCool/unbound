@@ -1257,7 +1257,8 @@ struct ContactPairSlot
 	PxShape* first;
 	PxShape* second;
 	uint32_t dataStart;
-	uint32_t dataCount;
+	uint32_t dataCount : 31;
+	uint32_t touchFound : 1;
 	uint32_t nextFirst;
 	uint32_t nextSecond;
 };
@@ -1350,13 +1351,13 @@ uint32_t find_contact_slot( const World* world, PxShape* first, PxShape* second 
 void erase_contact_slot( World* world, PxShape* first, PxShape* second )
 {
 	const uint32_t idx = find_contact_slot( world, first, second );
-	if ( idx != UINT32_MAX )
+	if ( idx != UINT32_MAX && !world->contactPairSlots[idx].touchFound )
 	{
 		world->contactPairSlots[idx].dataCount = 0;
 	}
 }
 
-void set_contact_slot( World* world, PxShape* first, PxShape* second, uint32_t dataStart, uint32_t dataCount )
+void set_contact_slot( World* world, PxShape* first, PxShape* second, uint32_t dataStart, uint32_t dataCount, bool touchFound )
 {
 	ShapeInfo* ia = info( first );
 	ShapeInfo* ib = info( second );
@@ -1370,6 +1371,7 @@ void set_contact_slot( World* world, PxShape* first, PxShape* second, uint32_t d
 		auto& slot = world->contactPairSlots[existing];
 		slot.dataStart = dataStart;
 		slot.dataCount = dataCount;
+		slot.touchFound |= touchFound ? 1u : 0u;
 		return;
 	}
 	const uint64_t epoch = world->contactEpoch;
@@ -1391,6 +1393,7 @@ void set_contact_slot( World* world, PxShape* first, PxShape* second, uint32_t d
 	slot.second = second;
 	slot.dataStart = dataStart;
 	slot.dataCount = dataCount;
+	slot.touchFound = touchFound ? 1u : 0u;
 	slot.nextFirst = ia->contactHead;
 	ia->contactHead = slotIdx;
 	++ia->contactPairCount;
@@ -1470,7 +1473,12 @@ void Events::onContact( const PxContactPairHeader& header, const PxContactPair* 
 		}
 		PxShape* first = a < b ? a : b;
 		PxShape* second = a < b ? b : a;
-		if ( pair.events & PxPairFlag::eNOTIFY_TOUCH_LOST )
+		const bool touchFound = static_cast<bool>( pair.events & PxPairFlag::eNOTIFY_TOUCH_FOUND );
+		const bool touchLost = static_cast<bool>( pair.events & PxPairFlag::eNOTIFY_TOUCH_LOST );
+		// Preserve contacts reported with TOUCH_FOUND even if TOUCH_LOST fires in the same
+		// step so OnCollisionEnter still receives the step's contact manifold. TOUCH_LOST-only
+		// steps still clear any non-enter slot so exited pairs report 0 contacts.
+		if ( touchLost && !touchFound )
 		{
 			erase_contact_slot( world, first, second );
 			continue;
@@ -1498,7 +1506,7 @@ void Events::onContact( const PxContactPairHeader& header, const PxContactPair* 
 			dst[p].normalImpulse = PxAbs( pts[p].impulse.dot( pts[p].normal ) );
 			dst[p].impulse = pts[p].impulse;
 		}
-		set_contact_slot( world, first, second, dataStart, n );
+		set_contact_slot( world, first, second, dataStart, n, touchFound );
 	}
 }
 
@@ -1649,6 +1657,7 @@ void scrub_shape_world( World* world, PxShape* shape )
 		{
 			auto& slot = world->contactPairSlots[idx];
 			slot.dataCount = 0;
+			slot.touchFound = 0;
 			idx = ( slot.first == shape ) ? slot.nextFirst : slot.nextSecond;
 		}
 		si->contactEpoch = 0;

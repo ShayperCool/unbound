@@ -620,14 +620,21 @@ namespace Unbound.Runtime
         internal static Matrix4x4 ToBodyMatrix(Transform collider, Vector3 bodyPosition, Quaternion bodyRotation) =>
             PoseMatrix(bodyPosition, bodyRotation).inverseDoublePrecision * collider.localToWorldMatrix;
 
-        static bool SameShapeMatrix(Matrix4x4 a, Matrix4x4 b)
+        internal static bool SameShapeMatrix(in Matrix4x4 a, in Matrix4x4 b)
         {
-            for (int i = 0; i < 12; i++)
-            {
-                float x = a[i], y = b[i];
-                if (Mathf.Abs(x - y) > 1e-5f * Mathf.Max(1f, Mathf.Max(Mathf.Abs(x), Mathf.Abs(y)))) return false;
-            }
-            return true;
+            const float eps = 1e-5f;
+            return Mathf.Abs(a.m00 - b.m00) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m00), Mathf.Abs(b.m00)))
+                && Mathf.Abs(a.m10 - b.m10) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m10), Mathf.Abs(b.m10)))
+                && Mathf.Abs(a.m20 - b.m20) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m20), Mathf.Abs(b.m20)))
+                && Mathf.Abs(a.m01 - b.m01) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m01), Mathf.Abs(b.m01)))
+                && Mathf.Abs(a.m11 - b.m11) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m11), Mathf.Abs(b.m11)))
+                && Mathf.Abs(a.m21 - b.m21) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m21), Mathf.Abs(b.m21)))
+                && Mathf.Abs(a.m02 - b.m02) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m02), Mathf.Abs(b.m02)))
+                && Mathf.Abs(a.m12 - b.m12) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m12), Mathf.Abs(b.m12)))
+                && Mathf.Abs(a.m22 - b.m22) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m22), Mathf.Abs(b.m22)))
+                && Mathf.Abs(a.m03 - b.m03) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m03), Mathf.Abs(b.m03)))
+                && Mathf.Abs(a.m13 - b.m13) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m13), Mathf.Abs(b.m13)))
+                && Mathf.Abs(a.m23 - b.m23) <= eps * Mathf.Max(1f, Mathf.Max(Mathf.Abs(a.m23), Mathf.Abs(b.m23)));
         }
 
         /// <summary>Fast check whether <paramref name="shapeMatrix"/> equals <c>Matrix4x4.Scale(scale)</c>
@@ -2001,15 +2008,19 @@ namespace Unbound.Runtime
                 try
                 {
                     var view = new Unity.Collections.NativeArray<ContactPairHeader>.ReadOnly(headerPtr, headerCount, ref safety);
-                    if (s_PairOrder.Count > 0)
+                    // Snapshot collision contacts before any trigger or ContactEvent callback runs so
+                    // mutating, disabling, or rebuilding a collider in those callbacks cannot wipe
+                    // contacts recorded for this physics step (measured in Unity 6000.0.71f1).
+                    var deliveries = PrepareCollisionMessages(bufferDeliveries: true);
+                    if (!s_Space.Released && !s_Space.Orphaned && s_PairOrder.Count > 0)
                     {
                         var triggerSnapshot = CheckoutPairSnapshot();
                         try { DispatchTriggers(triggerSnapshot); }
                         finally { ReturnPairSnapshot(triggerSnapshot); }
                     }
-                    var deliveries = PrepareCollisionMessages(bufferDeliveries: true);
                     s_Stepping = true;
-                    Physics.SendContactEvent(SceneOf(s_Space), view);
+                    if (!s_Space.Released && !s_Space.Orphaned)
+                        Physics.SendContactEvent(SceneOf(s_Space), view);
                     DeliverPreparedCollisions(deliveries);
                 }
                 finally
@@ -2921,17 +2932,37 @@ namespace Unbound.Runtime
         static void Dispatch()
         {
             if (s_PairOrder.Count == 0) return;
-            // Native reports trigger phases before collision phases. A flags conversion
-            // can end one kind and start the other for the same two colliders in one step.
-            var triggerSnapshot = CheckoutPairSnapshot();
-            try { DispatchTriggers(triggerSnapshot); }
-            finally { ReturnPairSnapshot(triggerSnapshot); }
-            if (s_Space.Released || s_Space.Orphaned || s_PairOrder.Count == 0) return;
-            // Snapshot collision contacts before invoking any collision callback so that a
-            // callback disabling/destroying/rebuilding a collider cannot wipe contacts for
-            // the opposite side or subsequent pairs in the same physics step.
-            var deliveries = PrepareCollisionMessages(bufferDeliveries: Physics.s_InvokeCollisionCallbacks);
-            try { DeliverPreparedCollisions(deliveries); }
+            // Buffer collisions whenever callbacks are enabled or any trigger pair can toggle
+            // Physics.invokeCollisionCallbacks during DispatchTriggers (matching DispatchContactEvents).
+            bool bufferDeliveries = Physics.s_InvokeCollisionCallbacks;
+            if (!bufferDeliveries)
+            {
+                for (int i = 0; i < s_PairOrder.Count; i++)
+                {
+                    if (s_Space.PairSlots[s_PairOrder[i]].IsTrigger)
+                    {
+                        bufferDeliveries = true;
+                        break;
+                    }
+                }
+            }
+            try
+            {
+                // Snapshot collision contacts before invoking any trigger or collision callback so
+                // that a callback disabling/destroying/rebuilding a collider cannot wipe contacts
+                // for collisions recorded in this physics step (measured in Unity 6000.0.71f1).
+                var deliveries = PrepareCollisionMessages(bufferDeliveries);
+                // Native reports trigger phases before collision phases. A flags conversion
+                // can end one kind and start the other for the same two colliders in one step.
+                if (!s_Space.Released && !s_Space.Orphaned && s_PairOrder.Count > 0)
+                {
+                    var triggerSnapshot = CheckoutPairSnapshot();
+                    try { DispatchTriggers(triggerSnapshot); }
+                    finally { ReturnPairSnapshot(triggerSnapshot); }
+                }
+                if (s_Space.Released || s_Space.Orphaned) return;
+                DeliverPreparedCollisions(deliveries);
+            }
             finally
             {
                 s_ContactDeliveries.Clear();
@@ -3030,25 +3061,69 @@ namespace Unbound.Runtime
         /// from it: normals point from the other collider towards it.</summary>
         internal static void CollectContacts(Collider self, Collider other, List<ContactPoint> into)
         {
-            if (self.m_Shape == 0) return;
+            // Native contact slots are linked symmetrically on both shapes. When a specific peer is
+            // requested and has fewer shapes (for example, a body touching a TerrainCollider with
+            // thousands of tree extra shapes), query the peer's shapes to keep lookup O(1).
+            if (other != null)
+            {
+                int selfCount = (self.m_Shape != 0 ? 1 : 0) + self.m_ExtraShapes.Count;
+                int otherCount = (other.m_Shape != 0 ? 1 : 0) + other.m_ExtraShapes.Count;
+                if (otherCount < selfCount)
+                {
+                    if (other.m_Shape != 0)
+                        CollectShapeContacts(other.m_Shape, self, other, queryOther: true, into);
+                    var otherExtras = other.m_ExtraShapes;
+                    for (int i = 0; i < otherExtras.Count; i++)
+                    {
+                        ulong extra = otherExtras[i];
+                        if (extra != 0)
+                            CollectShapeContacts(extra, self, other, queryOther: true, into);
+                    }
+                    return;
+                }
+            }
+            if (self.m_Shape != 0)
+                CollectShapeContacts(self.m_Shape, self, other, queryOther: false, into);
+            var extras = self.m_ExtraShapes;
+            for (int i = 0; i < extras.Count; i++)
+            {
+                ulong extra = extras[i];
+                if (extra != 0)
+                    CollectShapeContacts(extra, self, other, queryOther: false, into);
+            }
+        }
+
+        static void CollectShapeContacts(ulong shape, Collider self, Collider other, bool queryOther, List<ContactPoint> into)
+        {
             int count;
             while (true)
             {
                 fixed (B3.Contact* buffer = s_ContactBuffer)
-                    count = B3.ua3_shape_contacts(self.m_Shape, buffer, s_ContactBuffer.Length);
+                    count = B3.ua3_shape_contacts(shape, buffer, s_ContactBuffer.Length);
                 if (count <= s_ContactBuffer.Length) break;
                 s_ContactBuffer = new B3.Contact[count * 2];
             }
+            int selfId = self.GetInstanceID();
             for (int i = 0; i < count; i++)
             {
                 var c = s_ContactBuffer[i];
-                bool selfIsA = c.ShapeA == self.m_Shape;
-                var otherCollider = ColliderOf(selfIsA ? c.ShapeB : c.ShapeA);
-                if (otherCollider == null || (other != null && !ReferenceEquals(otherCollider, other))) continue;
+                bool queriedIsA = c.ShapeA == shape;
+                var peerCollider = ColliderOf(queriedIsA ? c.ShapeB : c.ShapeA);
+                if (peerCollider == null) continue;
+                if (queryOther)
+                {
+                    if (!ReferenceEquals(peerCollider, self)) continue;
+                }
+                else if (other != null && !ReferenceEquals(peerCollider, other))
+                {
+                    continue;
+                }
+                bool selfIsA = queryOther ? !queriedIsA : queriedIsA;
                 var normal = selfIsA ? -c.Normal : c.Normal;
+                var otherCollider = queryOther ? other : peerCollider;
                 // Unity passes PhysX's impulse on as it is: its direction follows PhysX's order of
                 // the pair, not the collider asking (measured: tests/projects/physics).
-                into.Add(new ContactPoint(c.Point, normal, c.Impulse, c.Separation, self.GetInstanceID(), otherCollider.GetInstanceID()));
+                into.Add(new ContactPoint(c.Point, normal, c.Impulse, c.Separation, selfId, otherCollider.GetInstanceID()));
             }
         }
     }
