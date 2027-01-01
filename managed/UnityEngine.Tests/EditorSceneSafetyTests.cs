@@ -279,15 +279,14 @@ namespace UnityEngine.Tests
             var playingRoot = GameObject.Find("First");
             Assert.NotNull(playingRoot);
             string file = Assert.Single(Directory.GetFiles(root, "scene_1.unity", SearchOption.AllDirectories));
-            using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            EditorShutdownTests.AssertPlayExitWithPendingLoad(() =>
             {
+                using var locked = File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
                 Session.Request(false);
                 var error = Assert.Throws<IOException>(Session.ApplyRequest);
                 Assert.Contains(file, error.Message);
                 Assert.True(Session.IsPlaying && playingRoot != null && File.Exists(file));
-            }
-            Session.Request(false);
-            Session.ApplyRequest();
+            });
             Assert.False(Session.IsPlaying || File.Exists(file));
             Assert.True(playingRoot == null);
             Assert.Equal(new[] { "First", "Second" }, SceneRegistry.Loaded.Select(s => Assert.Single(s.Roots).name));
