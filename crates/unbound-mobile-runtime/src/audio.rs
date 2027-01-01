@@ -212,8 +212,9 @@ impl CompressedDecoder for SymphoniaCompressedDecoder {
 
 /// Vorbis-specific [`CompressedDecoder`] with MDCT overlap preroll and packet-timestamp seek
 /// alignment: after `decoder.reset()`, the first Vorbis packet primes the MDCT overlap buffer and
-/// emits 0 frames, so aligning against the first emitted packet's `packet.ts` (after a 4096-frame
-/// preroll) makes mid-clip seeks and `GetData(offset)` sample-accurate against full decode.
+/// emits 0 frames, so aligning against the first emitted packet's post-trim PTS (after a
+/// 4096-frame preroll) makes mid-clip seeks and `GetData(offset)` sample-accurate against full
+/// decode.
 struct VorbisCompressedDecoder {
     backing: AudioStreamBacking,
     force_to_mono: bool,
@@ -222,10 +223,11 @@ struct VorbisCompressedDecoder {
     track_id: u32,
     base_pts: i64,
     source_channels: usize,
+    sample_rate: u32,
     pending: Vec<f32>,
     pending_offset: usize,
     skip_frames: usize,
-    seek_target_ts: Option<i64>,
+    seek_target: Option<(usize, i64)>,
     packet_scratch: Vec<f32>,
     eof: bool,
 }
@@ -235,6 +237,7 @@ impl VorbisCompressedDecoder {
     /// reaching `target_ts`.
     const SEEK_PREROLL_FRAMES: usize = 4096;
 
+    #[allow(clippy::type_complexity)]
     fn open_reader(
         backing: &AudioStreamBacking,
     ) -> Result<(
@@ -243,6 +246,7 @@ impl VorbisCompressedDecoder {
         u32,
         i64,
         usize,
+        u32,
     )> {
         let (media, ext): (Box<dyn MediaSource>, Option<&str>) = match backing {
             AudioStreamBacking::Bytes { data, extension } => (
@@ -282,15 +286,26 @@ impl VorbisCompressedDecoder {
         if params.codec != CODEC_ID_VORBIS {
             bail!("not a Vorbis stream");
         }
+        let sample_rate = params
+            .sample_rate
+            .ok_or_else(|| anyhow!("missing sample rate in Vorbis stream"))?;
+        if sample_rate == 0 {
+            bail!("Vorbis stream has zero sample rate");
+        }
+        if let Some(tb) = track.time_base
+            && (tb.numer.get() != 1 || tb.denom.get() != sample_rate)
+        {
+            bail!("non-sample-rate time_base in Vorbis stream");
+        }
         let channels = params.channels.as_ref().map_or(0, |c| c.count());
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .map_err(|e| anyhow!("creating Vorbis decoder: {e}"))?;
-        Ok((format, decoder, track_id, start_ts, channels))
+        Ok((format, decoder, track_id, start_ts, channels, sample_rate))
     }
 
     fn try_open(backing: AudioStreamBacking, force_to_mono: bool) -> Option<Self> {
-        let (format, decoder, track_id, start_ts, source_channels) =
+        let (format, decoder, track_id, start_ts, source_channels, sample_rate) =
             Self::open_reader(&backing).ok()?;
         let mut stream = Self {
             backing,
@@ -300,23 +315,32 @@ impl VorbisCompressedDecoder {
             track_id,
             base_pts: start_ts,
             source_channels,
+            sample_rate,
             pending: Vec::new(),
             pending_offset: 0,
             skip_frames: 0,
-            seek_target_ts: None,
+            seek_target: None,
             packet_scratch: Vec::new(),
             eof: false,
         };
-        // Decode the first non-empty packet up front so we capture the exact PTS of output
-        // frame 0 (accounting for the initial Vorbis MDCT priming packet) while buffering its
-        // samples in `pending` for zero wasted work when reading from frame 0.
+        // Decode the first non-empty packet up front so we capture the exact post-trim PTS of
+        // output frame 0 (accounting for the initial Vorbis MDCT priming packet) while buffering
+        // its samples in `pending` for zero wasted work when reading from frame 0.
         if let Some(first_pts) = stream.decode_next_packet_returning_pts() {
             stream.base_pts = first_pts;
         }
-        if stream.source_channels == 0 {
+        if stream.source_channels == 0 || stream.sample_rate == 0 {
             return None;
         }
         Some(stream)
+    }
+
+    fn source_channels(&self) -> usize {
+        self.source_channels.max(1)
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 
     fn out_channels(&self) -> usize {
@@ -328,7 +352,7 @@ impl VorbisCompressedDecoder {
     }
 
     fn reopen_from_start(&mut self) -> Result<()> {
-        let (format, decoder, track_id, _start_ts, source_channels) =
+        let (format, decoder, track_id, _start_ts, source_channels, sample_rate) =
             Self::open_reader(&self.backing)?;
         self.format = format;
         self.decoder = decoder;
@@ -336,12 +360,52 @@ impl VorbisCompressedDecoder {
         if source_channels > 0 {
             self.source_channels = source_channels;
         }
+        if sample_rate > 0 {
+            self.sample_rate = sample_rate;
+        }
         self.pending.clear();
         self.pending_offset = 0;
         self.skip_frames = 0;
-        self.seek_target_ts = None;
+        self.seek_target = None;
         self.eof = false;
         Ok(())
+    }
+
+    fn seek_with_preroll(&mut self, frame: usize, preroll_frames: usize) -> Result<()> {
+        self.pending.clear();
+        self.pending_offset = 0;
+        self.skip_frames = 0;
+        self.seek_target = None;
+        self.eof = false;
+        if frame <= preroll_frames {
+            self.reopen_from_start()?;
+            self.skip_frames = frame;
+            return Ok(());
+        }
+        let target_ts = self
+            .base_pts
+            .saturating_add(i64::try_from(frame).unwrap_or(i64::MAX));
+        let seek_ts = self.base_pts.saturating_add(
+            i64::try_from(frame.saturating_sub(preroll_frames)).unwrap_or(i64::MAX),
+        );
+        match self.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Timestamp {
+                ts: Timestamp::new(seek_ts),
+                track_id: self.track_id,
+            },
+        ) {
+            Ok(seeked) if seeked.actual_ts <= Timestamp::new(target_ts) => {
+                self.decoder.reset();
+                self.seek_target = Some((frame, target_ts));
+                Ok(())
+            }
+            _ => {
+                self.reopen_from_start()?;
+                self.skip_frames = frame;
+                Ok(())
+            }
+        }
     }
 
     fn decode_next_packet(&mut self) -> bool {
@@ -358,6 +422,10 @@ impl VorbisCompressedDecoder {
                     self.eof = true;
                     return None;
                 }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
                 Err(SymphoniaError::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
@@ -372,7 +440,12 @@ impl VorbisCompressedDecoder {
             if packet.track_id != self.track_id {
                 continue;
             }
-            let packet_ts = packet.pts.get();
+            // Symphonia trims `packet.trim_start` encoder-delay frames from the front of the
+            // decoded buffer while keeping `packet.pts` at the pre-trim packet start.
+            let emitted_ts = packet
+                .pts
+                .get()
+                .saturating_add(i64::try_from(packet.trim_start.get()).unwrap_or(0));
             match self.decoder.decode(&packet) {
                 Ok(buffer) => {
                     let spec = buffer.spec();
@@ -390,11 +463,20 @@ impl VorbisCompressedDecoder {
                     if decoded_frames == 0 {
                         continue;
                     }
-                    if let Some(target_ts) = self.seek_target_ts.take() {
-                        // First non-empty packet emitted after a Vorbis seek: `packet_ts` is the
-                        // exact frame PTS of its first output sample (post-MDCT prime).
-                        let post_trim_ts = packet_ts.max(self.base_pts);
-                        self.skip_frames = target_ts.saturating_sub(post_trim_ts) as usize;
+                    if let Some((requested_frame, target_ts)) = self.seek_target.take() {
+                        // First non-empty packet emitted after a Vorbis seek: `emitted_ts` is the
+                        // exact frame PTS of its first output sample (post-MDCT prime & trim).
+                        if emitted_ts > target_ts {
+                            // Seek landed past `target_ts` (e.g. MDCT priming packet bridged over
+                            // `target_ts`); fall back to reopening from frame 0 and skipping.
+                            if self.reopen_from_start().is_ok() {
+                                self.skip_frames = requested_frame;
+                                continue;
+                            }
+                            self.eof = true;
+                            return None;
+                        }
+                        self.skip_frames = usize::try_from(target_ts - emitted_ts).unwrap_or(0);
                     }
                     if self.skip_frames >= decoded_frames {
                         self.skip_frames -= decoded_frames;
@@ -414,7 +496,7 @@ impl VorbisCompressedDecoder {
                         self.pending.extend_from_slice(slice);
                     }
                     if !self.pending.is_empty() {
-                        return Some(packet_ts);
+                        return Some(emitted_ts);
                     }
                 }
                 Err(SymphoniaError::DecodeError(_)) => continue,
@@ -429,40 +511,7 @@ impl VorbisCompressedDecoder {
 
 impl CompressedDecoder for VorbisCompressedDecoder {
     fn seek(&mut self, frame: usize) -> Result<()> {
-        self.pending.clear();
-        self.pending_offset = 0;
-        self.skip_frames = 0;
-        self.seek_target_ts = None;
-        self.eof = false;
-        if frame <= Self::SEEK_PREROLL_FRAMES {
-            self.reopen_from_start()?;
-            self.skip_frames = frame;
-            return Ok(());
-        }
-        let target_ts = self
-            .base_pts
-            .saturating_add(i64::try_from(frame).unwrap_or(i64::MAX));
-        let seek_ts = self.base_pts.saturating_add(
-            i64::try_from(frame.saturating_sub(Self::SEEK_PREROLL_FRAMES)).unwrap_or(i64::MAX),
-        );
-        match self.format.seek(
-            SeekMode::Accurate,
-            SeekTo::Timestamp {
-                ts: Timestamp::new(seek_ts),
-                track_id: self.track_id,
-            },
-        ) {
-            Ok(seeked) if seeked.actual_ts <= Timestamp::new(target_ts) => {
-                self.decoder.reset();
-                self.seek_target_ts = Some(target_ts);
-                Ok(())
-            }
-            _ => {
-                self.reopen_from_start()?;
-                self.skip_frames = frame;
-                Ok(())
-            }
-        }
+        self.seek_with_preroll(frame, Self::SEEK_PREROLL_FRAMES)
     }
 
     fn read_frames(&mut self, out: &mut [f32]) -> usize {
@@ -500,6 +549,7 @@ impl CompressedDecoder for VorbisCompressedDecoder {
 struct SymphoniaCompressedSource {
     backing: AudioStreamBacking,
     force_to_mono: bool,
+    use_vorbis_decoder: bool,
 }
 
 impl CompressedClipSource for SymphoniaCompressedSource {
@@ -508,14 +558,36 @@ impl CompressedClipSource for SymphoniaCompressedSource {
     }
 
     fn open_decoder(&self) -> Result<Box<dyn CompressedDecoder>> {
-        if let Some(vorbis) =
-            VorbisCompressedDecoder::try_open(self.backing.clone(), self.force_to_mono)
+        if self.use_vorbis_decoder
+            && let Some(vorbis) =
+                VorbisCompressedDecoder::try_open(self.backing.clone(), self.force_to_mono)
         {
             return Ok(Box::new(vorbis));
         }
         let dec = AudioStreamDecoder::open(self.backing.clone(), self.force_to_mono)?;
         Ok(Box::new(SymphoniaCompressedDecoder(dec)))
     }
+}
+
+fn probe_compressed_decoder_params(
+    backing: &AudioStreamBacking,
+    force_to_mono: bool,
+) -> Option<(bool, usize, usize, u32)> {
+    if let Some(vorbis) = VorbisCompressedDecoder::try_open(backing.clone(), force_to_mono) {
+        return Some((
+            true,
+            vorbis.source_channels(),
+            vorbis.out_channels(),
+            vorbis.sample_rate(),
+        ));
+    }
+    let dec = AudioStreamDecoder::open(backing.clone(), force_to_mono).ok()?;
+    Some((
+        false,
+        dec.source_channels(),
+        dec.channels(),
+        dec.sample_rate(),
+    ))
 }
 
 struct PrefetchedClipPcm {
@@ -600,36 +672,36 @@ impl MobileAudioRuntime {
     }
 }
 
-fn drop_lazy_fsb5_if_same(rt: &MobileAudioRuntime, handle: u64, decoded_bytes: &Arc<[u8]>) {
-    let removed = {
-        let mut map = rt.lazy_sources.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(&handle) {
-            Some(LazyClipSource::Fsb5 { bytes, .. }) if Arc::ptr_eq(bytes, decoded_bytes) => {
-                map.remove(&handle)
-            }
-            _ => None,
-        }
-    };
-    drop(removed);
-}
-
-fn drop_lazy_compressed_bytes_if_same(
+/// Removes a matching `LazyClipSource::Fsb5` entry and returns it so callers holding
+/// `prefetch_state` can drop the buffer AFTER releasing all runtime locks.
+fn take_matching_lazy_fsb5(
     rt: &MobileAudioRuntime,
     handle: u64,
     decoded_bytes: &Arc<[u8]>,
-) {
-    let removed = {
-        let mut map = rt.lazy_sources.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(&handle) {
-            Some(LazyClipSource::CompressedBytes { data, .. })
-                if Arc::ptr_eq(data, decoded_bytes) =>
-            {
-                map.remove(&handle)
-            }
-            _ => None,
+) -> Option<LazyClipSource> {
+    let mut map = rt.lazy_sources.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(&handle) {
+        Some(LazyClipSource::Fsb5 { bytes, .. }) if Arc::ptr_eq(bytes, decoded_bytes) => {
+            map.remove(&handle)
         }
-    };
-    drop(removed);
+        _ => None,
+    }
+}
+
+/// Removes a matching `LazyClipSource::CompressedBytes` entry and returns it so callers holding
+/// `prefetch_state` can drop the buffer AFTER releasing all runtime locks.
+fn take_matching_lazy_compressed_bytes(
+    rt: &MobileAudioRuntime,
+    handle: u64,
+    decoded_bytes: &Arc<[u8]>,
+) -> Option<LazyClipSource> {
+    let mut map = rt.lazy_sources.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(&handle) {
+        Some(LazyClipSource::CompressedBytes { data, .. }) if Arc::ptr_eq(data, decoded_bytes) => {
+            map.remove(&handle)
+        }
+        _ => None,
+    }
 }
 
 fn prepared_pcm_bytes(pcm: &PreparedClipPcm) -> usize {
@@ -1162,27 +1234,29 @@ fn try_open_mobile_compressed_source(
         _ => return None,
     };
 
-    let dec = AudioStreamDecoder::open(backing.clone(), force_to_mono).ok()?;
+    let (use_vorbis_decoder, source_channels, out_channels, sample_rate) =
+        probe_compressed_decoder_params(&backing, force_to_mono)?;
     if !can_stream_params(
         force_to_mono,
         normalize,
         sample_rate_setting,
         sample_rate_override,
-        dec.source_channels(),
-        dec.sample_rate(),
+        source_channels,
+        sample_rate,
         is_tracker,
     ) {
         return None;
     }
-    if expected_channels > 0 && dec.channels() != expected_channels {
+    if expected_channels > 0 && out_channels != expected_channels {
         return None;
     }
-    if expected_rate > 0 && dec.sample_rate() != expected_rate {
+    if expected_rate > 0 && sample_rate != expected_rate {
         return None;
     }
     Some(Arc::new(SymphoniaCompressedSource {
         backing,
         force_to_mono,
+        use_vorbis_decoder,
     }))
 }
 
@@ -1203,16 +1277,18 @@ fn try_open_compressed_bytes_source(
         return None;
     }
     let backing = AudioStreamBacking::Bytes { data, extension };
-    let dec = AudioStreamDecoder::open(backing.clone(), false).ok()?;
-    if expected_channels > 0 && dec.channels() != expected_channels {
+    let (use_vorbis_decoder, _source_channels, out_channels, sample_rate) =
+        probe_compressed_decoder_params(&backing, false)?;
+    if expected_channels > 0 && out_channels != expected_channels {
         return None;
     }
-    if expected_rate > 0 && dec.sample_rate() != expected_rate {
+    if expected_rate > 0 && sample_rate != expected_rate {
         return None;
     }
     Some(Arc::new(SymphoniaCompressedSource {
         backing,
         force_to_mono: false,
+        use_vorbis_decoder,
     }))
 }
 
@@ -1372,64 +1448,39 @@ fn ensure_clip_ready_for_playback(handle: u64) -> bool {
         LazyClipSource::Fsb5 { bytes, subsound } => match decode_fsb5_bytes(bytes, *subsound) {
             Ok(clip) => {
                 let pcm = unbound_audio::mixer::prepare_clip_pcm_compact(clip.samples);
-                let (installed, displaced) = rt.engine.set_clip_pcm(handle, pcm);
+                // Hold `prefetch_state` across PCM install and raw-FSB5 removal (same lock order
+                // as `audio-unload-clip`: `prefetch_state -> lazy_sources -> engine`) so an unload
+                // cannot race between installing PCM and dropping the raw FSB5 copy.
+                let (ok, displaced, removed_lazy) = {
+                    let _st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let (installed, displaced) = rt.engine.set_clip_pcm(handle, pcm);
+                    let ok = installed || rt.engine.clip_backing_if_unloaded(handle).is_none();
+                    let removed_lazy = if ok {
+                        take_matching_lazy_fsb5(rt, handle, bytes)
+                    } else {
+                        None
+                    };
+                    (ok, displaced, removed_lazy)
+                };
                 drop(displaced);
-                let ok = installed || rt.engine.clip_backing_if_unloaded(handle).is_none();
-                if ok {
-                    // Drop the raw FSB5 Arc<[u8]> once PCM16 is resident in the mixer so
-                    // AssetBundle clips do not retain both raw FSB5 and decoded PCM16.
-                    drop_lazy_fsb5_if_same(rt, handle, bytes);
-                }
+                drop(removed_lazy);
                 ok
             }
             Err(err) => {
                 (current_hooks().log_error)(&format!(
                     "lazy FSB5 audio decode for clip {handle} failed: {err:#}"
                 ));
-                drop_lazy_fsb5_if_same(rt, handle, bytes);
+                let removed_lazy = {
+                    let _st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
+                    take_matching_lazy_fsb5(rt, handle, bytes)
+                };
+                drop(removed_lazy);
                 false
             }
         },
-        LazyClipSource::CompressedBytes { data, extension } => {
-            let backing = AudioStreamBacking::Bytes {
-                data: Arc::clone(data),
-                extension: extension.clone(),
-            };
-            if AudioStreamDecoder::open(backing.clone(), false).is_ok() {
-                let compressed: Arc<dyn CompressedClipSource> =
-                    Arc::new(SymphoniaCompressedSource {
-                        backing,
-                        force_to_mono: false,
-                    });
-                let (installed, displaced) = rt.engine.set_clip_compressed(handle, compressed);
-                drop(displaced);
-                if installed || rt.engine.clip_backing_if_unloaded(handle).is_none() {
-                    return true;
-                }
-            }
-            match decode_with_symphonia_source(
-                Box::new(ArcSliceSource::new(Arc::clone(data))),
-                extension.as_deref(),
-            ) {
-                Ok(clip) => {
-                    let pcm = unbound_audio::mixer::prepare_clip_pcm_compact(clip.samples);
-                    let (installed, displaced) = rt.engine.set_clip_pcm(handle, pcm);
-                    drop(displaced);
-                    let ok = installed || rt.engine.clip_backing_if_unloaded(handle).is_none();
-                    if ok {
-                        drop_lazy_compressed_bytes_if_same(rt, handle, data);
-                    }
-                    ok
-                }
-                Err(err) => {
-                    (current_hooks().log_error)(&format!(
-                        "compressed bytes audio decode for clip {handle} failed: {err:#}"
-                    ));
-                    drop_lazy_compressed_bytes_if_same(rt, handle, data);
-                    false
-                }
-            }
-        }
+        // `CompressedBytes` clips are registered eagerly via `add_clip_compressed` (unbacked),
+        // so `clip_backing_if_unloaded(handle)` is always `None` for them.
+        LazyClipSource::CompressedBytes { .. } => false,
     }
 }
 
@@ -1490,19 +1541,27 @@ fn ensure_clip_pcm_materialized(handle: u64) -> bool {
     match decoded {
         Ok(clip) => {
             let pcm = unbound_audio::mixer::prepare_clip_pcm_compact(clip.samples);
-            let (installed, displaced) = rt.engine.replace_clip_compressed_with_pcm(handle, pcm);
+            let (installed, displaced, removed_lazy) = {
+                let _st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
+                let (installed, displaced) =
+                    rt.engine.replace_clip_compressed_with_pcm(handle, pcm);
+                let removed_lazy = if installed {
+                    match &source {
+                        LazyClipSource::Fsb5 { bytes, .. } => {
+                            take_matching_lazy_fsb5(rt, handle, bytes)
+                        }
+                        LazyClipSource::CompressedBytes { data, .. } => {
+                            take_matching_lazy_compressed_bytes(rt, handle, data)
+                        }
+                        LazyClipSource::AssetGuid { .. } => None,
+                    }
+                } else {
+                    None
+                };
+                (installed, displaced, removed_lazy)
+            };
             drop(displaced);
-            if installed {
-                match &source {
-                    LazyClipSource::Fsb5 { bytes, .. } => {
-                        drop_lazy_fsb5_if_same(rt, handle, bytes);
-                    }
-                    LazyClipSource::CompressedBytes { data, .. } => {
-                        drop_lazy_compressed_bytes_if_same(rt, handle, data);
-                    }
-                    LazyClipSource::AssetGuid { .. } => {}
-                }
-            }
+            drop(removed_lazy);
             installed
         }
         Err(err) => {
@@ -1593,41 +1652,25 @@ fn prefetch_clip_handle(handle: u64) -> bool {
             Some(LazyClipSource::Fsb5 { bytes, subsound }) => {
                 if let Ok(clip) = decode_fsb5_bytes(bytes, *subsound) {
                     let pcm = unbound_audio::mixer::prepare_clip_pcm_compact(clip.samples);
-                    let installed = {
+                    let (displaced, removed_lazy) = {
                         let st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.generations.get(&handle).copied().unwrap_or(0) == expected_gen {
                             let (ok, displaced) = rt.engine.set_clip_pcm(handle, pcm);
-                            drop(st);
-                            drop(displaced);
-                            ok
+                            let removed_lazy = if ok {
+                                take_matching_lazy_fsb5(rt, handle, bytes)
+                            } else {
+                                None
+                            };
+                            (Some(displaced), removed_lazy)
                         } else {
-                            false
+                            (None, None)
                         }
                     };
-                    if installed {
-                        drop_lazy_fsb5_if_same(rt, handle, bytes);
-                    }
+                    drop(displaced);
+                    drop(removed_lazy);
                 }
             }
-            Some(LazyClipSource::CompressedBytes { data, extension }) => {
-                let backing = AudioStreamBacking::Bytes {
-                    data: Arc::clone(data),
-                    extension: extension.clone(),
-                };
-                if AudioStreamDecoder::open(backing.clone(), false).is_ok() {
-                    let compressed: Arc<dyn CompressedClipSource> =
-                        Arc::new(SymphoniaCompressedSource {
-                            backing,
-                            force_to_mono: false,
-                        });
-                    let st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.generations.get(&handle).copied().unwrap_or(0) == expected_gen {
-                        let (_, displaced) = rt.engine.set_clip_compressed(handle, compressed);
-                        drop(st);
-                        drop(displaced);
-                    }
-                }
-            }
+            Some(LazyClipSource::CompressedBytes { .. }) => {}
             None => {
                 if backing.starts_with("bundle:")
                     && let Ok(clip) = decode_bundle_clip_direct(&backing)
@@ -1821,32 +1864,35 @@ pub fn handle_audio_call(method: &str, request: &str) -> Option<Result<String>> 
                 .ok()
                 .and_then(|v| v.get("handle").and_then(|x| x.as_u64()))
                 .is_some_and(|h| {
-                    // For AssetBundle clips whose duplicate raw FSB5 blob was dropped after PCM16
-                    // decode, only allow unloading PCM if the backing AssetBundle is still open
-                    // so we never discard the sole playable copy after `AssetBundle.Unload(false)`.
-                    let has_lazy = rt
-                        .lazy_sources
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains_key(&h);
-                    if !has_lazy {
-                        let bundle_key = rt
-                            .bundle_meta
+                    // Hold `prefetch_state` across the lazy-source check, bundle availability
+                    // check, generation bump, and sample unload (matching lock order
+                    // `prefetch_state -> lazy_sources -> bundle_meta -> engine`) so a concurrent
+                    // FSB5 PCM install + raw-FSB5 drop cannot race and discard the sole playable
+                    // copy after `AssetBundle.Unload(false)`.
+                    let (unloaded, freed) = {
+                        let mut st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
+                        let has_lazy = rt
+                            .lazy_sources
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .get(&h)
-                            .map(|m| m.key.clone());
-                        if let Some(key) = bundle_key
-                            && !is_bundle_clip_available(&key)
-                        {
-                            return false;
+                            .contains_key(&h);
+                        if !has_lazy {
+                            let bundle_key = rt
+                                .bundle_meta
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&h)
+                                .map(|m| m.key.clone());
+                            if let Some(key) = bundle_key
+                                && !is_bundle_clip_available(&key)
+                            {
+                                return false;
+                            }
                         }
-                    }
-                    let mut st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
-                    let entry = st.generations.entry(h).or_insert(0);
-                    *entry = entry.wrapping_add(1);
-                    let (unloaded, freed) = eng.unload_clip_samples(h);
-                    drop(st);
+                        let entry = st.generations.entry(h).or_insert(0);
+                        *entry = entry.wrapping_add(1);
+                        eng.unload_clip_samples(h)
+                    };
                     drop(freed);
                     unloaded
                 });
@@ -2070,6 +2116,7 @@ pub unsafe fn ffi_import_clip(
                     .get(&handle)
                     .cloned();
                 if let Some(meta) = resident_meta
+                    && meta.key == clean_key
                     && rt.engine.clip_backing_if_unloaded(handle).is_none()
                 {
                     let info = AudioClipInfo {
@@ -2421,19 +2468,24 @@ pub fn ffi_release_clip(handle: u64) {
         return;
     }
     let rt = runtime();
-    {
+    let (removed_lazy, removed_meta) = {
         let mut st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = st.generations.entry(handle).or_insert(0);
         *entry = entry.wrapping_add(1);
-    }
-    rt.lazy_sources
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&handle);
-    rt.bundle_meta
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&handle);
+        let removed_lazy = rt
+            .lazy_sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle);
+        let removed_meta = rt
+            .bundle_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle);
+        (removed_lazy, removed_meta)
+    };
+    drop(removed_lazy);
+    drop(removed_meta);
     rt.engine.release_clip(handle);
 }
 
@@ -3837,11 +3889,19 @@ mod tests {
 
         let long_path = dir.join("bgm_4s.ogg");
         let short_path = dir.join("sfx_1s.ogg");
+        let wav_4s = build_pcm16_wav(2, rate, long_frames);
+        assert!(
+            wav_4s.len() >= long_pcm16_bytes,
+            "uncompressed 4s PCM16 WAV must be at least as large as raw PCM16"
+        );
+        let wav_4s_path = dir.join("uncompressed_4s.wav");
         std::fs::write(&long_path, &long_ogg).unwrap();
         std::fs::write(&short_path, &short_ogg).unwrap();
+        std::fs::write(&wav_4s_path, &wav_4s).unwrap();
 
         let guid_long = "55555555555555555555555555555551";
         let guid_short = "55555555555555555555555555555552";
+        let guid_wav_4s = "55555555555555555555555555555553";
         {
             let mut map = OGG_PATHS
                 .get_or_init(|| Mutex::new(HashMap::new()))
@@ -3850,6 +3910,7 @@ mod tests {
             map.clear();
             map.insert(guid_long.into(), long_path);
             map.insert(guid_short.into(), short_path);
+            map.insert(guid_wav_4s.into(), wav_4s_path);
         }
 
         let prev_hooks = current_hooks();
@@ -3865,6 +3926,8 @@ mod tests {
         let h_buf_long = 930_003u64;
         let h_buf_short = 930_004u64;
         let h_buf_rev = 930_005u64;
+        let h_proj_wav_4s = 930_006u64;
+        let h_buf_wav_4s = 930_007u64;
         let src_rev = 930_010u64;
         for h in [
             h_proj_long,
@@ -3872,6 +3935,8 @@ mod tests {
             h_buf_long,
             h_buf_short,
             h_buf_rev,
+            h_proj_wav_4s,
+            h_buf_wav_4s,
         ] {
             ffi_release_clip(h);
         }
@@ -4104,6 +4169,43 @@ mod tests {
             "reverse-pitch materialization must drop duplicate CompressedBytes lazy source"
         );
 
+        // 7. Control: uncompressed 4s stereo PCM16 WAV (> 512 KiB, < 500_000 frames) stays on
+        //    fast-path PCM16 for both project import and in-memory decode (the 512 KiB threshold
+        //    only routes genuinely compressed assets whose encoded size is smaller than PCM16).
+        assert_eq!(
+            unsafe {
+                ffi_import_clip(
+                    h_proj_wav_4s,
+                    guid_wav_4s.as_ptr(),
+                    guid_wav_4s.len() as i32,
+                    &mut info,
+                )
+            },
+            0
+        );
+        assert!(ensure_clip_ready_for_playback(h_proj_wav_4s));
+        assert!(
+            !engine().is_clip_compressed(h_proj_wav_4s),
+            "uncompressed 4s PCM16 WAV (< 500k frames) must stay fast-path PCM16 on project import"
+        );
+        assert_eq!(
+            unsafe {
+                ffi_decode_clip(
+                    h_buf_wav_4s,
+                    wav_4s.as_ptr(),
+                    wav_4s.len() as i32,
+                    20, // WAV
+                    0,
+                    &mut buf_info,
+                )
+            },
+            0
+        );
+        assert!(
+            !engine().is_clip_compressed(h_buf_wav_4s),
+            "uncompressed 4s PCM16 WAV must stay fast-path PCM16 on ffi_decode_clip"
+        );
+
         ffi_release_source(src_rev);
         for h in [
             h_proj_long,
@@ -4111,12 +4213,292 @@ mod tests {
             h_buf_long,
             h_buf_short,
             h_buf_rev,
+            h_proj_wav_4s,
+            h_buf_wav_4s,
         ] {
             ffi_release_clip(h);
         }
         let _ = clear_prefetched_audio_cache();
         set_platform_hooks(prev_hooks);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vorbis_compressed_decoder_edge_cases_mono_seek_wrap_and_overshoot() {
+        let rate = 44_100u32;
+        let frames = rate as usize * 4;
+        let pcm = build_stereo_sine_pcm(rate, frames, 293.66, 440.0);
+        let ogg: Arc<[u8]> =
+            Arc::from(unbound_bundle::vorbis::encode_ogg(2, rate, 0.35, &pcm).expect("encode ogg"));
+        let ref_stereo = decode_with_symphonia_source(
+            Box::new(ArcSliceSource::new(Arc::clone(&ogg))),
+            Some("ogg"),
+        )
+        .expect("reference stereo decode");
+        let ref_mono = unbound_assets::audio_stream::downmix(&ref_stereo.samples, 2, false);
+
+        // 1. force_to_mono = true: initial read, seek(0) after reading, mid-file seek, near-EOF
+        //    seek, and past-EOF seek.
+        let backing = AudioStreamBacking::Bytes {
+            data: Arc::clone(&ogg),
+            extension: Some("ogg".to_string()),
+        };
+        let mut mono_dec = VorbisCompressedDecoder::try_open(backing.clone(), true)
+            .expect("VorbisCompressedDecoder::try_open(force_to_mono=true)");
+        assert_eq!(mono_dec.source_channels(), 2);
+        assert_eq!(mono_dec.out_channels(), 1);
+        assert_eq!(mono_dec.sample_rate(), rate);
+
+        let mut mono_buf = vec![0.0f32; 512];
+        assert_eq!(mono_dec.read_frames(&mut mono_buf), 512);
+        let diff0 = mono_buf
+            .iter()
+            .zip(ref_mono[..512].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff0 < 1e-5, "mono initial read diff={diff0}");
+
+        for offset in [0usize, 128, 22_050, frames - 512] {
+            mono_dec.seek(offset).expect("mono seek");
+            assert_eq!(mono_dec.read_frames(&mut mono_buf), 512);
+            let diff = mono_buf
+                .iter()
+                .zip(ref_mono[offset..offset + 512].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < 1e-5,
+                "mono VorbisCompressedDecoder seek({offset}) diff={diff}"
+            );
+        }
+
+        // Past-EOF seek must cleanly report 0 frames without panicking or wrapping.
+        mono_dec.seek(frames + 4096).expect("past-EOF seek");
+        assert_eq!(mono_dec.read_frames(&mut mono_buf), 0);
+
+        // 2. Seek overshoot recovery: seeking with 0 preroll causes the post-reset Vorbis MDCT
+        //    priming packet to emit 0 frames and the next emitted packet to have
+        //    `emitted_ts > target_ts`; decoder must fall back to reopen+skip cleanly instead of
+        //    wrapping a negative skip count.
+        let mut stereo_dec =
+            VorbisCompressedDecoder::try_open(backing, false).expect("stereo Vorbis decoder");
+        let overshoot_frame = 44_100usize;
+        stereo_dec
+            .seek_with_preroll(overshoot_frame, 0)
+            .expect("zero-preroll seek");
+        let mut stereo_buf = vec![0.0f32; 512 * 2];
+        assert_eq!(stereo_dec.read_frames(&mut stereo_buf), 512);
+        let overshoot_diff = stereo_buf
+            .iter()
+            .zip(ref_stereo.samples[overshoot_frame * 2..(overshoot_frame + 512) * 2].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            overshoot_diff < 1e-5,
+            "seek overshoot fallback must decode exact samples (diff={overshoot_diff})"
+        );
+
+        // 3. AudioClip.GetData wrap across clip end -> frame 0 on compressed OGG clip.
+        let h_wrap = 935_001u64;
+        ffi_release_clip(h_wrap);
+        let mut info = AudioClipInfo::default();
+        assert_eq!(
+            unsafe { ffi_decode_clip(h_wrap, ogg.as_ptr(), ogg.len() as i32, 14, 0, &mut info,) },
+            0
+        );
+        assert!(engine().is_clip_compressed(h_wrap));
+        let tail_frames = 256usize;
+        let head_frames = 256usize;
+        let mut wrapped = vec![0.0f32; (tail_frames + head_frames) * 2];
+        assert_eq!(
+            unsafe {
+                ffi_clip_data(
+                    h_wrap,
+                    (frames - tail_frames) as i32,
+                    wrapped.as_mut_ptr(),
+                    wrapped.len() as i32,
+                    0,
+                )
+            },
+            1
+        );
+        assert!(engine().is_clip_compressed(h_wrap));
+        let tail_diff = wrapped[..tail_frames * 2]
+            .iter()
+            .zip(ref_stereo.samples[(frames - tail_frames) * 2..frames * 2].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let head_diff = wrapped[tail_frames * 2..]
+            .iter()
+            .zip(ref_stereo.samples[..head_frames * 2].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            tail_diff < 1e-5 && head_diff < 1e-5,
+            "compressed OGG GetData wrap must match both tail (diff={tail_diff}) and wrapped head (diff={head_diff})"
+        );
+        ffi_release_clip(h_wrap);
+    }
+
+    #[test]
+    fn mobile_open_bundle_fsb5_unload_and_rehydrate_all_paths() {
+        let _guard = TEST_HOOK_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let rate = 44_100u32;
+        let frames = 8_192usize;
+        let channels = 2usize;
+        let pcm = build_stereo_sine_pcm(rate, frames, 440.0, 660.0);
+        let fsb_bytes = unbound_bundle::fsb5::encode_vorbis(channels, rate, 0.4, &pcm)
+            .expect("encode FSB5 Vorbis");
+        let raw_bundle = unbound_bundle::bundle::Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![unbound_bundle::bundle::BundleFile {
+                path: "CAB-audio.resS".to_string(),
+                flags: 0,
+                data: fsb_bytes.clone(),
+            }],
+        }
+        .write();
+        let opened: serde_json::Value =
+            serde_json::from_str(&crate::bundles::open_owned(raw_bundle, 0).expect("open bundle"))
+                .unwrap();
+        let bundle_id = opened["id"].as_u64().unwrap();
+        let bundle_key = format!("bundle:{bundle_id}/CAB-audio.resS:0:{}:0", fsb_bytes.len());
+
+        let h = 945_001u64;
+        ffi_release_clip(h);
+        let baseline = engine().clip_memory().1;
+        let expected_pcm16_bytes = frames * channels * std::mem::size_of::<i16>();
+
+        let mut info = AudioClipInfo::default();
+        assert_eq!(
+            unsafe { ffi_import_clip(h, bundle_key.as_ptr(), bundle_key.len() as i32, &mut info) },
+            0
+        );
+        assert_eq!(info.frames, frames as i32);
+        assert_eq!(info.channels, channels as i32);
+        assert_eq!(info.frequency, rate as i32);
+        assert!(runtime().lazy_sources.lock().unwrap().contains_key(&h));
+        assert_eq!(engine().clip_memory().1, baseline);
+
+        // Initial hydration decodes to compact PCM16 and drops raw FSB5 from lazy_sources.
+        assert!(ensure_clip_ready_for_playback(h));
+        assert!(!runtime().lazy_sources.lock().unwrap().contains_key(&h));
+        assert_eq!(engine().clip_memory().1 - baseline, expected_pcm16_bytes);
+
+        let mut ref_buf = vec![0.0f32; 128];
+        assert_eq!(
+            unsafe { ffi_clip_data(h, 0, ref_buf.as_mut_ptr(), ref_buf.len() as i32, 0) },
+            1
+        );
+        assert!(ref_buf.iter().any(|&s| s.abs() > 0.1));
+
+        // 1. Unload while bundle is open -> succeeds, frees PCM, then re-hydrate via
+        //    ensure_clip_ready_for_playback directly from the open bundle (still no lazy_sources).
+        let unload_open = handle_audio_call("audio-unload-clip", &format!(r#"{{"handle":{h}}}"#))
+            .unwrap()
+            .unwrap();
+        assert!(
+            unload_open.contains("true"),
+            "audio-unload-clip must succeed while backing AssetBundle is open: {unload_open}"
+        );
+        assert_eq!(engine().clip_memory().1, baseline);
+        assert!(ensure_clip_ready_for_playback(h));
+        assert!(!runtime().lazy_sources.lock().unwrap().contains_key(&h));
+        assert_eq!(engine().clip_memory().1 - baseline, expected_pcm16_bytes);
+        let mut got = vec![0.0f32; 128];
+        assert_eq!(
+            unsafe { ffi_clip_data(h, 0, got.as_mut_ptr(), got.len() as i32, 0) },
+            1
+        );
+        assert_eq!(got, ref_buf);
+
+        // 2. Unload while bundle is open -> re-hydrate directly via ffi_clip_data
+        //    (ensure_clip_pcm_materialized path).
+        let unload_2 = handle_audio_call("audio-unload-clip", &format!(r#"{{"handle":{h}}}"#))
+            .unwrap()
+            .unwrap();
+        assert!(unload_2.contains("true"));
+        assert_eq!(engine().clip_memory().1, baseline);
+        got.fill(0.0);
+        assert_eq!(
+            unsafe { ffi_clip_data(h, 0, got.as_mut_ptr(), got.len() as i32, 0) },
+            1
+        );
+        assert_eq!(got, ref_buf);
+        assert!(!runtime().lazy_sources.lock().unwrap().contains_key(&h));
+        assert_eq!(engine().clip_memory().1 - baseline, expected_pcm16_bytes);
+
+        // 3. Unload while bundle is open -> re-hydrate asynchronously via prefetch_clip_handle.
+        let unload_3 = handle_audio_call("audio-unload-clip", &format!(r#"{{"handle":{h}}}"#))
+            .unwrap()
+            .unwrap();
+        assert!(unload_3.contains("true"));
+        assert_eq!(engine().clip_memory().1, baseline);
+        assert!(prefetch_clip_handle(h));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if is_clip_ready(h) && engine().clip_backing_if_unloaded(h).is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "open-bundle FSB5 re-prefetch did not complete within 5 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!runtime().lazy_sources.lock().unwrap().contains_key(&h));
+        assert_eq!(engine().clip_memory().1 - baseline, expected_pcm16_bytes);
+        got.fill(0.0);
+        assert_eq!(
+            unsafe { ffi_clip_data(h, 0, got.as_mut_ptr(), got.len() as i32, 0) },
+            1
+        );
+        assert_eq!(got, ref_buf);
+
+        // 4. Close the bundle (AssetBundle.Unload(false)):
+        //    - audio-unload-clip must now refuse to unload the sole resident PCM copy.
+        //    - ffi_import_clip with the SAME key succeeds and preserves resident PCM.
+        //    - ffi_import_clip with a DIFFERENT closed bundle key on the same handle must fail!
+        crate::bundles::close(bundle_id);
+        let unload_closed = handle_audio_call("audio-unload-clip", &format!(r#"{{"handle":{h}}}"#))
+            .unwrap()
+            .unwrap();
+        assert!(unload_closed.contains("false"));
+        assert_eq!(engine().clip_memory().1 - baseline, expected_pcm16_bytes);
+
+        let mut reload_info = AudioClipInfo::default();
+        assert_eq!(
+            unsafe {
+                ffi_import_clip(
+                    h,
+                    bundle_key.as_ptr(),
+                    bundle_key.len() as i32,
+                    &mut reload_info,
+                )
+            },
+            0
+        );
+        assert_eq!(reload_info.frames, frames as i32);
+
+        let wrong_key = "bundle:999997/different.resS:0:128:0";
+        assert_eq!(
+            unsafe {
+                ffi_import_clip(
+                    h,
+                    wrong_key.as_ptr(),
+                    wrong_key.len() as i32,
+                    &mut reload_info,
+                )
+            },
+            -1,
+            "closed-bundle fallback must reject a different bundle key on an existing handle"
+        );
+
+        ffi_release_clip(h);
     }
 
     #[test]

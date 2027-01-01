@@ -313,18 +313,124 @@ fn compressed_ogg_playback_parity_looping_seeking_scheduled_concurrent_and_zero_
         "compressed OGG mixer output must match PCM16 playback (max_err={max_err})"
     );
 
-    // 2. Looping + timeSamples seek + PlayOneShot + PlayScheduled + multi-instance concurrent
-    //    playback of the SAME compressed clip, with ZERO RT allocations/deallocations.
-    let seek_near_end = AudioSourceCommand {
-        kind: command::SEEK,
-        time: (frames - 256) as f64,
-        ..Default::default()
-    };
+    // 2. Individual voice controls before combined concurrent measurement:
+    //    (a) timeSamples seek (`src_b` alone) must render mid-clip audio matching PCM16.
     let seek_mid = AudioSourceCommand {
         kind: command::SEEK,
         time: (frames / 2) as f64,
         ..Default::default()
     };
+    unsafe {
+        ffi_source_command(src_b, &play);
+        ffi_source_command(src_b, &seek_mid);
+        ffi_frame(&frame, std::ptr::null_mut());
+    }
+    render(&mut block_comp, 2); // dispatch SEEK to DecodeWorker
+    std::thread::sleep(Duration::from_millis(25));
+    let mut sought_peak = 0.0f32;
+    for _ in 0..3 {
+        render(&mut block_comp, 2);
+        sought_peak = block_comp
+            .iter()
+            .map(|s| s.abs())
+            .fold(sought_peak, f32::max);
+    }
+    assert!(
+        sought_peak > 0.1,
+        "mid-clip sought compressed OGG voice must produce audible output on its own (peak={sought_peak})"
+    );
+    let mut state_mid = AudioSourceState::default();
+    unsafe {
+        ffi_source_state(src_b, &mut state_mid);
+        ffi_source_command(src_b, &stop);
+        ffi_frame(&frame, std::ptr::null_mut());
+    }
+    assert_eq!(state_mid.main, voice_state::PLAYING);
+    assert!(
+        state_mid.position >= (frames / 2) as f64,
+        "mid-clip sought source timeSamples must advance from seek point, got {}",
+        state_mid.position
+    );
+    render(&mut block_comp, 2); // drain stop
+
+    //    (b) PlayScheduled (`src_sched` alone) must stay silent before dsp_time and become audible
+    //        once dsp_time passes.
+    let now_dsp_solo = ffi_dsp_time();
+    let sched_solo = AudioSourceCommand {
+        kind: command::PLAY,
+        time: now_dsp_solo + 0.02, // ~960 frames (~1.88 blocks) from now
+        ..Default::default()
+    };
+    unsafe {
+        ffi_source_command(src_sched, &sched_solo);
+        ffi_frame(&frame, std::ptr::null_mut());
+    }
+    render(&mut block_comp, 2); // 512 frames < 960 -> must still be silent
+    let pre_sched_peak = block_comp.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(
+        pre_sched_peak < 1e-5,
+        "PlayScheduled compressed OGG must remain silent before scheduled dsp_time (peak={pre_sched_peak})"
+    );
+    let mut post_sched_peak = 0.0f32;
+    for _ in 0..4 {
+        render(&mut block_comp, 2);
+        post_sched_peak = block_comp
+            .iter()
+            .map(|s| s.abs())
+            .fold(post_sched_peak, f32::max);
+    }
+    assert!(
+        post_sched_peak > 0.1,
+        "PlayScheduled compressed OGG must produce audible output after scheduled dsp_time (peak={post_sched_peak})"
+    );
+    let mut state_sched = AudioSourceState::default();
+    unsafe {
+        ffi_source_state(src_sched, &mut state_sched);
+        ffi_source_command(src_sched, &stop);
+        ffi_frame(&frame, std::ptr::null_mut());
+    }
+    assert_eq!(state_sched.main, voice_state::PLAYING);
+    render(&mut block_comp, 2); // drain stop
+
+    //    (c) Looping across clip end -> frame 0 (`src_comp` alone) must stay continuously audible
+    //        with zero dropout across the wrap boundary.
+    let seek_near_end = AudioSourceCommand {
+        kind: command::SEEK,
+        time: (frames - 1536) as f64,
+        ..Default::default()
+    };
+    unsafe {
+        ffi_source_command(src_comp, &play);
+        ffi_source_command(src_comp, &seek_near_end);
+        ffi_frame(&frame, std::ptr::null_mut());
+    }
+    render(&mut block_comp, 2); // dispatch SEEK; position advances to ~frames - 1024
+    std::thread::sleep(Duration::from_millis(25));
+    for block_idx in 0..5 {
+        render(&mut block_comp, 2); // crosses frames -> 0 on block 2 and continues past frame 0
+        let peak = block_comp.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(
+            peak > 0.05,
+            "looping compressed OGG block {block_idx} across end->0 wrap must be audible (peak={peak})"
+        );
+    }
+    let mut state_loop = AudioSourceState::default();
+    unsafe {
+        ffi_source_state(src_comp, &mut state_loop);
+        ffi_source_command(src_comp, &stop);
+        ffi_frame(&frame, std::ptr::null_mut());
+    }
+    assert_eq!(state_loop.main, voice_state::PLAYING);
+    assert!(
+        state_loop.position >= 0.0 && state_loop.position < 8192.0,
+        "looping source timeSamples must wrap back near frame 0, got {}",
+        state_loop.position
+    );
+    render(&mut block_comp, 2); // drain stop
+
+    // 3. Combined multi-instance concurrent playback (looping wrap + mid-clip seek + PlayOneShot
+    //    + PlayScheduled on the SAME compressed clip) with strict ZERO RT allocations/deallocations
+    //    across both the loop wrap boundary and the scheduled start boundary.
     let one_shot = AudioSourceCommand {
         kind: command::PLAY_ONE_SHOT,
         clip: h_comp,
@@ -334,12 +440,13 @@ fn compressed_ogg_playback_parity_looping_seeking_scheduled_concurrent_and_zero_
     let now_dsp = ffi_dsp_time();
     let sched_start = AudioSourceCommand {
         kind: command::PLAY,
-        time: now_dsp + 0.02, // ~960 frames from now
+        time: now_dsp + 0.03, // ~1440 frames (~2.8 blocks), crosses inside measured RT window
         ..Default::default()
     };
 
     unsafe {
-        // Source 1: looping near end of clip (wraps seamlessly across frame `frames -> 0`).
+        // Source 1: looping starting 1536 frames before clip end; after 1 prime block (~512
+        // frames), the wrap across `frames -> 0` occurs INSIDE the zero-alloc RT window.
         ffi_source_command(src_comp, &play);
         ffi_source_command(src_comp, &seek_near_end);
         // Source 2: concurrent instance starting mid-clip via timeSamples seek.
@@ -353,12 +460,10 @@ fn compressed_ogg_playback_parity_looping_seeking_scheduled_concurrent_and_zero_
         ffi_frame(&frame, std::ptr::null_mut());
     }
 
-    // Give the background DecodeWorker a brief moment to complete the async SEEK prefill
-    // before measuring steady-state RT rendering, then render across the loop wrap and
-    // scheduled start boundary with strict zero-alloc enforcement.
+    // Render 1 priming block so the mixer dispatches SEEK commands to DecodeWorker, then wait
+    // briefly for worker refill before entering the strict zero-alloc RT window.
+    render(&mut block_comp, 2);
     std::thread::sleep(Duration::from_millis(25));
-    render(&mut block_comp, 2); // drain seek + scheduled start setup cleanly
-    std::thread::sleep(Duration::from_millis(15));
 
     let mut audible_blocks = 0usize;
     allocations::start();
@@ -372,18 +477,15 @@ fn compressed_ogg_playback_parity_looping_seeking_scheduled_concurrent_and_zero_
     assert_eq!(
         (rt_allocs, rt_deallocs),
         (0, 0),
-        "RT audio mixing thread must perform zero allocations/deallocations for compressed OGG playback"
+        "RT audio mixing thread must perform zero allocations/deallocations across compressed OGG loop wrap, seek, one-shot, and scheduled start"
     );
-    assert!(
-        audible_blocks >= 6,
-        "concurrent looping/seeking/one-shot/scheduled compressed OGG voices must render audible output (audible_blocks={audible_blocks})"
+    assert_eq!(
+        audible_blocks, 8,
+        "all 8 concurrent compressed OGG RT blocks must be audible"
     );
 
-    // Reclaim any retired state on control thread and verify source states report live playback.
+    // Reclaim any retired state on control thread and verify all concurrent sources are live.
     unsafe { ffi_frame(&frame, std::ptr::null_mut()) };
-    let mut state_loop = AudioSourceState::default();
-    let mut state_mid = AudioSourceState::default();
-    let mut state_sched = AudioSourceState::default();
     unsafe {
         ffi_source_state(src_comp, &mut state_loop);
         ffi_source_state(src_b, &mut state_mid);
@@ -395,8 +497,8 @@ fn compressed_ogg_playback_parity_looping_seeking_scheduled_concurrent_and_zero_
         "looping compressed OGG source must remain playing past clip end"
     );
     assert!(
-        state_loop.position >= 0.0 && state_loop.position < frames as f64,
-        "looping source timeSamples must wrap within [0, frames), got {}",
+        state_loop.position >= 0.0 && state_loop.position < 8192.0,
+        "looping source timeSamples must wrap back near frame 0 inside RT window, got {}",
         state_loop.position
     );
     assert_eq!(
@@ -412,7 +514,7 @@ fn compressed_ogg_playback_parity_looping_seeking_scheduled_concurrent_and_zero_
     assert_eq!(
         state_sched.main,
         voice_state::PLAYING,
-        "PlayScheduled compressed OGG source must have started after scheduled dsp_time"
+        "PlayScheduled compressed OGG source must have started inside RT window"
     );
 
     // Clean up.
