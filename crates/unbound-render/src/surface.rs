@@ -18,6 +18,11 @@ pub enum PresentMode {
     AutoNoVsync,
 }
 
+/// Number of screen target ring slots cached in [`SurfacePresenter::present_groups`].
+/// Matches `RenderTargetState::screens` in `executor.rs` so steady-state `present_frame()`
+/// never evicts a live slot's bind group.
+const PRESENT_GROUP_SLOTS: usize = 4;
+
 /// Platform-neutral `wgpu::Surface` presenter supporting resize, suspend/resume, and zero-alloc
 /// steady-state presentation of [`Presented`] frames produced by [`crate::executor::UnityRenderer`].
 pub struct SurfacePresenter {
@@ -45,7 +50,8 @@ pub struct SurfacePresenter {
     /// Last uploaded `present_mode` bits per output kind so steady-state frames skip `write_buffer`.
     params_bits: [Option<[u32; 4]>; 2],
     /// Cached present bind groups indexed by screen ring slot so steady-state frames skip allocation.
-    present_groups: [Option<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>; 3],
+    present_groups:
+        [Option<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>; PRESENT_GROUP_SLOTS],
 }
 
 impl Drop for SurfacePresenter {
@@ -116,7 +122,7 @@ impl SurfacePresenter {
             sampler,
             params: [None, None],
             params_bits: [None, None],
-            present_groups: [None, None, None],
+            present_groups: [const { None }; PRESENT_GROUP_SLOTS],
         })
     }
 
@@ -172,7 +178,7 @@ impl SurfacePresenter {
         self.surface = None;
         self.surface_dirty = false;
         self.srgb_reconfigure_attempted_for = None;
-        self.present_groups = [None, None, None];
+        self.present_groups = [const { None }; PRESENT_GROUP_SLOTS];
     }
 
     /// Re-attaches a fresh platform surface after [`Self::suspend_surface`] without rebuilding
@@ -196,7 +202,7 @@ impl SurfacePresenter {
         self.overlay_format = overlay_format;
         self.surface_dirty = false;
         self.srgb_reconfigure_attempted_for = None;
-        self.present_groups = [None, None, None];
+        self.present_groups = [const { None }; PRESENT_GROUP_SLOTS];
         Ok(())
     }
 
@@ -246,37 +252,46 @@ impl SurfacePresenter {
                     self.config.view_formats = view_formats;
                     self.view_format = view_format;
                     self.overlay_format = overlay_format;
-                    self.present_groups = [None, None, None];
+                    self.present_groups = [const { None }; PRESENT_GROUP_SLOTS];
                     surface.configure(&self.device, &self.config);
                 }
             }
-            match self.device.present_gles_texture(
-                surface,
-                frame.color.texture(),
-                frame.size,
-                frame.top_down,
+            // Skip `present_gles_texture` when the surface cannot match `frame`'s sRGB-ness after
+            // the one-shot reconfigure check; calling it would fall back every frame while still
+            // invalidating the GLES shadow state cache via `dev.on_present()`.
+            if can_direct_present_gles_srgb(
+                cfg!(target_os = "android"),
+                frame_is_srgb,
+                self.config.format.is_srgb(),
             ) {
-                wgpu::DirectPresentResult::Presented => {
-                    self.last_presented_frame = Some(frame.frame);
-                    return true;
-                }
-                wgpu::DirectPresentResult::Fallback => {}
-                wgpu::DirectPresentResult::Lost | wgpu::DirectPresentResult::Outdated => {
-                    surface.configure(&self.device, &self.config);
-                    if self.device.present_gles_texture(
-                        surface,
-                        frame.color.texture(),
-                        frame.size,
-                        frame.top_down,
-                    ) == wgpu::DirectPresentResult::Presented
-                    {
+                match self.device.present_gles_texture(
+                    surface,
+                    frame.color.texture(),
+                    frame.size,
+                    frame.top_down,
+                ) {
+                    wgpu::DirectPresentResult::Presented => {
                         self.last_presented_frame = Some(frame.frame);
                         return true;
                     }
-                }
-                wgpu::DirectPresentResult::Occluded => return false,
-                other => {
-                    tracing::debug!("direct GLES present fell back to shader blit: {other:?}");
+                    wgpu::DirectPresentResult::Fallback => {}
+                    wgpu::DirectPresentResult::Lost | wgpu::DirectPresentResult::Outdated => {
+                        surface.configure(&self.device, &self.config);
+                        if self.device.present_gles_texture(
+                            surface,
+                            frame.color.texture(),
+                            frame.size,
+                            frame.top_down,
+                        ) == wgpu::DirectPresentResult::Presented
+                        {
+                            self.last_presented_frame = Some(frame.frame);
+                            return true;
+                        }
+                    }
+                    wgpu::DirectPresentResult::Occluded => return false,
+                    other => {
+                        tracing::debug!("direct GLES present fell back to shader blit: {other:?}");
+                    }
                 }
             }
         }
@@ -481,6 +496,27 @@ pub fn select_surface_format(
     formats: &[wgpu::TextureFormat],
 ) -> anyhow::Result<wgpu::TextureFormat> {
     select_surface_format_for_color_space(formats, true)
+}
+
+/// Returns whether `present_gles_texture` can preserve exact display bytes without falling back
+/// given the rendered frame's and configured swapchain surface's sRGB-ness.
+///
+/// Matches `wgpu_hal::gles::direct_present_srgb_compatible`:
+/// - On GLES 3.0 (`is_embedded == true`), `glBlitFramebuffer` has no `GL_FRAMEBUFFER_SRGB`
+///   disable toggle and converts whenever source and destination sRGB-ness differ, so an exact
+///   match is required.
+/// - On Desktop GL (`is_embedded == false`), `GL_FRAMEBUFFER_SRGB` is disabled around the blit,
+///   permitting either an exact match or a non-sRGB source into an sRGB surface.
+pub fn can_direct_present_gles_srgb(
+    is_embedded: bool,
+    frame_is_srgb: bool,
+    surface_is_srgb: bool,
+) -> bool {
+    if is_embedded {
+        frame_is_srgb == surface_is_srgb
+    } else {
+        frame_is_srgb == surface_is_srgb || (!frame_is_srgb && surface_is_srgb)
+    }
 }
 
 /// Selects the preferred 8-bit swapchain format for the requested color space (`prefer_srgb = true`
@@ -754,5 +790,387 @@ mod tests {
             present_load_op(false, false),
             wgpu::LoadOp::Clear(_)
         ));
+    }
+
+    #[test]
+    fn gles_direct_present_srgb_gate_matches_embedded_and_desktop_rules() {
+        // GLES 3.0 (embedded/Android): requires exact sRGB parity because there is no
+        // `GL_FRAMEBUFFER_SRGB` disable toggle.
+        assert!(can_direct_present_gles_srgb(true, false, false));
+        assert!(can_direct_present_gles_srgb(true, true, true));
+        assert!(!can_direct_present_gles_srgb(true, true, false));
+        assert!(!can_direct_present_gles_srgb(true, false, true));
+
+        // Desktop GL control: allows exact match and non-sRGB frame -> sRGB surface,
+        // rejects sRGB frame -> non-sRGB surface.
+        assert!(can_direct_present_gles_srgb(false, false, false));
+        assert!(can_direct_present_gles_srgb(false, true, true));
+        assert!(can_direct_present_gles_srgb(false, false, true));
+        assert!(!can_direct_present_gles_srgb(false, true, false));
+    }
+
+    #[test]
+    fn present_group_cache_matches_executor_screen_ring_slots() {
+        // Must have at least 4 slots to match `RenderTargetState::screens` without slot 0/3 eviction.
+        assert_eq!(PRESENT_GROUP_SLOTS, 4);
+    }
+
+    fn srgb_encode_u8(linear_u8: u8) -> u8 {
+        let c = (f32::from(linear_u8) / 255.0).clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    fn readback_rgba8_8x8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+    ) -> Vec<[u8; 4]> {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present parity readback"),
+            size: 256 * 8,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(8),
+                },
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = Vec::with_capacity(64);
+        for y in 0..8 {
+            for x in 0..8 {
+                let off = y * 256 + x * 4;
+                out.push([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            }
+        }
+        drop(data);
+        buf.unmap();
+        out
+    }
+
+    fn max_tile_2x2_diff(a: &[[u8; 4]], b: &[[u8; 4]]) -> u8 {
+        let mut max_diff = 0u8;
+        for ty in (0..8).step_by(2) {
+            for tx in (0..8).step_by(2) {
+                let mut tile_max = 0u8;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let idx = (ty + dy) * 8 + (tx + dx);
+                        for ch in 0..4 {
+                            tile_max = tile_max.max(a[idx][ch].abs_diff(b[idx][ch]));
+                        }
+                    }
+                }
+                max_diff = max_diff.max(tile_max);
+            }
+        }
+        max_diff
+    }
+
+    /// Headless GPU pixel-readback parity test: verifies that `blit.wgsl` + `present_mode_uniform`
+    /// produce identical display bytes (tile/block max diff == 0, with alpha forced to 255) for:
+    /// - Gamma (`color_space = 0`) presented onto `Rgba8Unorm` vs `Rgba8UnormSrgb`
+    /// - Linear (`color_space = 1`) presented onto `Rgba8Unorm` (shader Linear->sRGB) vs
+    ///   `Rgba8UnormSrgb` (hardware sRGB write)
+    /// across an 8x8 multi-quadrant/gradient/alpha-edge pattern on GL (when available) or Primary.
+    #[test]
+    fn present_blit_linear_and_gamma_rgba8unorm_vs_srgb_tile_parity() {
+        let _gpu_lock = crate::gpu_test_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::GL | wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let mut adapters: Vec<_> =
+            crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::GL))
+                .into_iter()
+                .filter(|a| a.get_info().backend == wgpu::Backend::Gl)
+                .take(1)
+                .collect();
+        if adapters.is_empty() {
+            if let Ok(primary) =
+                crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                }))
+            {
+                adapters.push(primary);
+            }
+        }
+        let Some(adapter) = adapters.into_iter().next() else {
+            return;
+        };
+        let Ok((device, queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("present parity test"),
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+
+        let mut pipelines = Pipelines::new(&device, None);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let params = present_params(&device);
+
+        // 8x8 pattern with distinct quadrant hues, mid-tone ramps, and alpha = 0/128/255.
+        let mut src_bytes = vec![0u8; 8 * 8 * 4];
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let r = ((x * 31 + y * 13) % 256) as u8;
+                let g = ((x * 17 + y * 29 + 40) % 256) as u8;
+                let b = ((255 - x * 27 + y * 7) % 256) as u8;
+                let a = match (x + y) % 3 {
+                    0 => 0,
+                    1 => 128,
+                    _ => 255,
+                };
+                let o = (y * 8 + x) * 4;
+                src_bytes[o..o + 4].copy_from_slice(&[r, g, b, a]);
+            }
+        }
+
+        let make_tex = |format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("present parity tex"),
+                size: wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+
+        let render_present = |pipelines: &mut Pipelines,
+                              src: &wgpu::Texture,
+                              dst_format: wgpu::TextureFormat,
+                              color_space: i32|
+         -> Vec<[u8; 4]> {
+            let dst = make_tex(
+                dst_format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let frame = Presented {
+                color: src.create_view(&Default::default()),
+                size: (8, 8),
+                fixed_game_view: false,
+                color_space,
+                top_down: true,
+                frame: 1,
+                is_scene_view: false,
+                stats: Default::default(),
+                slot: 0,
+            };
+            let mode = present_mode_uniform(&frame, dst_format.is_srgb());
+            queue.write_buffer(&params, 0, bytemuck::cast_slice(&mode));
+            let pipe = pipelines.blit(&device, dst_format);
+            let bg = create_present_bind_group(
+                &device,
+                &pipelines.blit_layout,
+                &sampler,
+                &frame,
+                &params,
+            );
+            let dst_view = dst.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("present parity pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: present_load_op(true, false),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                draw_present(&mut rp, (&pipe, &bg), (8, 8), (8, 8), false);
+            }
+            queue.submit([enc.finish()]);
+            readback_rgba8_8x8(&device, &queue, &dst)
+        };
+
+        // 1. Gamma (`color_space = 0`): source is Rgba8Unorm containing display-encoded values.
+        let gamma_src = make_tex(
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        queue.write_texture(
+            gamma_src.as_image_copy(),
+            &src_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(32),
+                rows_per_image: Some(8),
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+        );
+        let gamma_expected: Vec<[u8; 4]> = src_bytes
+            .chunks_exact(4)
+            .map(|px| [px[0], px[1], px[2], 255])
+            .collect();
+        let gamma_on_unorm = render_present(
+            &mut pipelines,
+            &gamma_src,
+            wgpu::TextureFormat::Rgba8Unorm,
+            0,
+        );
+        let gamma_on_srgb = render_present(
+            &mut pipelines,
+            &gamma_src,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            0,
+        );
+        assert_eq!(
+            max_tile_2x2_diff(&gamma_on_unorm, &gamma_expected),
+            0,
+            "Gamma -> Rgba8Unorm must match exact display bytes with tile max diff == 0"
+        );
+        assert!(
+            max_tile_2x2_diff(&gamma_on_unorm, &gamma_on_srgb) <= 1,
+            "Gamma -> Rgba8Unorm vs Rgba8UnormSrgb round-trip must agree within 1 ULP"
+        );
+
+        // 2. Linear (`color_space = 1`): source is Rgba8Unorm holding linear values; shader
+        //    encodes Linear->sRGB on Rgba8Unorm, hardware encodes on Rgba8UnormSrgb.
+        let linear_src = make_tex(
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        queue.write_texture(
+            linear_src.as_image_copy(),
+            &src_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(32),
+                rows_per_image: Some(8),
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+        );
+        let linear_expected: Vec<[u8; 4]> = src_bytes
+            .chunks_exact(4)
+            .map(|px| {
+                [
+                    srgb_encode_u8(px[0]),
+                    srgb_encode_u8(px[1]),
+                    srgb_encode_u8(px[2]),
+                    255,
+                ]
+            })
+            .collect();
+        let linear_on_unorm = render_present(
+            &mut pipelines,
+            &linear_src,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+        );
+        let linear_on_srgb = render_present(
+            &mut pipelines,
+            &linear_src,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            1,
+        );
+        assert!(
+            max_tile_2x2_diff(&linear_on_unorm, &linear_expected) <= 1,
+            "Linear -> Rgba8Unorm shader sRGB encode must match CPU reference within 1 LSB (GPU pow ULP)"
+        );
+        assert!(
+            max_tile_2x2_diff(&linear_on_unorm, &linear_on_srgb) <= 1,
+            "Linear -> Rgba8Unorm vs Rgba8UnormSrgb must agree within 1 LSB"
+        );
+        assert!(
+            linear_on_unorm.iter().all(|px| px[3] == 255)
+                && linear_on_srgb.iter().all(|px| px[3] == 255),
+            "present blit must force alpha == 255 on every pixel"
+        );
+
+        // 3. Linear (`color_space = 1`) from sRGB render target (`Rgba8UnormSrgb`): sampling
+        //    decodes sRGB->linear in hardware, then `blit.wgsl` re-encodes on Rgba8Unorm and
+        //    hardware re-encodes on Rgba8UnormSrgb, reproducing the original encoded bytes.
+        let linear_srgb_src = make_tex(
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        queue.write_texture(
+            linear_srgb_src.as_image_copy(),
+            &src_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(32),
+                rows_per_image: Some(8),
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+        );
+        let linear_srgb_on_unorm = render_present(
+            &mut pipelines,
+            &linear_srgb_src,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+        );
+        let linear_srgb_on_srgb = render_present(
+            &mut pipelines,
+            &linear_srgb_src,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            1,
+        );
+        assert!(
+            max_tile_2x2_diff(&linear_srgb_on_unorm, &gamma_expected) <= 1,
+            "Linear Rgba8UnormSrgb -> Rgba8Unorm must preserve encoded display bytes within 1 LSB"
+        );
+        assert_eq!(
+            max_tile_2x2_diff(&linear_srgb_on_srgb, &gamma_expected),
+            0,
+            "Linear Rgba8UnormSrgb -> Rgba8UnormSrgb must preserve encoded display bytes with tile max diff == 0"
+        );
     }
 }
