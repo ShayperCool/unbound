@@ -106,23 +106,44 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>Asset clip handles that have kicked off asynchronous native prefetch so
+        /// <see cref="TryUnloadNativeSamples"/> cancels/releases native state even before a
+        /// synchronous <see cref="EnsureNativeSamplesLoaded"/> has completed.</summary>
+        static readonly ConcurrentDictionary<ulong, byte> s_PrefetchedHandles = new ConcurrentDictionary<ulong, byte>();
+
+        void PrefetchNativeSamples()
+        {
+            if (m_Handle == 0 || !m_IsAsset || m_Samples <= 0) return;
+            var shared = m_SharedData;
+            if (shared != null && shared.NativeSamplesLoaded) return;
+            s_PrefetchedHandles[m_Handle] = 1;
+            AudioBackend.Current.PrefetchClipData(m_Handle);
+        }
+
         internal void EnsureNativeSamplesLoaded()
         {
             if (m_Handle == 0 || !m_IsAsset || m_Samples <= 0) return;
             var shared = m_SharedData;
             if (shared != null && shared.NativeSamplesLoaded) return;
-            if (AudioBackend.Current.LoadClipData(m_Handle) && shared != null)
-                shared.NativeSamplesLoaded = true;
+            if (AudioBackend.Current.LoadClipData(m_Handle))
+            {
+                if (shared != null) shared.NativeSamplesLoaded = true;
+                s_PrefetchedHandles.TryRemove(m_Handle, out _);
+            }
         }
 
         internal void TryUnloadNativeSamples()
         {
             if (m_Handle == 0 || !m_IsAsset) return;
             var shared = m_SharedData;
-            if (shared == null || !shared.NativeSamplesLoaded) return;
+            bool wasPrefetched = s_PrefetchedHandles.ContainsKey(m_Handle);
+            if (shared == null || (!shared.NativeSamplesLoaded && !wasPrefetched)) return;
             if (shared.ActiveLoadedStatuses > 0) return;
             if (AudioBackend.Current.UnloadClipData(m_Handle))
+            {
                 shared.NativeSamplesLoaded = false;
+                s_PrefetchedHandles.TryRemove(m_Handle, out _);
+            }
         }
         /// <summary>Made from an asset file (UnloadAudioData works on those only).</summary>
         internal bool m_IsAsset { get => m_State.m_IsAsset; set => m_State.m_IsAsset = value; }
@@ -275,14 +296,18 @@ namespace UnityEngine
             if (m_Handle == 0) return (m_IsAsset || m_Download != DownloadedForm.None) && m_Samples == 0;
             EnsureSharedData();
             m_CloneAwaitingLoadRequest = false;
+            bool deferStandaloneHydrate = ProjectInfo.IsStandalonePlayer && m_IsAsset && !m_IsTracker;
             if (m_LoadState == AudioDataLoadState.Loaded || m_LoadState == AudioDataLoadState.Loading)
             {
                 if (hydrateNativeSamples && m_LoadState == AudioDataLoadState.Loaded && !UsesStreamingInput)
-                    EnsureNativeSamplesLoaded();
+                {
+                    if (deferStandaloneHydrate) PrefetchNativeSamples();
+                    else EnsureNativeSamplesLoaded();
+                }
                 else if (hydrateNativeSamples && m_LoadState == AudioDataLoadState.Loading && !UsesStreamingInput)
                 {
                     m_PendingBackgroundHydrate = true;
-                    AudioBackend.Current.PrefetchClipData(m_Handle);
+                    PrefetchNativeSamples();
                 }
                 return true;
             }
@@ -301,14 +326,18 @@ namespace UnityEngine
                     // Loaded on the next audio update, as a background load completes a frame later.
                     m_PendingBackgroundHydrate = hydrateNativeSamples && !UsesStreamingInput;
                     SetLoadState(AudioDataLoadState.Loading);
-                    if (m_PendingBackgroundHydrate) AudioBackend.Current.PrefetchClipData(m_Handle);
+                    if (m_PendingBackgroundHydrate) PrefetchNativeSamples();
                     AudioSystem.QueueLoad(this);
                 }
             }
             else
             {
                 SetLoadState(AudioDataLoadState.Loaded);
-                if (hydrateNativeSamples && !UsesStreamingInput) EnsureNativeSamplesLoaded();
+                if (hydrateNativeSamples && !UsesStreamingInput)
+                {
+                    if (deferStandaloneHydrate) PrefetchNativeSamples();
+                    else EnsureNativeSamplesLoaded();
+                }
             }
             return true;
         }
@@ -675,6 +704,7 @@ namespace UnityEngine
             if (!AudioBackend.Current.ImportClip(m_Handle, key, out var info)) return false;
             m_SharedData.NeedsReload = false;
             m_SharedData.NativeSamplesLoaded = false;
+            s_PrefetchedHandles.TryRemove(m_Handle, out _);
             SetLoadState(AudioDataLoadState.Unloaded);
             if (restoreProperties) ApplyImport(info);
             return true;
@@ -766,7 +796,10 @@ namespace UnityEngine
                 ReleaseLoadStatus();
                 if (IsPersistentAsset) m_SharedData.NeedsReload = true;
                 if (System.Threading.Interlocked.Decrement(ref m_SharedData.References) == 0)
+                {
+                    s_PrefetchedHandles.TryRemove(m_SharedData.Handle, out _);
                     m_SharedData.Backend.ReleaseClip(m_SharedData.Handle);
+                }
             }
             m_Handle = 0;
             m_SharedData = null;
@@ -785,7 +818,10 @@ namespace UnityEngine
                 {
                     if (isPersistent) shared.NeedsReload = true;
                     if (System.Threading.Interlocked.Decrement(ref shared.References) == 0)
+                    {
+                        s_PrefetchedHandles.TryRemove(shared.Handle, out _);
                         shared.Backend.ReleaseClip(shared.Handle);
+                    }
                 }
             };
         }
@@ -803,9 +839,11 @@ namespace Unbound.Runtime
 
         internal static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info)
         {
-            EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "audio", info.Guid);
+            if (!ProjectInfo.IsStandalonePlayer)
+                EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "audio", info.Guid);
             var clip = AudioClip.FromImport(info.Guid, System.IO.Path.GetFileNameWithoutExtension(info.Path));
-            EditorHooks.Current.PostprocessAudio(info.Path, clip);
+            if (!ProjectInfo.IsStandalonePlayer)
+                EditorHooks.Current.PostprocessAudio(info.Path, clip);
             var file = new LoadedFile { MainObject = clip };
             file.Objects[AudioClipFileId] = clip;
             return file;
