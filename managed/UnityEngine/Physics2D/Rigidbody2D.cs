@@ -41,6 +41,7 @@ namespace UnityEngine
         internal bool m_MassDirty;
         internal int m_AttachedColliderCount;
         internal int m_EffectorSlot;
+        internal Physics2DEffectors.BoundsCache m_EffectorBounds;
         internal Vector2 m_PendingVelocity;
         internal float m_PendingAngularVelocity;
         internal float m_PendingInertia;

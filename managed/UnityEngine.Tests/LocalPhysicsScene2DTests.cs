@@ -338,6 +338,44 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SharedBoundsVisitEachFixtureOncePerPass()
+        {
+            const int count = 16;
+            var scene = LocalScene();
+            var physics = scene.GetPhysicsScene2D();
+            var compound = Make("Compound", Vector2.zero, scene);
+            compound.AddComponent<Rigidbody2D>().gravityScale = 0f;
+            var radial = Make("Radial", Vector2.right * 100f, scene);
+            Volume(radial, 0f, 120f);
+            var point = radial.AddComponent<PointEffector2D>();
+            point.forceSource = EffectorSelection2D.Collider;
+            point.forceMagnitude = 1f;
+            Rigidbody2D sample = null;
+            for (int i = 0; i < count; i++)
+            {
+                var offset = Vector2.right * (i * 3f);
+                compound.AddComponent<BoxCollider2D>().offset = offset;
+                var wind = Make("Wind", offset, scene);
+                Volume(wind, 0f, 2f);
+                var area = wind.AddComponent<AreaEffector2D>();
+                area.forceTarget = EffectorSelection2D.Collider;
+                area.forceMagnitude = 0f;
+                var body = Box("Target", Vector2.right * 101f + offset, scene);
+                body.gravityScale = 0f;
+                sample ??= body;
+            }
+            // Each Area touches a different fixture of one compound. Every Point
+            // target uses the same source, which moves between passes.
+            long start = Unbound.Runtime.Physics2DEffectors.s_BoundsFixtureVisits;
+            Step(physics, 1);
+            Assert.Equal(1f, sample.totalForce.x);
+            radial.transform.position += Vector3.right * 2f;
+            Step(physics, 1);
+            Assert.Equal(-1f, sample.totalForce.x);
+            Assert.Equal(2 * (count + 1), Unbound.Runtime.Physics2DEffectors.s_BoundsFixtureVisits - start);
+        }
+
+        [Fact]
         public void VariationFollowsPairOrderAfterSwapRemoval()
         {
             var scene = LocalScene();

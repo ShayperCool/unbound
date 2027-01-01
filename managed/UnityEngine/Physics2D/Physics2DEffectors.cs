@@ -126,6 +126,7 @@ namespace Unbound.Runtime
         // A collider can move between worlds. A fresh stamp for each index prevents
         // stale links after a swap removal, an exit, or a step of a different world.
         static ulong s_PairPass, s_BuoyancyPass;
+        internal static long s_BoundsFixtureVisits;
 
         static void IndexPairs(List<Physics2DWorld.Pair> pairs)
         {
@@ -246,7 +247,9 @@ namespace Unbound.Runtime
                     float radians = angle * Mathf.Deg2Rad;
                     float magnitude = area.m_Force + area.m_Variation * area.m_Random.NextValue();
                     force = magnitude * new V2(Mathf.Cos(radians), Mathf.Sin(radians));
-                    point = area.m_Target == EffectorSelection2D.Collider ? ShapeCenter(body) : body.GetWorldCenter();
+                    point = area.m_Target == EffectorSelection2D.Collider
+                        ? target.m_AttachedBody.m_EffectorBounds.Center(body.Fixtures, body.GetPosition())
+                        : body.GetWorldCenter();
                     drag = area.m_Drag; angularDrag = area.m_AngularDrag;
                 }
                 else
@@ -268,13 +271,31 @@ namespace Unbound.Runtime
             }
         }
 
-        static V2 Center(Collider2D collider)
+        // Applying queued forces changes velocities, not fixture geometry. Area
+        // shares whole-body bounds across volumes. Point shares per-collider
+        // bounds across targets and sources. Recompute on the next indexed pass.
+        internal struct BoundsCache
         {
-            return BoundsCenter(collider.m_Fixtures, Physics2DWorld.ToB2((Vector2)collider.transform.position));
+            ulong m_Pass;
+            V2 m_Center;
+
+            internal V2 Center(List<Fixture> fixtures, V2 fallback)
+            {
+                if (m_Pass != s_PairPass)
+                {
+                    m_Center = BoundsCenter(fixtures, fallback);
+                    m_Pass = s_PairPass;
+                }
+                return m_Center;
+            }
         }
-        static V2 ShapeCenter(Body body) => BoundsCenter(body.Fixtures, body.GetPosition());
+
+        static V2 Center(Collider2D collider) =>
+            collider.m_EffectorBounds.Center(collider.m_Fixtures, Physics2DWorld.ToB2((Vector2)collider.transform.position));
+
         static V2 BoundsCenter(List<Fixture> fixtures, V2 fallback)
         {
+            s_BoundsFixtureVisits += fixtures.Count;
             bool any = false; V2 min = default, max = default;
             foreach (var fixture in fixtures)
             {
