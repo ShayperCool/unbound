@@ -89,19 +89,25 @@ namespace UnityEngine
                     switch (info.Kind)
                     {
                         case "text":
+                        case "sico":
                             if (!string.IsNullOrEmpty(info.File))
                             {
-                                try { entry.Bytes = File.ReadAllBytes(info.File); }
+                                try
+                                {
+                                    var bytes = File.ReadAllBytes(info.File);
+                                    entry.Bytes = info.Kind == "sico" && ScriptedArtifactReader.TryUnwrapPayload(bytes,
+                                        ScriptedArtifactReader.MaxDecompressedSiczBytes, out var raw, out _) ? raw : bytes;
+                                }
                                 catch (IOException) { }
                                 catch (UnauthorizedAccessException) { }
                             }
                             break;
                         case "yaml":
                         case "prefab":
+                        case "model": // packed .umesh, desktop models use native prefetch below
                             entry.Documents = Native.TryLoadDocumentsOffMain(entry.Guid);
                             goto case "texture";
                         case "texture":
-                        case "model":
                         case "audio":
                             if (Native.IsReady) (roots ??= new()).Add(entry.Guid);
                             break;

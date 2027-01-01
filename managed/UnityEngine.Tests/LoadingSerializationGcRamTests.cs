@@ -378,7 +378,7 @@ namespace UnityEngine.Tests
                 ("references", YNode.MakeMap(("RefIds", new YNode { Kind = YKind.Seq, Items = refIds }))));
         }
 
-        static byte[] BuildSiczMeshTexturePayload(int vertexCount, int indexCount, int texWidth, int texHeight)
+        internal static byte[] BuildSiczMeshTexturePayload(int vertexCount, int indexCount, int texWidth, int texHeight)
         {
             using var bodyMs = new MemoryStream();
             using (var bw = new BinaryWriter(bodyMs, Encoding.UTF8, leaveOpen: true))

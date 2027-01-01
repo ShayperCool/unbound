@@ -75,10 +75,10 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The main object of an asset (Resources.Load, AssetDatabase.LoadAssetAtPath).</summary>
-        internal static Object LoadMain(string guid, Type expected, List<YDocument> prepared = null) =>
-            Reloaded(LoadMainObject(guid, expected, prepared));
+        internal static Object LoadMain(string guid, Type expected, List<YDocument> prepared = null, byte[] preparedBytes = null) =>
+            Reloaded(LoadMainObject(guid, expected, prepared, preparedBytes));
 
-        static Object LoadMainObject(string guid, Type expected, List<YDocument> prepared)
+        static Object LoadMainObject(string guid, Type expected, List<YDocument> prepared, byte[] preparedBytes)
         {
             guid = CanonicalizeGuid(guid);
             if (prepared == null && !s_Files.ContainsKey(guid)
@@ -93,7 +93,7 @@ namespace Unbound.Runtime
                     return deferredRoot;
                 }
             }
-            var file = LoadFile(guid, prepared);
+            var file = LoadFile(guid, prepared, preparedBytes);
             if (file == null) return null;
             if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, file.Guid ?? guid);
             if (prepared != null && file.DeferredPrefabRoot is { } stub)
@@ -524,7 +524,7 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static LoadedFile LoadFile(string guid, List<YDocument> prepared = null)
+        internal static LoadedFile LoadFile(string guid, List<YDocument> prepared = null, byte[] preparedBytes = null)
         {
             if (EditorHooks.Current.IsRecordingScriptedArtifacts && !string.IsNullOrEmpty(guid))
                 EditorHooks.Current.RecordObservedScriptedAsset(guid);
@@ -658,9 +658,9 @@ namespace Unbound.Runtime
                     case "sico":
                         try
                         {
-                            var sicoBytes = !string.IsNullOrEmpty(info.File) && System.IO.File.Exists(info.File)
+                            var sicoBytes = preparedBytes ?? (!string.IsNullOrEmpty(info.File) && System.IO.File.Exists(info.File)
                                 ? System.IO.File.ReadAllBytes(info.File)
-                                : null;
+                                : null);
                             if (sicoBytes == null)
                             {
                                 Debug.LogWarning($"Unbound: baked scripted artifact '{info.Path}' is missing at '{info.File}'.");

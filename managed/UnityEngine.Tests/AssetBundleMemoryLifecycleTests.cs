@@ -268,6 +268,7 @@ namespace UnityEngine.Tests
             {
                 SceneManagement.SceneManagerInternal.ResetPending();
                 EditorSession.IsPlaying = true;
+                AssetDatabaseRuntime.InvalidateMissingInfo();
                 s_FindCalls = 0;
                 var data = EncodeUyb1((21, 42, "Material", TestYaml.DocumentBody("Material:\n  m_Name: warm\n")));
                 s_LoadDocuments = _ => data;

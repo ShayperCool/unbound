@@ -62,6 +62,7 @@ namespace UnityEngine.Tests
             if (m_Bundle != null) m_Bundle.Unload(true);
             AssetDatabaseRuntime.Invalidate(Guid);
             AssetDatabaseRuntime.ForgetPersistentIds(Guid);
+            AssetDatabaseRuntime.InvalidateMissingInfo();
             Native.DocumentLoaderOverride = m_Loader;
             AssetDatabaseRuntime.InfoOverride = m_Info;
             Resources.PackedFinder = m_Find;
@@ -298,10 +299,34 @@ namespace UnityEngine.Tests
             Assert.IsType<Material>(request.asset);
         }
 
+        [Fact]
+        public void BakedScriptedArtifactSurvivesFileRemovalAfterPreparation()
+        {
+            string root = System.IO.Path.Combine(Environment.GetEnvironmentVariable("XDG_CACHE_HOME")
+                ?? System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache"),
+                "unbound", "validation", "assetasync");
+            System.IO.Directory.CreateDirectory(root);
+            string file = System.IO.Path.Combine(root, System.IO.Path.GetRandomFileName());
+            try
+            {
+                System.IO.File.WriteAllBytes(file, LoadingSerializationGcRamTests.BuildSiczMeshTexturePayload(128, 384, 16, 16));
+                AssetDatabaseRuntime.InfoOverride = guid => new()
+                {
+                    Guid = guid, Path = "Assets/Resources/stone.sico", File = file, Kind = "sico", MainFileId = 100
+                };
+                var op = Resources.LoadAsync<Mesh>("stone");
+                Assert.True(SpinWait.SpinUntil(() => op.RequireState().Preparation.Poll(), 10000));
+                System.IO.File.Delete(file);
+                Assert.Equal(128, Assert.IsType<Mesh>(op.asset).vertexCount);
+            }
+            finally { System.IO.File.Delete(file); }
+        }
+
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public void AsyncPrefabConsumesPreparedHierarchyEvenWithAnExistingStub(bool createStub)
+        [InlineData("prefab", true)]
+        [InlineData("prefab", false)]
+        [InlineData("model", false)]
+        public void AsyncPrefabConsumesPreparedHierarchyEvenWithAnExistingStub(string kind, bool createStub)
         {
             var saved = AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests;
             try
@@ -309,7 +334,7 @@ namespace UnityEngine.Tests
                 AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests = true;
                 AssetDatabaseRuntime.InfoOverride = guid => new()
                 {
-                    Guid = guid, Path = "Assets/Resources/stone.prefab", Kind = "prefab",
+                    Guid = guid, Path = "Assets/Resources/stone." + kind, Kind = kind,
                     MainFileId = 42, MainName = "EnemyBoss"
                 };
                 Native.DocumentLoaderOverride = key =>

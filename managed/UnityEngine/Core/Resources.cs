@@ -84,8 +84,8 @@ namespace UnityEngine
         {
             foreach (var entry in entries)
             {
-                var obj = AssetDatabaseRuntime.LoadMain(entry.Guid, systemTypeInstance, entry.Documents);
-                if (obj is TextAsset text && entry.Bytes != null)
+                var obj = AssetDatabaseRuntime.LoadMain(entry.Guid, systemTypeInstance, entry.Documents, entry.Bytes);
+                if (obj is TextAsset text && entry.Bytes != null && entry.Info.Kind == "text")
                     text.AcceptPreparedBytes(entry.Info.File, entry.Bytes);
                 if (obj != null) return obj;
                 // An object of a missing script: said once and given as null (MissingScripts);
