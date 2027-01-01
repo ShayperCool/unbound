@@ -1627,6 +1627,13 @@ def run_e2e(
         picked_sel = client.call_tool("editor_selection_get")
         assert picked_sel["activeId"] == cube_id, f"Expected LMB click to pick cube_id {cube_id}, got {picked_sel}"
 
+        # Headless clicks supply their own position even without a window cursor.
+        # Moving off the object must clear selection, then returning must pick it again.
+        client.call_tool("input_mouse", {"action": "click", "x": 16, "y": 16, "button": 0})
+        assert client.call_tool("editor_selection_get")["count"] == 0
+        client.call_tool("input_mouse", {"action": "click", "x": 320, "y": 180, "button": 0})
+        assert client.call_tool("editor_selection_get")["activeId"] == cube_id
+
         # Interactive Move gizmo drag along +X (global): X arrow extends right from screen center (320, 180).
         client.call_tool("editor_tool_set", {"tool": "move", "pivotSpace": "global", "showGizmos": True})
         before_drag = client.call_tool("transform_get", {"id": cube_id})["position"]

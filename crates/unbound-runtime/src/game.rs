@@ -1146,6 +1146,8 @@ impl Game {
             }
         }
         if let Some((x, y)) = self.pointer {
+            // An injected position is known even when there is no host window.
+            scripted.pointer_known = 1;
             scripted.mouse_x = x;
             scripted.mouse_y = y;
             // The script moves the pointer: its moves are the motion.
