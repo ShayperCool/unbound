@@ -1071,6 +1071,7 @@ pub(crate) fn build_android_with_runtime(
             crate::execute_method::RuntimeHandle::Shared(_)
         );
     let mut additional_streaming_assets = Vec::new();
+    let mut callback_preloaded_assets = Vec::new();
     if callbacks_state.has_preprocess() {
         let rt = managed_runtime.get_or_init()?;
         let pre = crate::build_callbacks::invoke_build_callbacks_detailed(
@@ -1090,18 +1091,12 @@ pub(crate) fn build_android_with_runtime(
             println!("Preprocess build callbacks: {}", pre.invoked.join(", "));
         }
         additional_streaming_assets = pre.additional_streaming_assets;
-        let merged_preloaded = crate::build_callbacks::merge_post_preprocess_preloaded_assets(
-            &mut project.settings.preloaded_assets,
-            &project.root,
-            pre.preloaded_assets
-                .iter()
-                .map(|entry| (entry.guid.as_str(), entry.file_id)),
-        );
-        if merged_preloaded > 0 {
-            println!(
-                "Merged {merged_preloaded} post-preprocess preloaded asset(s) into Android build"
-            );
-        }
+        callback_preloaded_assets = pre.preloaded_assets;
+    }
+    let merged_preloaded =
+        merge_android_post_preprocess_preloaded_assets(&mut project, &callback_preloaded_assets);
+    if merged_preloaded > 0 {
+        println!("Merged {merged_preloaded} post-preprocess preloaded asset(s) into Android build");
     }
     let settings = &project.settings;
 
@@ -1787,14 +1782,7 @@ pub(crate) fn build_android_with_runtime(
         preloaded_plugins: plugins.preloaded_native_libs.iter().cloned().collect(),
         assets: packed_assets,
         asset_index,
-        preloaded_assets: settings
-            .preloaded_assets
-            .iter()
-            .map(|(guid, file_id)| PackedPreloadedAsset {
-                guid: guid.to_string(),
-                file_id: *file_id,
-            })
-            .collect(),
+        preloaded_assets: build_packed_preloaded_assets(&settings.preloaded_assets),
         tags: settings.tags.clone(),
         layers: settings.layers.clone(),
         sorting_layers: project_runtime_settings.sorting_layers,
@@ -4024,6 +4012,38 @@ fn discover_android_scenes_and_assets(
     let (scenes, assets, index, color, headers, sources, _reachable) =
         discover_android_scenes_and_assets_with_reachable(project, asset_db, override_scenes)?;
     Ok((scenes, assets, index, color, headers, sources))
+}
+
+fn merge_android_post_preprocess_preloaded_assets(
+    project: &mut Project,
+    callback_preloaded: &[crate::build_callbacks::PreloadedAssetRef],
+) -> usize {
+    let mut seen = BTreeSet::new();
+    project
+        .settings
+        .preloaded_assets
+        .retain(|&(guid, fid)| fid != 0 && seen.insert((guid, fid)));
+    crate::build_callbacks::merge_post_preprocess_preloaded_assets(
+        &mut project.settings.preloaded_assets,
+        &project.root,
+        callback_preloaded
+            .iter()
+            .map(|entry| (entry.guid.as_str(), entry.file_id)),
+    )
+}
+
+fn build_packed_preloaded_assets(
+    preloaded_assets: &[(unbound_yaml::Guid, i64)],
+) -> Vec<PackedPreloadedAsset> {
+    let mut seen = BTreeSet::new();
+    preloaded_assets
+        .iter()
+        .filter(|&&(guid, file_id)| file_id != 0 && seen.insert((guid, file_id)))
+        .map(|&(guid, file_id)| PackedPreloadedAsset {
+            guid: guid.to_string(),
+            file_id,
+        })
+        .collect()
 }
 
 #[allow(clippy::type_complexity)]
@@ -11457,6 +11477,187 @@ LightingDataAsset:\n\
         assert_eq!(defaults.resolution_scaling_mode, 0);
         assert_eq!(defaults.target_pixel_density, 30.0);
         assert_eq!(defaults.resolution_scaling_fixed_dpi_factor, 1.0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_post_preprocess_preloaded_assets_merge_stages_transitively_and_emits_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_preloaded_merge_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(root.join("Assets/Settings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let scene_guid = "40000000000000000000000000000001";
+        let existing_guid = "40000000000000000000000000000002";
+        let disk_guid = "40000000000000000000000000000003";
+        let callback_guid = "40000000000000000000000000000004";
+        let transitive_guid = "40000000000000000000000000000005";
+        let unused_guid = "40000000000000000000000000000006";
+
+        fs::write(
+            root.join("ProjectSettings/EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  preloadedAssets:\n  - {{fileID: 11400000, guid: {existing_guid}, type: 2}}\n  - {{fileID: 0, guid: {unused_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Scenes/Main.unity"),
+            "%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Root\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Scenes/Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\n"),
+        )
+        .unwrap();
+        for (name, guid, body) in [
+            (
+                "ExistingSettings.asset",
+                existing_guid,
+                "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: ExistingSettings\n"
+                    .to_string(),
+            ),
+            (
+                "DiskAddedSettings.asset",
+                disk_guid,
+                "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: DiskAddedSettings\n"
+                    .to_string(),
+            ),
+            (
+                "CallbackSettings.asset",
+                callback_guid,
+                format!(
+                    "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: CallbackSettings\n  m_Table: {{fileID: 11400000, guid: {transitive_guid}, type: 2}}\n"
+                ),
+            ),
+            (
+                "TransitiveTable.asset",
+                transitive_guid,
+                "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: TransitiveTable\n"
+                    .to_string(),
+            ),
+            (
+                "UnusedControl.asset",
+                unused_guid,
+                "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: UnusedControl\n"
+                    .to_string(),
+            ),
+        ] {
+            fs::write(root.join("Assets/Settings").join(name), body).unwrap();
+            fs::write(
+                root.join("Assets/Settings").join(format!("{name}.meta")),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        }
+
+        let mut project = Project::open(&root).expect("open test project");
+
+        // Simulate a preprocess/InitializeOnLoad step adding an asset to ProjectSettings.asset on
+        // disk while another preprocess callback registers an in-memory preloaded asset without
+        // flushing ProjectSettings.asset.
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  preloadedAssets:\n  - {{fileID: 11400000, guid: {existing_guid}, type: 2}}\n  - {{fileID: 11400000, guid: {disk_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
+
+        let callback_refs = vec![
+            crate::build_callbacks::PreloadedAssetRef {
+                guid: callback_guid.to_string(),
+                file_id: 11400000,
+            },
+            // Duplicate of existing entry and invalid entries must be filtered out.
+            crate::build_callbacks::PreloadedAssetRef {
+                guid: existing_guid.to_ascii_uppercase(),
+                file_id: 11400000,
+            },
+            crate::build_callbacks::PreloadedAssetRef {
+                guid: unused_guid.to_string(),
+                file_id: 0,
+            },
+            crate::build_callbacks::PreloadedAssetRef {
+                guid: "not-a-guid".to_string(),
+                file_id: 11400000,
+            },
+        ];
+
+        // Control before merge: callback-only preloaded asset and its transitive dependency are not
+        // yet discovered or listed in PackManifest.preloaded_assets.
+        let db_before = project.asset_db();
+        let (_, _, index_before, _, _, _, _) =
+            discover_android_scenes_and_assets_with_reachable(&project, &db_before, &[]).unwrap();
+        assert!(!index_before.iter().any(|e| e.guid == callback_guid));
+        assert!(!index_before.iter().any(|e| e.guid == transitive_guid));
+
+        let merged = merge_android_post_preprocess_preloaded_assets(&mut project, &callback_refs);
+        assert_eq!(merged, 2);
+
+        let db_after = project.asset_db();
+        let (_, _, index_after, _, _, _, _) =
+            discover_android_scenes_and_assets_with_reachable(&project, &db_after, &[]).unwrap();
+        assert!(
+            index_after.iter().any(|e| e.guid == existing_guid),
+            "original preloaded asset must be staged"
+        );
+        assert!(
+            index_after.iter().any(|e| e.guid == disk_guid),
+            "disk-updated preloaded asset must be staged"
+        );
+        assert!(
+            index_after.iter().any(|e| e.guid == callback_guid),
+            "post-preprocess callback preloaded asset must be staged"
+        );
+        assert!(
+            index_after.iter().any(|e| e.guid == transitive_guid),
+            "transitive dependency of preloaded asset must be staged"
+        );
+        assert!(
+            !index_after.iter().any(|e| e.guid == unused_guid),
+            "unreferenced non-preloaded control asset must stay excluded"
+        );
+
+        let packed_preloaded = build_packed_preloaded_assets(&project.settings.preloaded_assets);
+        let packed_pairs: Vec<(&str, i64)> = packed_preloaded
+            .iter()
+            .map(|p| (p.guid.as_str(), p.file_id))
+            .collect();
+        assert_eq!(
+            packed_pairs,
+            vec![
+                (existing_guid, 11400000),
+                (disk_guid, 11400000),
+                (callback_guid, 11400000),
+            ],
+            "PackManifest.preloaded_assets must preserve order, deduplicate, and skip file_id==0"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
