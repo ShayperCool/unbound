@@ -10,7 +10,7 @@ fn scene(owner: &Prefetch) -> u64 {
     owner.begin_scene(owner.request_scene()).unwrap()
 }
 
-fn queue_doc(owner: &Prefetch, generation: u64, name: &str) {
+fn queue_doc(owner: &Prefetch, generation: u64, name: &str) -> bool {
     owner.enqueue(
         generation,
         HashSet::from([name.into()]),
@@ -20,7 +20,7 @@ fn queue_doc(owner: &Prefetch, generation: u64, name: &str) {
             local_file: PathBuf::from(name),
             follow_depth: 1,
         }],
-    );
+    )
 }
 
 fn put_texture(owner: &Prefetch, generation: u64, guid: &str, data: Vec<u8>) {
@@ -36,11 +36,31 @@ fn put_texture(owner: &Prefetch, generation: u64, guid: &str, data: Vec<u8>) {
 }
 
 #[test]
+fn delayed_scene_lookup_cannot_replace_a_new_scene_or_survive_clear() {
+    let owner = Prefetch::default();
+    let delayed = owner.load_scene_root(|| {
+        // A second request resolves and publishes while the first lookup is still in flight.
+        owner
+            .load_scene_root(|| Some(("scene.udoc".into(), vec![2])))
+            .unwrap();
+        Some(("scene.udoc".into(), vec![1]))
+    });
+    assert!(delayed.is_none());
+    assert_eq!(owner.take_doc("scene.udoc").unwrap(), [2]);
+    let cancelled = owner.load_scene_root(|| {
+        owner.clear(0);
+        Some(("old.udoc".into(), vec![3]))
+    });
+    assert!(cancelled.is_none());
+    assert!(owner.take_doc("old.udoc").is_none());
+}
+
+#[test]
 fn late_prefetch_results_are_discarded_after_scene_switch() {
     let owner = Prefetch::default();
     let old = scene(&owner);
     // Pause a worker after dequeue, then finish the same resources for the new scene first.
-    queue_doc(&owner, old, "shared.udoc");
+    assert!(queue_doc(&owner, old, "shared.udoc"));
     let in_flight = owner.next_task();
     let slow_root = owner.request_scene();
     let current = scene(&owner);
@@ -55,7 +75,7 @@ fn late_prefetch_results_are_discarded_after_scene_switch() {
     put_texture(&owner, late, "shared", vec![1]);
     owner.insert_doc(late, "old.udoc".into(), vec![1]);
     put_texture(&owner, late, "old", vec![1]);
-    queue_doc(&owner, late, "follow.udoc");
+    assert!(!queue_doc(&owner, late, "follow.udoc"));
     {
         let st = owner.state.lock().unwrap();
         assert_eq!(st.scene_generation, current);
@@ -74,12 +94,12 @@ fn rapid_scene_switches_enforce_cancellation_and_memory_limits() {
     let owner = Prefetch::default();
     let mut previous = scene(&owner);
     for _ in 0..4 {
-        queue_doc(&owner, previous, "old.udoc");
+        assert!(queue_doc(&owner, previous, "old.udoc"));
         owner.mark_texture_consumed("current");
         let current = scene(&owner);
         assert!(owner.cancelled(previous));
         assert!(!owner.cancelled(current));
-        queue_doc(&owner, current, "current.udoc");
+        assert!(queue_doc(&owner, current, "current.udoc"));
         // Fill each independent budget exactly, then exceed it by a byte.
         owner.insert_doc(
             current,

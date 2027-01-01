@@ -148,8 +148,20 @@ impl Prefetch {
         st.advance_generation()
     }
 
-    // Order scene requests before reading the root. A slow read may finish after a replacement
+    // Reserve before looking up the path. Both lookup and decoding can race a replacement
     // scene or a full clear. A failed read must not evict the current scene's cache.
+    fn load_scene_root(
+        &self,
+        lookup: impl FnOnce() -> Option<(String, Vec<u8>)>,
+    ) -> Option<(u64, Vec<[u8; 16]>)> {
+        let request = self.request_scene();
+        let (pack_path, decoded) = lookup()?;
+        let guids = unbound_scene::extract_uyb_guids(&decoded).unwrap_or_default();
+        let generation = self.begin_scene(request)?;
+        self.insert_doc(generation, pack_path, decoded);
+        Some((generation, guids))
+    }
+
     fn request_scene(&self) -> u64 {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.scene_request = st.scene_request.wrapping_add(1);
@@ -233,13 +245,18 @@ impl Prefetch {
         freed
     }
 
-    fn enqueue(&self, generation: u64, paths: HashSet<String>, tasks: Vec<AndroidPrefetchTask>) {
+    fn enqueue(
+        &self,
+        generation: u64,
+        paths: HashSet<String>,
+        tasks: Vec<AndroidPrefetchTask>,
+    ) -> bool {
         let Ok(mut st) = self.state.lock() else {
-            return;
+            return false;
         };
         // A scene switch can race both root discovery and follow-up work after a decode.
         if generation <= st.cleared_through {
-            return;
+            return false;
         }
         debug_assert!(tasks.iter().all(|task| task.generation() == generation));
         if !paths.is_empty() {
@@ -247,6 +264,7 @@ impl Prefetch {
         }
         enqueue_android_prefetch_into_queue(&mut st.queue, tasks);
         self.ready.notify_all();
+        true
     }
 
     fn submit(
@@ -254,9 +272,9 @@ impl Prefetch {
         generation: u64,
         paths: HashSet<String>,
         tasks: Vec<AndroidPrefetchTask>,
-    ) {
+    ) -> bool {
         if tasks.is_empty() {
-            return;
+            return !self.cancelled(generation);
         }
         self.workers.get_or_init(|| {
             let count = std::thread::available_parallelism()
@@ -269,7 +287,7 @@ impl Prefetch {
                     .spawn(move || self.worker_loop());
             }
         });
-        self.enqueue(generation, paths, tasks);
+        self.enqueue(generation, paths, tasks)
     }
 
     fn next_task(&self) -> AndroidPrefetchTask {
@@ -589,25 +607,21 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
         pack_atlases: bool,
     }
     let req: Request = serde_json::from_str(req_str)?;
-    let Some((pack_path, local_file)) = resolve_document_candidate(&req.key) else {
-        return Ok(r#"{"generation":0,"guids":[],"warmPrefabs":[]}"#.to_string());
+    const SKIPPED: &str = r#"{"generation":0,"guids":[],"warmPrefabs":[]}"#;
+    let Some((generation, raw_guids)) = prefetch().load_scene_root(|| {
+        let (pack_path, local_file) = resolve_document_candidate(&req.key)?;
+        if !local_file
+            .extension()?
+            .to_str()?
+            .eq_ignore_ascii_case("udoc")
+        {
+            return None;
+        }
+        let decoded = read_udoc_raw_bytes(&pack_path, &local_file)?.ok()?;
+        Some((pack_path, decoded))
+    }) else {
+        return Ok(SKIPPED.to_owned());
     };
-    let is_udoc = local_file
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("udoc"));
-    if !is_udoc {
-        return Ok(r#"{"generation":0,"guids":[],"warmPrefabs":[]}"#.to_string());
-    }
-    let request = prefetch().request_scene();
-    let Some(Ok(root_decoded)) = read_udoc_raw_bytes(&pack_path, &local_file) else {
-        return Ok(r#"{"generation":0,"guids":[],"warmPrefabs":[]}"#.to_string());
-    };
-    let raw_guids = unbound_scene::extract_uyb_guids(&root_decoded).unwrap_or_default();
-    let Some(generation) = prefetch().begin_scene(request) else {
-        return Ok(r#"{"generation":0,"guids":[],"warmPrefabs":[]}"#.to_string());
-    };
-    prefetch().insert_doc(generation, pack_path, root_decoded);
 
     let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
@@ -695,7 +709,9 @@ pub(super) fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<Str
     all_tasks.extend(umesh_tasks);
     all_tasks.extend(audio_tasks);
     all_tasks.extend(tex_tasks);
-    prefetch().submit(generation, seen_doc_paths, all_tasks);
+    if !prefetch().submit(generation, seen_doc_paths, all_tasks) {
+        return Ok(SKIPPED.to_owned());
+    }
 
     Ok(serde_json::json!({
         "generation": generation,
@@ -778,10 +794,9 @@ pub(super) fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<St
     all_tasks.extend(umesh_tasks);
     all_tasks.extend(audio_tasks);
     all_tasks.extend(tex_tasks);
-    if all_tasks.is_empty() {
+    if all_tasks.is_empty() || !prefetch().submit(generation, seen_doc_paths, all_tasks) {
         return Ok(r#"{"generation":0}"#.to_string());
     }
-    prefetch().submit(generation, seen_doc_paths, all_tasks);
     Ok(serde_json::json!({ "generation": generation }).to_string())
 }
 

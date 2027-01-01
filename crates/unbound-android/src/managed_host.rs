@@ -1283,7 +1283,6 @@ fn yaml_first_file_id(local_file: &std::path::Path) -> i64 {
 }
 
 pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManifest) {
-    let _ = prefetch().clear(0);
     if let Some(cache) = TRACED_SPRITE_TEXELS.get() {
         *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -1294,6 +1293,9 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
     }
     refresh_udoc_pack(&data_dir);
     if let Ok(mut table) = extracted_assets().lock() {
+        // Invalidate lookups against the old table while replacement excludes new lookups.
+        // Follow-up discovery takes these locks in the same order (assets, then prefetch).
+        prefetch().clear(0);
         table.data_dir = data_dir.clone();
         table.unity_to_local.clear();
         table.pack_path_by_local.clear();
