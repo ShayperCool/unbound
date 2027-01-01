@@ -402,24 +402,30 @@ namespace UnityEngine.Tests
             Assert.IsType<Material>(later.asset);
         }
 
-        [Fact]
-        public void MultiBatchAllAssetsRetainsOrderAndYieldsBetweenGroups()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void MultiBatchLoadsRetainOrderAndYieldBetweenGroups(bool subAssets)
         {
-            for (int i = 43; i < 142; i++) m_Bundle.m_Container.Add(($"assets/{i}.mat", 0, 0, i));
+            for (int i = 43; i < 142; i++) m_Bundle.m_Container.Add(($"assets/{i}/stone.mat", 0, 0, i));
+            var reads = new List<(int, int)>();
             Native.DocumentLoaderOverride = key =>
             {
                 var docs = new List<YDocument>();
                 foreach (string id in key.Split('#')[1].Split(',')) docs.Add(Document(long.Parse(id)));
-                Interlocked.Increment(ref m_Reads);
+                reads.Add((docs.Count, Environment.CurrentManagedThreadId));
                 return docs;
             };
-            var op = m_Bundle.LoadAllAssetsAsync<Material>();
+            var op = subAssets ? m_Bundle.LoadAssetWithSubAssetsAsync<Material>("stone")
+                : m_Bundle.LoadAllAssetsAsync<Material>();
             Assert.True(SpinWait.SpinUntil(() => { Frame(); return BundleFiles.TryGetLoaded("bundle:" + File, 42, out _); }, 10000));
             Assert.False(op.isDone);
             Pump(op);
-            Assert.Equal(2, m_Reads);
+            Assert.Equal(2, reads.Count);
+            Assert.Equal((64, 36), (reads[0].Item1, reads[1].Item1));
+            Assert.All(reads, read => Assert.NotEqual(m_Main, read.Item2));
             Assert.Equal(100, op.allAssets.Length);
-            Assert.Equal(m_Bundle.LoadAllAssets(), op.allAssets);
+            Assert.Equal(subAssets ? m_Bundle.LoadAssetWithSubAssets("stone") : m_Bundle.LoadAllAssets(), op.allAssets);
         }
     }
 }

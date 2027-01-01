@@ -988,14 +988,18 @@ namespace UnityEngine
         {
             CheckName(name);
             ThrowIfUnloaded();
-            var matches = Lookup(name);
+            return CollectSubAssets(Lookup(name), type, preload: true);
+        }
+
+        Object[] CollectSubAssets(NameMatches matches, Type type, bool preload)
+        {
             if (matches.Count == 0) return Array.Empty<Object>();
             var result = new List<Object>();
             HashSet<Object> seen = null;
             for (int index = 0; index < matches.Count; index++)
             {
                 var entry = matches[index];
-                PreloadSubset(entry);
+                if (preload) PreloadSubset(entry);
                 var main = Resolve(entry.Asset);
                 AddUnique(result, ref seen, Typed(main, type));
                 // When a texture asset only records the Texture2D in m_Container and places its

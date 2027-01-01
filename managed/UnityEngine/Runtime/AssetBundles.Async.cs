@@ -81,19 +81,21 @@ namespace UnityEngine
                     && Typed(existing, m_Type) != null) return false;
                 m_Ids ??= new();
                 (m_Seen ??= new()).Clear();
-                if (m_Kind == RequestKind.All)
+                if (m_Kind == RequestKind.Single)
+                    m_Owner.CollectSubset(m_Matches[m_Next], m_Ids, m_Seen);
+                else
                 {
                     int end = Math.Min(count, m_Next + RootsPerBatch);
                     while (m_Next < end)
                     {
-                        long id = m_Owner.m_Container[m_Next++].Asset;
-                        if (id != 0 && m_Seen.Add(id)) m_Ids.Add(id);
+                        if (m_Kind == RequestKind.SubAssets)
+                            m_Owner.CollectSubset(m_Matches[m_Next++], m_Ids, m_Seen);
+                        else
+                        {
+                            long id = m_Owner.m_Container[m_Next++].Asset;
+                            if (id != 0 && m_Seen.Add(id)) m_Ids.Add(id);
+                        }
                     }
-                }
-                else
-                {
-                    int end = m_Kind == RequestKind.Single ? m_Next + 1 : count;
-                    for (int i = m_Next; i < end; i++) m_Owner.CollectSubset(m_Matches[i], m_Ids, m_Seen);
                 }
                 (m_Key, m_ReloadKey) = BundleFiles.PrepareKeys(guid, m_Ids);
                 return m_Key != null || m_ReloadKey != null;
@@ -141,7 +143,8 @@ namespace UnityEngine
                 if (m_Ids != null) BundleFiles.LoadSubset(m_Owner.AssetGuid, m_Ids, m_Documents, m_Reload);
                 Release();
                 if (Cancelled || state.Generation?.Retired == true) return true;
-                if (m_Kind == RequestKind.All && m_Owner.m_AssetFile != null && m_Next < m_Owner.m_Container.Count)
+                if (m_Kind != RequestKind.Single && m_Owner.m_AssetFile != null
+                    && m_Next < (m_Kind == RequestKind.All ? m_Owner.m_Container.Count : m_Matches.Count))
                     return false;
                 Object[] values;
                 if (m_Kind == RequestKind.Single)
@@ -153,7 +156,7 @@ namespace UnityEngine
                     values = value == null ? Array.Empty<Object>() : new[] { value };
                 }
                 else values = m_Kind == RequestKind.All ? m_Owner.CollectAll(m_Type)
-                    : m_Owner.LoadAssetWithSubAssets(m_Name, m_Type);
+                    : m_Owner.CollectSubAssets(m_Matches, m_Type, preload: false);
                 if (state.Generation?.Retired != true)
                 {
                     var result = (AssetBundleRequestState)state;
