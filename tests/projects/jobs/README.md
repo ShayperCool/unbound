@@ -27,6 +27,13 @@ JSON file and `compare.py` lists the differences:
   com.unity.logging (a file sink; the Editor console sink, whose entries skip Application's log
   callbacks).
 
+Unity 6000.0 [parallel jobs](https://docs.unity3d.com/6000.0/Documentation/Manual/job-system-parallel-for-jobs.html)
+and [IJobParallelFor](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Unity.Jobs.IJobParallelFor.html)
+specify one call per index with no ordering guarantee. The batch-size extremes in
+`jobs.parallelfor` are observations on 6000.0.71f1. The size-one control and the
+oversized batches all visit indices 0 through 3 once. Scheduling zero iterations
+leaves the counts unchanged.
+
 Unbound has no Burst compiler, so it runs Burst code as an Editor started with
 `UNITY_BURST_DISABLE_COMPILATION=1` does; the reference is recorded the same way. Record it
 (`Reference/` keeps the recording of the release in its file name):

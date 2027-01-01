@@ -1185,8 +1185,8 @@ namespace Unbound.Runtime.Jobs
                     arrayLength = array.Count;
                 }
                 total = Math.Max(0, arrayLength);
-                batchSize = Math.Max(1, batchSize);
-                int batches = (total + batchSize - 1) / batchSize;
+                batchSize = Math.Clamp(batchSize, 1, Math.Max(1, total));
+                int batches = (int)(((long)total + batchSize - 1) / batchSize);
                 n = mode == ScheduleMode.Parallel ? Math.Max(1, Math.Min(batches, MaximumWorkers + 1)) : 1;
                 record.Participants = n;
                 ranges = RentRanges(n);
@@ -1195,10 +1195,10 @@ namespace Unbound.Runtime.Jobs
                 // Contiguous batches per participant; a finished participant steals from the others.
                 for (int j = 0; j < n; j++)
                 {
-                    int firstBatch = (int)((long)batches * j / n);
-                    int endBatch = (int)((long)batches * (j + 1) / n);
-                    int begin = Math.Min(total, firstBatch * batchSize);
-                    int end = Math.Min(total, endBatch * batchSize);
+                    long firstBatch = (long)batches * j / n;
+                    long endBatch = (long)batches * (j + 1) / n;
+                    int begin = (int)Math.Min(total, firstBatch * batchSize);
+                    int end = (int)Math.Min(total, endBatch * batchSize);
                     startEnd[2 * j] = begin;
                     startEnd[2 * j + 1] = end;
                     cursors[j] = begin;
@@ -1223,12 +1223,20 @@ namespace Unbound.Runtime.Jobs
             {
                 int j = (jobIndex + k) % n;
                 int end = startEnd[2 * j + 1];
-                if (Volatile.Read(ref cursors[j]) >= end) continue;
-                int begin = Interlocked.Add(ref cursors[j], batch) - batch;
-                if (begin >= end) continue;
-                beginIndex = begin;
-                endIndex = Math.Min(begin + batch, end);
-                return true;
+                // Advance only to the end, even when several participants race for the last batch.
+                int begin = Volatile.Read(ref cursors[j]);
+                while (begin < end)
+                {
+                    int next = (int)Math.Min((long)begin + batch, end);
+                    int observed = Interlocked.CompareExchange(ref cursors[j], next, begin);
+                    if (observed == begin)
+                    {
+                        beginIndex = begin;
+                        endIndex = next;
+                        return true;
+                    }
+                    begin = observed;
+                }
             }
             beginIndex = endIndex = 0;
             return false;

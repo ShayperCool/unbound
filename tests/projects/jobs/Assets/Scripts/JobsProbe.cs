@@ -253,6 +253,18 @@ public static class JobsProbe
         for (int i = 0; i < hits.Length; i++) if (hits[i] == 1) once++;
         ProbeLog.Value("coverage.exactlyOnce", once);
         hits.Dispose();
+
+        // Count each index separately so skipped work and duplicate claims cannot cancel out.
+        var counts = new NativeArray<int>(4, Allocator.TempJob);
+        foreach (int batch in new[] { 1, counts.Length, counts.Length + 100, int.MaxValue - 1, int.MaxValue, 0, -1 })
+        {
+            for (int i = 0; i < counts.Length; i++) counts[i] = 0;
+            new CoverageParallel { Hits = counts }.Schedule(counts.Length, batch).Complete();
+            ProbeLog.Value("coverage.batch." + batch, string.Join(",", counts.ToArray()));
+        }
+        new CoverageParallel { Hits = counts }.Schedule(0, int.MaxValue).Complete();
+        ProbeLog.Value("coverage.afterEmpty", string.Join(",", counts.ToArray()));
+        counts.Dispose();
     }
 
     static void Dependencies()

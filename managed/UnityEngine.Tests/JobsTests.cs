@@ -32,6 +32,68 @@ namespace UnityEngine.Tests
             public void Execute(int index) => Data[index] = index * index;
         }
 
+        struct CountIndices : IJobParallelFor, IJobFor, IJobParallelForTransform
+        {
+            public NativeArray<int> Counts;
+            public unsafe void Execute(int index) =>
+                Interlocked.Increment(ref UnsafeUtility.ArrayElementAsRef<int>(Counts.GetUnsafePtr(), index));
+            public void Execute(int index, TransformAccess transform) => Execute(index);
+        }
+
+        [Theory]
+        [InlineData(int.MaxValue)]
+        [InlineData(int.MaxValue - 1)]
+        [InlineData(104)]
+        [InlineData(4)]
+        [InlineData(1)]
+        [InlineData(0)]
+        [InlineData(-1)]
+        public void ParallelBatchSizesVisitEveryIndexOnce(int batch)
+        {
+            using var counts = new NativeArray<int>(4, Allocator.TempJob);
+            var job = new CountIndices { Counts = counts };
+            job.Schedule(4, batch).Complete();
+            Assert.Equal(new[] { 1, 1, 1, 1 }, counts.ToArray());
+            job.ScheduleParallel(4, batch, default).Complete();
+            Assert.Equal(new[] { 2, 2, 2, 2 }, counts.ToArray());
+            job.Schedule(0, batch).Complete();
+            // Invalid negative lengths deliberately stay empty (see COMPATIBILITY_GAPS).
+            job.Schedule(-1, batch).Complete();
+            Assert.Equal(new[] { 2, 2, 2, 2 }, counts.ToArray());
+
+            var objects = new[] { new GameObject(), new GameObject(), new GameObject(), new GameObject() };
+            try
+            {
+                using var transforms = new TransformAccessArray(Array.ConvertAll(objects, go => go.transform));
+                job.ScheduleReadOnly(transforms, batch).Complete();
+                Assert.Equal(new[] { 3, 3, 3, 3 }, counts.ToArray());
+            }
+            finally { foreach (var go in objects) Object.DestroyImmediate(go); }
+        }
+
+        struct NoOpParallel : IJobParallelFor
+        {
+            public void Execute(int index) { }
+        }
+
+        [Fact]
+        public unsafe void ParallelRangesCoverIntMaxWithoutWrappingTheLastClaim()
+        {
+            // Inspect the two claims directly without allocating or iterating a multi-GB array.
+            const int batch = 1 << 30;
+            var handle = new NoOpParallel().Schedule(int.MaxValue, batch);
+            try
+            {
+                ref var ranges = ref *Unbound.Runtime.Jobs.JobSystem.RecordOf(handle).Ranges;
+                Assert.True(JobsUtility.GetWorkStealingRange(ref ranges, 0, out int start, out int end));
+                Assert.Equal((0, batch), (start, end));
+                Assert.True(JobsUtility.GetWorkStealingRange(ref ranges, 0, out start, out end));
+                Assert.Equal((batch, int.MaxValue), (start, end));
+                Assert.False(JobsUtility.GetWorkStealingRange(ref ranges, 0, out _, out _));
+            }
+            finally { handle.Complete(); }
+        }
+
         struct AddJob : IJob
         {
             public NativeArray<int> Data;

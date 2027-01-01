@@ -23,7 +23,15 @@
     "batch0.sum": 332834500,
     "run10.[9]": 82,
     "emptyCompleted": true,
-    "coverage.exactlyOnce": 5000
+    "coverage.exactlyOnce": 5000,
+    "coverage.batch.1": "1,1,1,1",
+    "coverage.batch.4": "1,1,1,1",
+    "coverage.batch.104": "1,1,1,1",
+    "coverage.batch.2147483646": "1,1,1,1",
+    "coverage.batch.2147483647": "1,1,1,1",
+    "coverage.batch.0": "1,1,1,1",
+    "coverage.batch.-1": "1,1,1,1",
+    "coverage.afterEmpty": "1,1,1,1"
   },
   "jobs.dependencies": {
     "chain": 14,
