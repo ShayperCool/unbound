@@ -61,6 +61,34 @@ use routing::*;
 use source::*;
 use voice_dsp::*;
 
+const INITIAL_SOURCE_CAPACITY: usize = 64;
+
+/// Empty replacements built together on the control thread. Each render pass
+/// rebuilds both scratch lists from the table, so only the sources need moving.
+pub(crate) struct SourceStorage {
+    sources: HashMap<u64, Source>,
+    voice_priority: Vec<(u64, i32, f32)>,
+    render_active_sources: Vec<u64>,
+}
+
+impl SourceStorage {
+    pub(crate) fn capacity(&self) -> usize {
+        self.voice_priority.capacity()
+    }
+
+    pub(crate) fn new(minimum: usize) -> Self {
+        // Match the table's actual capacity so a shorter scratch list can never
+        // force an early rehash of all live sources.
+        let sources = HashMap::with_capacity(minimum);
+        let capacity = sources.capacity();
+        Self {
+            sources,
+            voice_priority: Vec::with_capacity(capacity),
+            render_active_sources: Vec::with_capacity(capacity),
+        }
+    }
+}
+
 /// Frames rendered at a time (scheduling stays sample accurate inside a block).
 pub const BLOCK: usize = 256;
 /// Frames of output kept for `GetOutputData`/`GetSpectrumData` (16384 covers the largest
@@ -288,7 +316,7 @@ pub struct Mixer {
     frames: u64,
     clip_store: Arc<RwLock<ClipStore>>,
     sources: HashMap<u64, Source>,
-    /// Capacity grows only when a source is registered on the control thread.
+    /// One priority tuple per playing source, rebuilt each pass.
     voice_priority: Vec<(u64, i32, f32)>,
     /// Pre-allocated list of non-idle source handles collected during pass 1 of
     /// `render_sources_range` so pass 2 skips settled idle sources in exact visitation order.
@@ -412,6 +440,7 @@ impl Mixer {
     }
 
     pub fn new(config: MixerConfig) -> Self {
+        let storage = SourceStorage::new(INITIAL_SOURCE_CAPACITY);
         let clip_store = Arc::new(RwLock::new(ClipStore::default()));
         // Eagerly initialize platform RwLock and callback TLS on the control thread so the first
         // RT render performs zero allocations.
@@ -428,9 +457,9 @@ impl Mixer {
             retire_queue: None,
             frames: 0,
             clip_store,
-            sources: HashMap::with_capacity(64),
-            voice_priority: Vec::with_capacity(64),
-            render_active_sources: Vec::with_capacity(64),
+            sources: storage.sources,
+            voice_priority: storage.voice_priority,
+            render_active_sources: storage.render_active_sources,
             completed_stream_tokens: Vec::with_capacity(64),
             tracked_stream_tokens: 0,
             groups: HashMap::with_capacity(32),

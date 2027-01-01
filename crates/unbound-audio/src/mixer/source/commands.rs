@@ -90,7 +90,7 @@ impl Mixer {
             );
             return false;
         }
-        self.prepare_source(handle);
+        self.ensure_source_capacity(handle);
         let now = self.frames;
         let rate = self.config.sample_rate;
         let output_rules = self.output_rules;

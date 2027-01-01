@@ -19,7 +19,7 @@ impl Mixer {
         mut prepared_buffers: Option<Box<PreparedSourceResources>>,
         retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
     ) {
-        self.prepare_source(handle);
+        self.ensure_source_capacity(handle);
         let active_def = spatialize
             .then(|| self.plugins.active_spatializer())
             .flatten();
@@ -78,11 +78,13 @@ impl Mixer {
         &mut self,
         handle: u64,
     ) -> Option<&mut PluginInstance> {
-        self.prepare_source(handle);
+        self.ensure_source_capacity(handle);
         let has_flag = self
             .sources
-            .get(&handle)
-            .is_some_and(|s| s.params.has(source_flags::SPATIALIZE));
+            .entry(handle)
+            .or_default()
+            .params
+            .has(source_flags::SPATIALIZE);
         if !has_flag {
             return None;
         }
@@ -121,7 +123,7 @@ impl Mixer {
         if index < 0 || (index as u32) >= def.num_parameters {
             return false;
         }
-        self.prepare_source(handle);
+        self.ensure_source_capacity(handle);
         let source = self.sources.entry(handle).or_default();
         if source.ambisonic_params.len() < def.num_parameters as usize {
             source
@@ -152,7 +154,7 @@ impl Mixer {
         create_if_missing: bool,
     ) -> Option<SharedRing> {
         if create_if_missing {
-            self.prepare_source(handle);
+            self.ensure_source_capacity(handle);
             let source = self.sources.entry(handle).or_default();
             if source.output.is_none() {
                 source.output = Some(ring);
@@ -415,13 +417,38 @@ impl Mixer {
         }
     }
 
-    pub(in crate::mixer) fn prepare_source(&mut self, handle: u64) {
-        self.sources.entry(handle).or_default();
-        let target_len = self.sources.len();
-        self.voice_priority
-            .reserve(target_len.saturating_sub(self.voice_priority.len()));
-        self.render_active_sources
-            .reserve(target_len.saturating_sub(self.render_active_sources.len()));
+    pub(crate) fn source_capacity(&self) -> usize {
+        self.sources
+            .capacity()
+            .min(self.voice_priority.capacity())
+            .min(self.render_active_sources.capacity())
+    }
+
+    pub(crate) fn required_source_growth(&self, handle: u64) -> Option<usize> {
+        (self.sources.len() >= self.source_capacity() && !self.sources.contains_key(&handle))
+            .then_some(self.sources.len() + 1)
+    }
+
+    pub(crate) fn install_source_storage(&mut self, mut storage: SourceStorage) -> SourceStorage {
+        debug_assert!(storage.voice_priority.capacity() > self.sources.len());
+        storage.sources.extend(self.sources.drain());
+        std::mem::swap(&mut self.sources, &mut storage.sources);
+        std::mem::swap(&mut self.voice_priority, &mut storage.voice_priority);
+        std::mem::swap(
+            &mut self.render_active_sources,
+            &mut storage.render_active_sources,
+        );
+        storage
+    }
+
+    pub(in crate::mixer) fn ensure_source_capacity(&mut self, handle: u64) {
+        // Direct/offline mixer clients have no command queue. The device drain
+        // checks the same three capacities before consuming a creating command.
+        if !self.rt_nonblocking
+            && let Some(required) = self.required_source_growth(handle)
+        {
+            self.install_source_storage(SourceStorage::new(required));
+        }
     }
 
     pub fn release_source(&mut self, handle: u64) {

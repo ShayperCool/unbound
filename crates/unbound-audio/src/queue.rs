@@ -137,6 +137,7 @@ pub(crate) enum AudioCommand {
 #[allow(clippy::large_enum_variant, dead_code)]
 pub(crate) enum RetiredPayload {
     Source(Source),
+    SourceStorage(crate::mixer::SourceStorage),
     Params(SourceParams),
     Filters(Result<Vec<AudioFilterDescriptor>, String>),
     Ring(SharedRing),
@@ -376,10 +377,25 @@ impl<T> LockFreeQueue<T> {
     /// # Safety
     /// Must only be called by one consumer thread at a time (e.g. while holding the render lock).
     pub(crate) unsafe fn try_pop(&self) -> Pop<T> {
+        unsafe { self.try_pop_if(|_| true) }
+    }
+
+    /// Like `try_pop`, but leave the front item in place and return `Empty` if
+    /// the consumer cannot process it yet. No subsequent item can pass it.
+    ///
+    /// # Safety
+    /// As for `try_pop`. The predicate must not consume this queue recursively:
+    /// the front value is borrowed for the duration of `ready`.
+    pub(crate) unsafe fn try_pop_if(&self, ready: impl FnOnce(&T) -> bool) -> Pop<T> {
         unsafe {
             let tail = *self.tail.get();
             let next = (*tail).next.load(Ordering::Acquire);
             if !next.is_null() {
+                // The acquire above observes the producer's initialized value.
+                // Only this consumer may move it or recycle its node.
+                if !ready((*(*next).value.get()).assume_init_ref()) {
+                    return Pop::Empty;
+                }
                 *self.tail.get() = next;
                 let value = (*next).value.get().read().assume_init();
                 self.pending.fetch_sub(1, Ordering::Release);

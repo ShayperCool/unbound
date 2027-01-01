@@ -233,6 +233,11 @@ struct ConfigSnapshot {
     speaker_mode: AtomicI32,
     real_voices: AtomicU32,
     playing_sources: AtomicUsize,
+    /// Fallback for re-entrant commands and direct, unpublished mixer sources.
+    requested_source_capacity: AtomicUsize,
+    /// Single handoff slot. Source is Send but not Sync. Only take this lock for
+    /// growth, never while allocating or moving the actual sources.
+    prepared_sources: Mutex<Option<mixer::SourceStorage>>,
     has_multichannel_clips: AtomicBool,
     has_active_ambisonic: AtomicBool,
     config_epoch: AtomicU64,
@@ -247,6 +252,8 @@ impl Default for ConfigSnapshot {
             speaker_mode: AtomicI32::new(cfg.speaker_mode),
             real_voices: AtomicU32::new(cfg.real_voices as u32),
             playing_sources: AtomicUsize::new(0),
+            requested_source_capacity: AtomicUsize::new(0),
+            prepared_sources: Mutex::new(None),
             has_multichannel_clips: AtomicBool::new(false),
             has_active_ambisonic: AtomicBool::new(false),
             config_epoch: AtomicU64::new(1),
@@ -404,6 +411,9 @@ impl PluginMetadataCache {
 /// invoking any managed callback.
 struct PublishedState {
     sources: HashMap<u64, PublishedSource>,
+    source_capacity: usize,
+    /// A removed bucket may remain a tombstone until the table is rebuilt.
+    source_removals: usize,
     source_rings: HashMap<u64, SharedRing>,
     completed_stream_tokens: Vec<(u64, i32)>,
     known_listener_filters: Vec<(u64, i32, f32)>,
@@ -411,10 +421,14 @@ struct PublishedState {
     known_zone: Option<(u64, bool, u64)>,
 }
 
-impl Default for PublishedState {
-    fn default() -> Self {
+impl PublishedState {
+    fn new(source_capacity: usize) -> Self {
         Self {
-            sources: HashMap::with_capacity(64),
+            // Leave room for a quantum of re-entrant source registrations while
+            // the next control update prepares the mixer's larger table.
+            sources: HashMap::with_capacity(source_capacity + RT_DRAIN_IN_FLIGHT_CAP),
+            source_capacity,
+            source_removals: 0,
             source_rings: HashMap::with_capacity(16),
             completed_stream_tokens: Vec::with_capacity(64),
             known_listener_filters: Vec::new(),
@@ -422,6 +436,106 @@ impl Default for PublishedState {
             known_zone: None,
         }
     }
+}
+
+impl Engine {
+    /// Reserve before queuing a possible insertion. The publication guard orders
+    /// producers, but callbacks also read it, so build and free tables outside it.
+    fn source_writer(
+        &self,
+        handle: Option<u64>,
+    ) -> std::sync::RwLockWriteGuard<'_, PublishedState> {
+        let config = &self.config_snapshot;
+        loop {
+            let state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            let n = state.sources.len();
+            let requested = config.requested_source_capacity.load(Ordering::Acquire);
+            let remaining = state.source_capacity.saturating_sub(state.source_removals);
+            if requested == 0
+                && (n < remaining
+                    || (n == remaining && handle.is_none_or(|h| state.sources.contains_key(&h))))
+            {
+                return state;
+            }
+            // Even a release followed by the same handle can need fresh space.
+            // Keep headroom for churn rather than rebuilding after every removal.
+            let minimum = (n + 1 + n / 2).max(requested).max(state.source_capacity);
+            if in_audio_callback() {
+                config
+                    .requested_source_capacity
+                    .fetch_max(minimum, Ordering::Release);
+                return state;
+            }
+            let published_capacity = state.sources.capacity();
+            drop(state);
+
+            let storage = mixer::SourceStorage::new(minimum);
+            let capacity = storage.capacity();
+            let mut entries = (published_capacity < capacity + RT_DRAIN_IN_FLIGHT_CAP)
+                .then(|| HashMap::with_capacity(capacity + RT_DRAIN_IN_FLIGHT_CAP));
+
+            // A concurrent producer may already have handed off a larger table.
+            // Recheck the bound before the swap, then retry with a fresh guard.
+            let mut state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            if state.source_capacity > capacity || state.sources.len() > capacity {
+                continue;
+            }
+            if let Some(ref mut entries) = entries {
+                entries.extend(state.sources.drain());
+                std::mem::swap(entries, &mut state.sources);
+            }
+            let mut slot = config
+                .prepared_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let old = slot.replace(storage);
+            state.source_capacity = capacity;
+            state.source_removals = 0;
+            if config.requested_source_capacity.load(Ordering::Acquire) <= capacity {
+                config.requested_source_capacity.store(0, Ordering::Release);
+            }
+            drop(slot);
+            drop(state);
+            drop(old);
+        }
+    }
+}
+
+/// Check the actual mixer before popping a command that might insert. Published
+/// handles are a forecast: direct mixer clients, re-entrant commands and deleted
+/// hash buckets can all change the available room. On contention or a shortfall
+/// keep the command at the head and continue rendering the current voices.
+fn source_command_ready(
+    cmd: &AudioCommand,
+    mixer: &mut Mixer,
+    config: &ConfigSnapshot,
+    retire: &LockFreeQueue<RetiredPayload>,
+) -> bool {
+    let handle = match cmd {
+        AudioCommand::UpdateSource { handle, .. }
+        | AudioCommand::SourceCommand { handle, .. }
+        | AudioCommand::SourceSetSpatialize { handle, .. } => *handle,
+        _ => return true,
+    };
+    let Some(required) = mixer.required_source_growth(handle) else {
+        return true;
+    };
+    let mut slot = match config.prepared_sources.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let Some(storage) = slot.take_if(|storage| storage.capacity() >= required) else {
+        config
+            .requested_source_capacity
+            .fetch_max(required, Ordering::Release);
+        return false;
+    };
+    drop(slot);
+    retire.push(RetiredPayload::SourceStorage(
+        mixer.install_source_storage(storage),
+    ));
+    true
 }
 
 /// Preallocated per-quantum scratch capacities for RT command draining. The RT audio callback
@@ -563,7 +677,13 @@ fn drain_commands_locked(
             break;
         }
         // SAFETY: Caller holds `Engine::mixer`, guaranteeing single-consumer access to `queue`.
-        match unsafe { queue.try_pop() } {
+        let next = unsafe {
+            queue.try_pop_if(|cmd| {
+                retire
+                    .is_none_or(|retire| source_command_ready(cmd, mixer, config_snapshot, retire))
+            })
+        };
+        match next {
             Pop::Data(cmd) => {
                 drained_any = true;
                 inconsistent_spins = 0;
@@ -1109,10 +1229,12 @@ impl Engine {
             num_virtual_voices: settings.virtual_voices,
         };
         let plugin_meta = RwLock::new(PluginMetadataCache::from_registry(&mixer.plugins));
-        let published = Arc::new(RwLock::new(PublishedState::default()));
+        let published = Arc::new(RwLock::new(PublishedState::new(mixer.source_capacity())));
+        let config_snapshot = Arc::new(ConfigSnapshot::default());
         let control_scratch = Mutex::new(DrainScratch::new());
         // Eagerly initialize platform locks on the control thread so RT/hot paths allocate nothing.
         drop(published.read());
+        drop(config_snapshot.prepared_sources.lock());
         drop(control_scratch.lock());
         let retire_queue = Arc::new(LockFreeQueue::with_prealloc(1024));
         let mut mixer = mixer;
@@ -1130,7 +1252,7 @@ impl Engine {
             published,
             has_completed_stream_tokens: Arc::new(AtomicBool::new(false)),
             plugin_meta,
-            config_snapshot: Arc::new(ConfigSnapshot::default()),
+            config_snapshot,
             callback: Arc::new(AtomicCallback::default()),
             clock: Arc::new(Clock::default()),
             device: Mutex::new(None),
@@ -2071,7 +2193,7 @@ impl Engine {
         }
         let mut unused_ring_to_drop: Option<SharedRing> = None;
         {
-            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            let mut pub_state = self.source_writer(Some(handle));
             let entry = pub_state.sources.entry(handle).or_default();
             entry.in_flight += 1;
             entry.clip = params.clip;
@@ -2436,7 +2558,7 @@ impl Engine {
                     }
                 }
             }
-            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            let mut pub_state = self.source_writer(Some(handle));
             // Re-verify `clip` / 2D status did not change between `ClipStore` read and `published.write()`.
             let current_clip = pub_state
                 .sources
@@ -2629,6 +2751,7 @@ impl Engine {
             entry.active_multichannel_one_shot = false;
             entry.input_rejected = false;
             // Push while holding `published.write()` so PublishedState order == cmd_queue FIFO order.
+            pub_state.source_removals = pub_state.source_removals.saturating_add(1);
             self.cmd_queue.push(AudioCommand::ReleaseSource { handle });
             old_known
         };
@@ -2852,7 +2975,7 @@ impl Engine {
             }
         }
         {
-            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            let mut pub_state = self.source_writer(Some(handle));
             let entry = pub_state.sources.entry(handle).or_default();
             if spatialize {
                 entry.flags |= source_flags::SPATIALIZE;
@@ -3192,8 +3315,16 @@ impl Engine {
             );
             return status;
         }
-        if next_known_listener_filters.is_some() || next_known_zone.is_some() {
-            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+        if next_known_listener_filters.is_some()
+            || next_known_zone.is_some()
+            || (!on_callback
+                && self
+                    .config_snapshot
+                    .requested_source_capacity
+                    .load(Ordering::Acquire)
+                    != 0)
+        {
+            let mut pub_state = self.source_writer(None);
             if let Some(known) = next_known_listener_filters {
                 pub_state.known_listener_filters = known;
                 pub_state.listener_filters_epoch = config_epoch;

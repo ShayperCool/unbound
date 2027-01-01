@@ -33,18 +33,8 @@ impl Mixer {
         let active_spat_id = active_spat_def
             .as_ref()
             .map(|def| std::sync::Arc::as_ptr(def) as usize);
-        let len_before = self.sources.len();
-        let source = match self.sources.entry(handle) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let target_len = len_before + 1;
-                self.voice_priority
-                    .reserve(target_len.saturating_sub(self.voice_priority.len()));
-                self.render_active_sources
-                    .reserve(target_len.saturating_sub(self.render_active_sources.len()));
-                entry.insert(Source::default())
-            }
-        };
+        self.ensure_source_capacity(handle);
+        let source = self.sources.entry(handle).or_default();
         source.state_may_have_changed = true;
         if let Some(prep) = prepared.as_deref_mut() {
             source.install_prepared_buffers(prep, &config, retire);

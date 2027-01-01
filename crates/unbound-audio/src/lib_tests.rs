@@ -3452,7 +3452,8 @@ fn rt_release_source_burst_beyond_capacity_allocates_nothing_and_releases_all() 
     let mut render = engine.build_render_fn();
     let mut out = vec![0.0f32; 256 * 2];
 
-    // Pre-create 160 sources and drain them before measuring the release burst.
+    // KEEP_OUTPUT inserts through attach_source_output_ring before the parameter
+    // update. Count that first block as well as the release burst.
     for h in 1..=160u64 {
         engine.update_source(
             h,
@@ -3465,9 +3466,10 @@ fn rt_release_source_burst_beyond_capacity_allocates_nothing_and_releases_all() 
             },
         );
     }
-    while engine.cmd_queue.has_pending() {
-        render(&mut out, 2);
-    }
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(allocations::finish_detailed(), (0, 0, 0));
+    assert!(!engine.cmd_queue.has_pending());
     engine.reclaim_retired_payloads();
 
     // Release all 160 sources in one burst (> 64 `released` cap and > 128 `pending_released` cap).
@@ -3657,4 +3659,171 @@ fn rt_more_than_256_active_sources_all_publish_without_starvation_or_allocs() {
         advanced, SOURCE_COUNT as usize,
         "all {SOURCE_COUNT} active sources must publish updated positions without starvation"
     );
+}
+
+#[test]
+fn rt_source_growth_preserves_playback_without_heap_traffic() {
+    let engine = Engine::new(
+        ProjectAudioSettings {
+            sample_rate: 48000,
+            dsp_buffer_size: 256,
+            real_voices: 256,
+            virtual_voices: 512,
+            ..Default::default()
+        },
+        false,
+    );
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.mixer().discard_output = false;
+    engine.add_clip(1, Clip::new(1, 48000, vec![0.125; 48000]));
+    let mut render = engine.build_render_fn();
+    let mut out = [0.0; 256 * 2];
+    let mut previous = 0;
+    // Cover both old Vec boundaries, plus the first two source table
+    // boundaries on the pinned toolchain (112 and 224 usable buckets).
+    for total in [64, 65, 112, 113, 128, 129, 160, 192, 224, 225, 256] {
+        for handle in previous + 1..=total {
+            engine.update_source(
+                handle,
+                SourceParams {
+                    clip: 1,
+                    volume: 1.0 / 64.0,
+                    flags: source_flags::LOOP,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                engine.source_command(
+                    handle,
+                    AudioSourceCommand {
+                        kind: command::PLAY,
+                        ..Default::default()
+                    }
+                ),
+                1
+            );
+        }
+        engine.frame(&AudioFramePacket {
+            listener_volume: 1.0,
+            flags: frame_flags::HAS_LISTENER,
+            ..Default::default()
+        });
+        allocations::start();
+        render(&mut out, 2);
+        assert_eq!(
+            allocations::finish_detailed(),
+            (0, 0, 0),
+            "first block with {total} sources"
+        );
+        assert!(!engine.cmd_queue.has_pending());
+        // The previous voices stay audible throughout the new voices' gain
+        // ramp. By the last sample every centered mono voice must contribute.
+        let gain = 0.125 / 64.0 * std::f32::consts::FRAC_1_SQRT_2;
+        let floor = previous as f32 * gain;
+        let expected = total as f32 * gain;
+        assert!(
+            out.iter()
+                .all(|&v| v >= floor - 1e-5 && v <= expected + 1e-5)
+        );
+        assert!((out[out.len() - 1] - expected).abs() < 1e-5);
+        for handle in 1..=total {
+            let state = engine.source_state(handle);
+            assert_eq!(state.main, voice_state::PLAYING);
+            assert_eq!(state.is_virtual, 0);
+            assert!(state.position > 0.0);
+        }
+        engine.reclaim_retired_payloads();
+        previous = total;
+    }
+}
+
+#[test]
+fn rt_reentrant_source_growth_defers_in_fifo_until_control_prepares_storage() {
+    let engine = Engine::new(ProjectAudioSettings::default(), false);
+    engine.has_device_flag.store(true, Ordering::Release);
+    let capacity = engine.mixer().source_capacity() as u64;
+    let mut render = engine.build_render_fn();
+    let mut out = [0.0; 256 * 2];
+    let stop = AudioSourceCommand {
+        kind: command::STOP,
+        ..Default::default()
+    };
+    for handle in 1..=capacity {
+        engine.source_command(handle, stop);
+    }
+    render(&mut out, 2);
+    assert!(!engine.cmd_queue.has_pending());
+
+    // A managed callback can submit a new handle while the mixer is full.
+    // The following release must not pass the stalled insertion.
+    let next = capacity + 1;
+    allocations::start();
+    {
+        let _callback = queue::AudioCallbackGuard::enter();
+        engine.source_set_spatialize(next, false);
+        engine.release_source(1);
+    }
+    render(&mut out, 2);
+    assert_eq!(allocations::finish_detailed(), (0, 0, 0));
+    assert!(engine.cmd_queue.has_pending());
+    assert!(engine.mixer.lock().unwrap().source(1).is_some());
+
+    engine.frame(&AudioFramePacket::default());
+    {
+        let _busy = engine.config_snapshot.prepared_sources.lock().unwrap();
+        allocations::start();
+        render(&mut out, 2);
+        assert_eq!(allocations::finish_detailed(), (0, 0, 0));
+        assert!(engine.cmd_queue.has_pending());
+    }
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(allocations::finish_detailed(), (0, 0, 0));
+    assert!(!engine.cmd_queue.has_pending());
+    assert!(engine.mixer().source(1).is_none());
+    assert!(engine.mixer().source(next).is_some());
+    engine.reclaim_retired_payloads();
+}
+
+#[test]
+fn rt_full_source_table_reuses_released_slots_in_the_first_block() {
+    let engine = Engine::new(ProjectAudioSettings::default(), false);
+    engine.has_device_flag.store(true, Ordering::Release);
+    let capacity = engine.mixer().source_capacity() as u64;
+    let mut render = engine.build_render_fn();
+    let mut out = [0.0; 256 * 2];
+    let mut drain = || {
+        allocations::start();
+        render(&mut out, 2);
+        assert_eq!(allocations::finish_detailed(), (0, 0, 0));
+        assert!(!engine.cmd_queue.has_pending());
+        engine.reclaim_retired_payloads();
+    };
+
+    for handle in 1..=capacity {
+        engine.update_source(handle, SourceParams::default());
+    }
+    drain();
+
+    // A deletion can leave a tombstone. Keep the population constant, first
+    // resubmitting immediately, then replacing released handles in a later block.
+    for handle in 1..=capacity {
+        engine.release_source(handle);
+        engine.update_source(handle, SourceParams::default());
+        drain();
+        assert!(engine.mixer().source(handle).is_some());
+    }
+    for handle in 1..=capacity {
+        engine.release_source(handle);
+        drain();
+        engine.source_command(
+            handle + capacity,
+            AudioSourceCommand {
+                kind: command::STOP,
+                ..Default::default()
+            },
+        );
+        drain();
+        assert!(engine.mixer().source(handle + capacity).is_some());
+    }
 }
