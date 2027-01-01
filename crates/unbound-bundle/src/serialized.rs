@@ -1657,13 +1657,14 @@ fn infer_scalar_schema(class_id: i32, field_name: &str, s: &str) -> FieldSchema 
         if format!("{v:?}") == s {
             return FieldSchema::Float;
         }
-        // Built-in engine classes (e.g. AnimationClip curves, ParticleSystem curves, Transform)
-        // store floating-point properties as 32-bit floats even when YAML formatted tiny values
-        // in fixed-decimal or scientific notation (e.g. `1.23e-05` or `0.00000000000000027755576`).
+        // Built-in engine classes (e.g. AnimationClip curves, ParticleSystem curves, Transform,
+        // Mesh bind poses) store floating-point properties as 32-bit floats even when YAML or
+        // Rust `f32::to_string()` formatted tiny values in fixed-decimal/scientific notation
+        // (e.g. `1.23e-05`) or negative zero (`"-0"`).
         // Never apply lossy float coercion to user-defined scripts (`MonoBehaviour` 114, etc.),
         // which may hold `double` fields or formatted numeric strings such as `"1.00"`.
         if is_builtin_numeric_class(class_id)
-            && (s.contains('.') || s.contains('e') || s.contains('E'))
+            && (s == "-0" || s.contains('.') || s.contains('e') || s.contains('E'))
         {
             return FieldSchema::Float;
         }
@@ -4167,6 +4168,114 @@ mod tests {
                 .and_then(|m| m.get("x"))
                 .and_then(Value::as_str),
             Some("7")
+        );
+    }
+
+    #[test]
+    fn negative_zero_encodes_as_float_for_builtin_numeric_classes_only() {
+        let clip_doc = unbound_yaml::Document {
+            class_id: 74,
+            file_id: 1,
+            stripped: false,
+            type_name: "AnimationClip".to_string(),
+            body: Value::Map(unbound_yaml::Map::from(vec![
+                ("m_Name".into(), Value::Scalar("NegZero".into())),
+                (
+                    "m_PositionCurves".into(),
+                    Value::Seq(vec![Value::Map(unbound_yaml::Map::from(vec![
+                        ("path".into(), Value::Scalar("Root".into())),
+                        (
+                            "curve".into(),
+                            Value::Map(unbound_yaml::Map::from(vec![(
+                                "m_Curve".into(),
+                                Value::Seq(vec![
+                                    Value::Map(unbound_yaml::Map::from(vec![
+                                        ("time".into(), Value::Scalar("0".into())),
+                                        (
+                                            "value".into(),
+                                            Value::Map(unbound_yaml::Map::from(vec![
+                                                ("x".into(), Value::Scalar("-0".into())),
+                                                ("y".into(), Value::Scalar("1.25".into())),
+                                                ("z".into(), Value::Scalar("0".into())),
+                                            ])),
+                                        ),
+                                    ])),
+                                    Value::Map(unbound_yaml::Map::from(vec![
+                                        ("time".into(), Value::Scalar("1".into())),
+                                        (
+                                            "value".into(),
+                                            Value::Map(unbound_yaml::Map::from(vec![
+                                                ("x".into(), Value::Scalar("0.5".into())),
+                                                ("y".into(), Value::Scalar("-0".into())),
+                                                ("z".into(), Value::Scalar("-0".into())),
+                                            ])),
+                                        ),
+                                    ])),
+                                ]),
+                            )])),
+                        ),
+                    ]))]),
+                ),
+            ])),
+        };
+        let mb_doc = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 2,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(unbound_yaml::Map::from(vec![
+                (
+                    "m_Script".into(),
+                    Value::Map(unbound_yaml::Map::from(vec![
+                        ("m_FileID".into(), Value::Scalar("0".into())),
+                        ("m_PathID".into(), Value::Scalar("10".into())),
+                    ])),
+                ),
+                // Control: user MonoBehaviour must not coerce formatted numeric strings like "-0".
+                ("label".into(), Value::Scalar("-0".into())),
+            ])),
+        };
+
+        let written = write_serialized_file("6000.0.71f1", 13, &[clip_doc, mb_doc], &[])
+            .expect("write_serialized_file");
+        let parsed = SerializedFile::parse(&written.bytes).expect("parse");
+
+        let (_, clip_nodes) = parsed
+            .types
+            .iter()
+            .find(|(class_id, _)| *class_id == 74)
+            .expect("AnimationClip type tree");
+        for axis in ["x", "y", "z"] {
+            let node = clip_nodes
+                .iter()
+                .find(|n| n.name == axis)
+                .expect("axis node");
+            assert_eq!(
+                node.type_name.as_ref(),
+                "float",
+                "AnimationClip axis `{axis}` with `-0` must stay float, not string"
+            );
+        }
+
+        let (_, mb_nodes) = parsed
+            .types
+            .iter()
+            .find(|(class_id, _)| *class_id == 114)
+            .expect("MonoBehaviour type tree");
+        let label_node = mb_nodes
+            .iter()
+            .find(|n| n.name == "label")
+            .expect("label node");
+        assert_eq!(
+            label_node.type_name.as_ref(),
+            "string",
+            "MonoBehaviour `-0` scalar must remain string (control)"
+        );
+
+        let decoded = documents(&written.bytes).expect("decode");
+        assert_eq!(
+            decoded[1].body.get("label").and_then(Value::as_str),
+            Some("-0")
         );
     }
 }
