@@ -81,7 +81,7 @@ impl RuntimeState {
             return (assets, true);
         }
         let dirty = paths.iter().filter_map(|p| self.file_of(&p.path)).collect();
-        (assets, self.refresh_shader_includes(Some(&dirty)))
+        (assets, self.refresh_shader_includes(Some(&dirty), &[]))
     }
 
     fn import_asset_entries(&self, paths: &[ImportPath]) -> (Vec<serde_json::Value>, bool) {

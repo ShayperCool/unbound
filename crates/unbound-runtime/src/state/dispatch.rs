@@ -451,7 +451,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 s.invalidate_shaders();
                 true
             } else {
-                s.file_of(request).is_some_and(|p| s.refresh_shader_includes(Some(&HashSet::from([p]))))
+                s.file_of(request).is_some_and(|p| s.refresh_shader_includes(Some(&HashSet::from([p])), &[]))
             };
             Ok(if changed { "1" } else { "0" }.into())
         }

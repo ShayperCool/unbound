@@ -1694,6 +1694,7 @@ pub trait RenderBackend: Send + Sync {
     fn refresh_shader_includes(
         &self,
         _dirty: Option<&std::collections::HashSet<std::path::PathBuf>>,
+        _watched_roots: &[std::path::PathBuf],
     ) -> bool {
         false
     }

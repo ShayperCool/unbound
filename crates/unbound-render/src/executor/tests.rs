@@ -5588,6 +5588,15 @@ Shader "Test/{name}" {{
 #[cfg(feature = "runtime-shader-compile")]
 #[test]
 fn nested_include_reload_updates_live_pixels_and_preserves_unrelated_variants() {
+    for extension in ["inc", "h", "hlslinc", "hlsl", "cginc", "custom"] {
+        check_live_include_pixels(extension);
+    }
+}
+
+#[cfg(feature = "runtime-shader-compile")]
+fn check_live_include_pixels(extension: &str) {
+    let leaf = format!("Nested.{extension}");
+    let outer = format!("#include \"{leaf}\"\n");
     let source = r#"Shader "Test/LiveInclude" {
 SubShader { Pass {
     Cull Off ZWrite Off ZTest Always
@@ -5608,8 +5617,8 @@ SubShader { Pass {
         &[
             ("Live.shader", source),
             ("Other.shader", &control),
-            ("Outer.cginc", "#include \"Nested.hlslinc\"\n"),
-            ("Nested.hlslinc", "#define TINT float4(1,0,0,1)\n"),
+            ("Outer.cginc", &outer),
+            (&leaf, "#define TINT float4(1,0,0,1)\n"),
         ],
         vec![],
     ) else {
@@ -5691,16 +5700,18 @@ SubShader { Pass {
     let white = draw(&mut renderer, 2);
     assert_eq!(white, [255; 4].repeat(64));
     std::fs::write(dir.join("Unused.h"), "// unused").unwrap();
-    assert!(!renderer.refresh_shader_includes(None));
-    let file = dir.join("Nested.hlslinc");
+    assert!(!renderer.refresh_shader_includes(None, &[]));
+    let file = dir.join(leaf);
     for tint in [Some("0,1,0,1"), None, Some("0,0,1,1")] {
         match tint {
             Some(rgb) => std::fs::write(&file, format!("#define TINT float4({rgb})\n")).unwrap(),
             None => std::fs::remove_file(&file).unwrap(),
         }
         assert!(
-            renderer
-                .refresh_shader_includes(Some(&std::collections::HashSet::from([file.clone()])))
+            renderer.refresh_shader_includes(
+                Some(&std::collections::HashSet::from([file.clone()])),
+                &[]
+            )
         );
         assert_eq!(
             renderer

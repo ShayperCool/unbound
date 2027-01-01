@@ -128,17 +128,18 @@ impl RuntimeState {
         self.backend.read_or_recover().invalidate_shaders();
     }
 
-    pub(super) fn refresh_shader_includes(&self, dirty: Option<&HashSet<PathBuf>>) -> bool {
-        if dirty.is_some_and(HashSet::is_empty) {
-            return false;
-        }
+    pub(super) fn refresh_shader_includes(
+        &self,
+        dirty: Option<&HashSet<PathBuf>>,
+        watched_roots: &[PathBuf],
+    ) -> bool {
         let rendered = self
             .backend
             .read_or_recover()
-            .refresh_shader_includes(dirty);
+            .refresh_shader_includes(dirty, watched_roots);
         #[cfg(feature = "runtime-shader-compile")]
         if let Some(decls) = self.shader_declarations() {
-            return decls.refresh_includes(dirty) || rendered;
+            return decls.refresh_includes(dirty, watched_roots) || rendered;
         }
         rendered
     }
@@ -158,7 +159,7 @@ impl RuntimeState {
             self.invalidate_shaders();
             return true;
         }
-        self.refresh_shader_includes(dirty_files)
+        self.refresh_shader_includes(dirty_files, &self.scan_roots)
     }
 
     fn sync_shader_roots(&self, dirty_files: Option<&HashSet<PathBuf>>) -> bool {

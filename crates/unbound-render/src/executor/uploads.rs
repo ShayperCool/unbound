@@ -3268,11 +3268,12 @@ impl UnityRenderer {
     pub(crate) fn refresh_shader_includes(
         &mut self,
         dirty: Option<&std::collections::HashSet<std::path::PathBuf>>,
+        watched_roots: &[std::path::PathBuf],
     ) -> bool {
         let Some(settings) = self.shaders.compiled.worker_settings() else {
             return false;
         };
-        let files = settings.includes.changed_consumers(dirty);
+        let files = settings.includes.changed_consumers(dirty, watched_roots);
         if files.is_empty() {
             return false;
         }

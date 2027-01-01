@@ -425,6 +425,26 @@ void Run(uint3 id : SV_DispatchThreadID) { Result[id.x] = 1.0; }
             baked: false,
         }]);
         assert_eq!(query(&live), Ok([3, 1, 1]), "direct import: {ext}");
+
+        // Fall back to an include under the project root, outside the asset watcher.
+        let fallback = dir.join("Nested").join(leaf.file_name().unwrap());
+        std::fs::create_dir(dir.join("Nested")).unwrap();
+        std::fs::write(&fallback, "#define WIDTH 5\n").unwrap();
+        std::fs::remove_file(&leaf).unwrap();
+        assert!(state.refresh_with_shader_changes(false).1);
+        assert_eq!(query(&live), Ok([5, 1, 1]));
+        for width in [Some(7), None, Some(7), Some(9)] {
+            if let Some(width) = width {
+                std::fs::write(&fallback, format!("#define WIDTH {width}\n")).unwrap();
+            } else {
+                std::fs::remove_file(&fallback).unwrap();
+            }
+            assert!(
+                state.refresh_with_shader_changes(false).1,
+                "outside watcher: {ext} width={width:?}"
+            );
+            assert_eq!(query(&live), query(&live_declarations(&dir)));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

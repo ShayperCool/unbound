@@ -2463,10 +2463,15 @@ impl RenderBackend for GpuBackend {
     }
 
     #[cfg(feature = "runtime-shader-compile")]
-    fn refresh_shader_includes(&self, dirty: Option<&std::collections::HashSet<PathBuf>>) -> bool {
+    fn refresh_shader_includes(
+        &self,
+        dirty: Option<&std::collections::HashSet<PathBuf>>,
+        watched_roots: &[PathBuf],
+    ) -> bool {
+        let watched_roots = watched_roots.to_vec();
         let dirty = dirty.cloned();
         self.0
-            .call(move |renderer| renderer.refresh_shader_includes(dirty.as_ref()))
+            .call(move |renderer| renderer.refresh_shader_includes(dirty.as_ref(), &watched_roots))
             .unwrap_or(false)
     }
 

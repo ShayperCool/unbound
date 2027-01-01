@@ -824,12 +824,16 @@ impl ShaderDeclarations {
 
     /// Existing declaration and kernel entries already validate their dependency hashes.
     /// Drop the compiler's unchecked in-memory answers too, including negative include lookups.
-    pub(crate) fn refresh_includes(&self, dirty: Option<&HashSet<PathBuf>>) -> bool {
+    pub(crate) fn refresh_includes(
+        &self,
+        dirty: Option<&HashSet<PathBuf>>,
+        watched_roots: &[PathBuf],
+    ) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let files = state.includes.changed_consumers(dirty);
+        let files = state.includes.changed_consumers(dirty, watched_roots);
         if files.is_empty() {
             return false;
         }
