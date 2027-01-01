@@ -1450,8 +1450,23 @@ fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
         let clamp_data: [f32; 8] = [-0.25, -0.25, 1.5, 1.5, 0.0, 0.0, 0.0, 0.0];
         queue.write_buffer(&clamp_params, 0, bytemuck::cast_slice(&clamp_data));
 
+        let view_formats_supported = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+
         for (name, pkt, truth, expected_native_fmt) in &packets {
-            let gpu = crate::resources::upload_texture(&device, &queue, None, pkt, 1);
+            let gpu = crate::resources::upload_texture_with_options(
+                &device,
+                &queue,
+                None,
+                pkt,
+                1,
+                false,
+                view_formats_supported,
+                false,
+                &mut |desc| device.create_texture(desc),
+            );
             let expected_native = device
                 .features()
                 .contains(expected_native_fmt.required_features());
@@ -1475,9 +1490,7 @@ fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
                 pkt.mip_count as u32,
                 "{name} must preserve mip level count"
             );
-            if texture_format::block_color(pkt.format)
-                && crate::resources::norm_format_caps().view_formats
-            {
+            if texture_format::block_color(pkt.format) && view_formats_supported {
                 assert!(
                     gpu.srgb_view.is_some(),
                     "{name} color compressed texture must expose srgb_view when view_formats are supported"
