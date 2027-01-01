@@ -2728,6 +2728,12 @@ mod tests {
         assert_eq!(lamp.components[0].id, "comp:7:-106");
         assert_eq!(lamp.components[0].short_name, "Light");
         assert_eq!(lamp.components[0].enabled, Some(false));
+
+        // Legacy payloads omit scene handles. Only accept a complete handle table.
+        assert_eq!(scenes[0].handle, 0);
+        buf.extend_from_slice(&42i32.to_le_bytes());
+        assert_eq!(decode_hierarchy(&buf).unwrap()[0].handle, 42);
+        assert!(decode_hierarchy(&buf[..buf.len() - 1]).is_err());
     }
 
     #[test]
