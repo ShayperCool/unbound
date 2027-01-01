@@ -503,10 +503,18 @@ namespace UnityEngine
         /// `--pipeline urp`). Without one: the built-in pipeline's.</summary>
         internal static int CollectLights()
         {
-            s_FrameLights.Clear();
-            foreach (var light in Light.s_Enabled)
-                if (Contributes(light)) s_FrameLights.Add(light);
-            return GI.Lightmapping.HasCustomDelegate ? PipelineLights() : BuiltinLights();
+            try
+            {
+                foreach (var light in Light.s_Enabled)
+                    if (Contributes(light)) s_FrameLights.Add(light);
+                return GI.Lightmapping.HasCustomDelegate ? PipelineLights() : BuiltinLights();
+            }
+            finally
+            {
+                // Only the value-type GiLights are needed from here on. There may be no
+                // next collection if this was the last scene with realtime GI.
+                s_FrameLights.Clear();
+            }
         }
 
         /// <summary>One of the lights <see cref="CollectLights"/> collected.</summary>
@@ -546,10 +554,11 @@ namespace UnityEngine
                 if (s_Converted.IsCreated) s_Converted.Dispose();
                 s_Converted = new Unity.Collections.NativeArray<GI.LightDataGI>(Math.Max(requested, 1), Unity.Collections.Allocator.Persistent);
             }
-            for (int i = 0; i < requested; i++) s_Requests[i] = s_FrameLights[i];
+            var requests = s_Requests;
             try
             {
-                GI.Lightmapping.GetDelegate()(s_Requests, s_Converted);
+                s_FrameLights.CopyTo(requests);
+                GI.Lightmapping.GetDelegate()(requests, s_Converted);
             }
             catch (Exception e)
             {
@@ -558,6 +567,10 @@ namespace UnityEngine
                 if (!s_Warned.Contains("pipeline-lights"))
                     Warn("pipeline-lights", $"precomputed realtime GI: the render pipeline's conversion of its lights failed, so lights add no realtime indirect light: {e.Message}");
                 return 0;
+            }
+            finally
+            {
+                Array.Clear(requests);
             }
             int count = 0;
             for (int i = 0; i < requested; i++)

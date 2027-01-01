@@ -1039,6 +1039,91 @@ namespace UnityEngine.Tests
             return 1;
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void LastParticleBatchIsCollectibleAfterUnload(bool abort)
+        {
+            var (mesh, trail) = BatchAndUnload(abort);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.Equal((false, false), (mesh.IsAlive, trail.IsAlive));
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static (WeakReference Mesh, WeakReference Trail) BatchAndUnload(bool abort)
+        {
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            var scene = scenes.Loaded("Particles");
+            scenes.Loaded("Empty");
+            var previous = Native.s_TestParticleMeshBatchOverride;
+            long epoch = FrameBuilder.s_CameraRenderEpoch;
+            var mesh = new Mesh
+            {
+                vertices = new[] { Vector3.zero, Vector3.right, Vector3.up },
+                triangles = new[] { 0, 1, 2 },
+            };
+            try
+            {
+                var camera = new GameObject().AddComponent<Camera>();
+                var view = new FrameBuilder.CameraContext { Camera = camera, Forward = Vector3.forward,
+                    View = camera.worldToCameraMatrix, Projection = camera.projectionMatrix };
+                var ps = new GameObject().AddComponent<ParticleSystem>();
+                var renderer = ps.GetComponent<ParticleSystemRenderer>();
+                renderer.renderMode = ParticleSystemRenderMode.Mesh;
+                renderer.mesh = mesh;
+                renderer.sharedMaterial = renderer.trailMaterial = Material.Error;
+                var trails = ps.trails;
+                trails.enabled = true;
+                trails.ratio = 1f;
+                trails.minVertexDistance = 0.01f;
+                var emission = ps.emission;
+                emission.enabled = false;
+                ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                ps.Play(false);
+                ps.Emit(1);
+                ps.Simulate(0.1f, false, false, false);
+                ps.Simulate(0.1f, false, false, false);
+                var trail = Assert.Single(ps.m_TrailList);
+                Assert.NotNull(trail);
+                int slot = 0;
+                while (slot < RenderRegistry.Renderers.SlotCapacity &&
+                       !ReferenceEquals(RenderRegistry.Renderers.SlotAt(slot), renderer)) slot++;
+                Assert.True(slot < RenderRegistry.Renderers.SlotCapacity);
+                var visible = new uint[] { (uint)slot };
+                Native.s_TestParticleMeshBatchOverride = &MockBuildAndUploadParticleMeshesBatch;
+                FrameBuilder.s_CameraRenderEpoch = 1;
+                if (abort)
+                {
+                    // Fail on the second slot after packing both jobs, before dispatch.
+                    Assert.Throws<IndexOutOfRangeException>(() => ParticleSystemRenderer.PrepareBatchNative(view, visible, 2));
+                }
+                else
+                {
+                    ParticleSystemRenderer.PrepareBatchNative(view, visible, 1);
+                    s_MockMeshJobs = s_MockTrailJobs = 0;
+                    AllocationMeasurement.EmptyAllocationContext();
+                    long start = GC.GetAllocatedBytesForCurrentThread();
+                    for (int i = 0; i < 64; i++)
+                    {
+                        FrameBuilder.s_CameraRenderEpoch++;
+                        ParticleSystemRenderer.PrepareBatchNative(view, visible, 1);
+                    }
+                    Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - start);
+                    Assert.Equal((64, 64), (s_MockMeshJobs, s_MockTrailJobs));
+                }
+                return (new WeakReference(mesh), new WeakReference(trail));
+            }
+            finally
+            {
+                FrameBuilder.s_CameraRenderEpoch = epoch;
+                Native.s_TestParticleMeshBatchOverride = previous;
+                UnityEngine.SceneManagement.SceneManagerInternal.Unload(scene);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
         [Fact]
         public void PrepareBatchNativeHandlesQuadsMeshesTrailsZeroActiveAndMultiCameraCacheHits()
         {

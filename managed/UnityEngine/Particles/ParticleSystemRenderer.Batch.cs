@@ -163,6 +163,8 @@ namespace UnityEngine
             {
                 if (JobCount > 0)
                     Array.Clear(Pending, 0, Math.Min(JobCount, Pending.Length));
+                TempLiveMeshes.Clear();
+                TempDrawTrails.Clear();
                 DedupMeshes.Clear();
                 JobCount = 0;
                 QuadCfgCount = 0;

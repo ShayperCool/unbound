@@ -243,6 +243,63 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public void LastFrameLightsAreCollectibleAfterUnload(bool pipeline, bool throws)
+        {
+            var weak = CollectAndUnload(pipeline, throws);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.False(weak.IsAlive);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static WeakReference CollectAndUnload(bool pipeline, bool throws)
+        {
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            var scene = scenes.Loaded("Lit");
+            scenes.Loaded("Empty");
+            var original = GI.Lightmapping.GetDelegate();
+            bool warned = RealtimeGI.s_Warned.Contains("pipeline-lights");
+            try
+            {
+                var light = new GameObject().AddComponent<Light>();
+                var weak = new WeakReference(light);
+                GI.Lightmapping.ResetDelegate();
+                if (pipeline)
+                {
+                    bool received = false;
+                    GI.Lightmapping.SetDelegate((lights, output) =>
+                    {
+                        received = Array.IndexOf(lights, light) >= 0;
+                        if (throws) throw new InvalidOperationException("conversion failed");
+                        for (int i = 0; i < lights.Length; i++) output[i] = default;
+                    });
+                    Assert.Equal(0, RealtimeGI.CollectLights());
+                    Assert.True(received);
+                    if (throws) Assert.Contains("pipeline-lights", RealtimeGI.s_Warned);
+                }
+                else Assert.True(RealtimeGI.CollectLights() > 0);
+                if (!throws)
+                {
+                    AllocationMeasurement.EmptyAllocationContext();
+                    long start = GC.GetAllocatedBytesForCurrentThread();
+                    for (int i = 0; i < 64; i++) RealtimeGI.CollectLights();
+                    Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - start);
+                }
+                return weak;
+            }
+            finally
+            {
+                GI.Lightmapping.SetDelegate(original);
+                if (!warned) RealtimeGI.s_Warned.Remove("pipeline-lights");
+                UnityEngine.SceneManagement.SceneManagerInternal.Unload(scene);
+            }
+        }
+
         [Fact]
         public void RealtimeGITakesItsLightsFromAPipelinesDelegate()
         {
