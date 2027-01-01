@@ -389,6 +389,7 @@ namespace UnityEngine
             get
             {
                 var state = RequireState();
+                if (state.Preparation != null && !state.Preparation.Poll()) return false;
                 return state.IsReadyToComplete == null || state.IsReadyToComplete();
             }
         }
@@ -397,6 +398,9 @@ namespace UnityEngine
         {
             var state = RequireState();
             if (state.IsDone) return;
+            state.Preparation?.Discard();
+            state.Preparation = null;
+            if (state is ResourceRequestState resource) resource.Asset = null;
             var onDiscard = state.OnDiscard;
             m_completeCallback = null;
             state.Waiter = null;
@@ -417,6 +421,8 @@ namespace UnityEngine
             if (state.IsDone) return;
             // AssetBundle result getters can force completion synchronously, even from a
             // handler that just ended the session. Never finalize a discarded request.
+            if (state.Generation?.Retired != true && state.Preparation != null && !state.Preparation.Finish(state))
+                return;
             if (state.Generation?.Retired != true) state.BeforeComplete?.Invoke();
             if (state.Generation?.Retired == true)
             {
@@ -461,6 +467,7 @@ namespace Unbound.Runtime
     internal class AsyncOperationState
     {
         internal AsyncOperationGeneration Generation;
+        internal AssetPreparation Preparation;
         internal bool IsDone;
         internal float Progress;
         internal bool AllowSceneActivation = true;

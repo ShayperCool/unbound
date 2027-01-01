@@ -105,11 +105,13 @@ namespace UnityEngine.SceneManagement
                     pending.Forced = true;
                     pending.ForcedFrame = frame + 1;
                 }
+            bool started = LoaderIdle();
             m_Requests.Add(new Request { Operation = operation, Scene = scene, Work = work, Kind = kind,
                 Frame = frame, Forced = forced, ForcedFrame = frame + 1, PrepareWork = prepare,
                 StartBackgroundPrepare = load ? startBackgroundPrepare : null,
                 StepPreload = load && !forced ? stepPreload : null,
-                Cleanup = cleanup, Started = LoaderIdle() });
+                Cleanup = cleanup, Started = started });
+            if (started && kind == Kind.Asset) operation.RequireState().Preparation?.Poll();
         }
 
         /// <summary>A request behind a LoadScene request is forced with it.</summary>
@@ -201,6 +203,8 @@ namespace UnityEngine.SceneManagement
 
         bool TryPrepare(Request request)
         {
+            if (request.Kind == Kind.Asset && !request.Forced
+                && request.Operation.RequireState().Preparation is { } work && !work.Poll()) return false;
             if (!request.Load || (request.StartBackgroundPrepare == null && request.StepPreload == null))
             {
                 Prepare(request);
@@ -345,7 +349,8 @@ namespace UnityEngine.SceneManagement
                 else if (request.BlocksLoader && !request.Prepared) break;
                 // An off-main-thread asset load (e.g. AssetBundle.LoadFromFileAsync) waits
                 // non-blockingly for its background task unless forced by a sync LoadScene.
-                else if (request.Kind == Kind.Asset && !request.Operation.IsReadyToCompleteInternal) break;
+                else if (request.Kind == Kind.Asset && (frame <= request.Frame || !request.Started
+                    || !request.Operation.IsReadyToCompleteInternal)) break;
                 if (generation.Retired) break;
                 Integrate(request);
                 // Rounded to whole milliseconds, as the limit is.

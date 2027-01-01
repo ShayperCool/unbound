@@ -479,7 +479,11 @@ namespace Unbound.Runtime
         internal static void CompleteAsAssetLoad(UnityEngine.AsyncOperation op)
         {
             if (!op.HasOperation) UnityEngine.AsyncOperation.Bind(op);
-            if (!UnityEngine.SceneManagement.SceneManagerInternal.QueueAssetLoad(op)) CompleteNextFrame(op);
+            if (!UnityEngine.SceneManagement.SceneManagerInternal.QueueAssetLoad(op))
+            {
+                CompleteNextFrame(op);
+                op.RequireState().Preparation?.Poll();
+            }
         }
 
         internal static void CompleteNextFrame(UnityEngine.AsyncOperation op)

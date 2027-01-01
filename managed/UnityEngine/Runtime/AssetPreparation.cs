@@ -1,0 +1,100 @@
+using System;
+using System.Threading;
+using UnityEngine;
+
+namespace Unbound.Runtime
+{
+    /// <summary>One speculative payload across both preloading queues. Retain the slot
+    /// through integration so a held activation cannot accumulate decoded files. A synchronous
+    /// getter can bypass the slot for one request while its caller waits. Only the worker
+    /// touches the payload until it publishes readiness. Never inline a task on the waiter.</summary>
+    internal abstract class AssetPreparation : IThreadPoolWorkItem
+    {
+        static AssetPreparation s_Active;
+        bool m_Started, m_Integrating;
+        volatile bool m_Ready, m_Cancelled;
+        Exception m_Error;
+
+        // Snapshot keys on the main thread, after the loader has selected by priority.
+        protected abstract bool NeedsWorker();
+        protected abstract void Prepare();
+        protected abstract void Integrate(AsyncOperationState state);
+        protected virtual void Detach() { }
+        protected virtual void Release() { }
+        protected bool Cancelled => m_Cancelled;
+
+        internal bool Poll(bool force = false)
+        {
+            if (m_Started) return m_Ready;
+            if (Interlocked.CompareExchange(ref s_Active, this, null) != null && !force) return false;
+            m_Started = true;
+            try
+            {
+                if (NeedsWorker())
+                {
+                    ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+                    return false;
+                }
+            }
+            catch (Exception ex) { m_Error = ex; }
+            m_Ready = true;
+            return true;
+        }
+
+        void IThreadPoolWorkItem.Execute()
+        {
+            try { if (!Cancelled) Prepare(); }
+            catch (Exception ex) { m_Error = ex; }
+            lock (this)
+            {
+                m_Ready = true;
+                if (Cancelled) ReleaseSlot();
+                Monitor.PulseAll(this);
+            }
+        }
+
+        void ReleaseSlot()
+        {
+            Interlocked.CompareExchange(ref s_Active, null, this);
+            Release();
+        }
+
+        internal void Discard()
+        {
+            Detach();
+            lock (this)
+            {
+                m_Cancelled = true;
+                if (!m_Started || m_Ready) ReleaseSlot();
+            }
+        }
+
+        internal bool Finish(AsyncOperationState state)
+        {
+            MainThreadCheck.Check("get_asset");
+            if (m_Integrating) return false;
+            m_Integrating = true;
+            if (!Poll(force: true))
+            {
+                lock (this)
+                    while (!m_Ready) Monitor.Wait(this);
+            }
+            try
+            {
+                if (m_Error != null) Debug.LogException(m_Error);
+                else if (state.Generation?.Retired != true) Integrate(state);
+            }
+            catch (Exception e) { Debug.LogException(e); }
+            finally
+            {
+                if (state.Preparation == this)
+                {
+                    state.Preparation = null;
+                    Detach();
+                    ReleaseSlot();
+                }
+            }
+            return true;
+        }
+    }
+}
