@@ -489,23 +489,38 @@ fn zstd_compress(raw: &[u8], level: i32) -> Result<Vec<u8>> {
 }
 
 fn zstd_decompress_exact(body: &[u8], expected_len: usize, label: &str) -> Result<Vec<u8>> {
-    // `zstd::bulk::compress` always writes the exact uncompressed content size in the frame
-    // header, allowing single-shot `ZSTD_decompress` without allocating a 128 KiB streaming
-    // decoder buffer or repeatedly growing `Vec`.
+    thread_local! {
+        static ZSTD_DCTX: std::cell::RefCell<zstd::zstd_safe::DCtx<'static>> =
+            std::cell::RefCell::new(zstd::zstd_safe::DCtx::create());
+    }
+
+    // `zstd::bulk::compress` writes a single frame with exact uncompressed content size in the
+    // header, allowing single-shot `ZSTD_decompressDCtx` directly into uninitialized spare
+    // capacity of `Vec::with_capacity(expected_len)` using a thread-local `DCtx` (no 128 KiB
+    // per-call decoder/buffer allocation and no redundant zero-fill). Multi-frame / unknown-size
+    // payloads fall through to the streaming decoder below.
     match zstd::zstd_safe::get_frame_content_size(body) {
-        Ok(Some(frame_len)) => {
+        Ok(Some(frame_len))
+            if zstd::zstd_safe::find_frame_compressed_size(body) == Ok(body.len()) =>
+        {
             if frame_len != expected_len as u64 {
                 bail!("{label} length mismatch (expected {expected_len}, got {frame_len})");
             }
-            let mut out = vec![0u8; expected_len];
-            let written = zstd::bulk::decompress_to_buffer(body, &mut out)
-                .with_context(|| format!("decompressing {label}"))?;
-            if written != expected_len {
+            let mut out = Vec::with_capacity(expected_len);
+            let written = ZSTD_DCTX
+                .with(|cell| cell.borrow_mut().decompress(&mut out, body))
+                .map_err(|code| {
+                    anyhow::anyhow!(
+                        "decompressing {label}: {}",
+                        zstd::zstd_safe::get_error_name(code)
+                    )
+                })?;
+            if written != expected_len || out.len() != expected_len {
                 bail!("{label} length mismatch (expected {expected_len}, got {written})");
             }
             return Ok(out);
         }
-        Ok(None) => {}
+        Ok(Some(_)) | Ok(None) => {}
         Err(_) => bail!("invalid Zstd frame header while decompressing {label}"),
     }
 
@@ -1328,6 +1343,15 @@ mod tests {
         }
         assert_eq!(
             zstd_decompress_exact(&streamed_zstd, valid_raw.len(), "streamed zstd").unwrap(),
+            valid_raw
+        );
+        // Concatenated Zstd frames (each with its own content size) must fall back to streaming
+        // decode rather than rejecting on the first frame's length.
+        let mid = valid_raw.len() / 2;
+        let mut concat_zstd = zstd_compress(&valid_raw[..mid], 3).unwrap();
+        concat_zstd.extend_from_slice(&zstd_compress(&valid_raw[mid..], 3).unwrap());
+        assert_eq!(
+            zstd_decompress_exact(&concat_zstd, valid_raw.len(), "concat zstd").unwrap(),
             valid_raw
         );
         let truncated_zstd = &valid_zstd[..valid_zstd.len() / 2];
