@@ -175,6 +175,7 @@ mod app_loop {
         frame_count: u64,
         perf_window_frames: u32,
         perf_tick_us: u64,
+        perf_present_frames: u64,
         perf_present_us: u64,
         view_size: (u32, u32),
     }
@@ -204,6 +205,7 @@ mod app_loop {
                 frame_count: 0,
                 perf_window_frames: 0,
                 perf_tick_us: 0,
+                perf_present_frames: 0,
                 perf_present_us: 0,
                 view_size: (0, 0),
             }
@@ -468,40 +470,46 @@ mod app_loop {
                     }
                     let tick_us = t_tick0.elapsed().as_micros() as u64;
 
-                    let t_pres0 = Instant::now();
+                    let managed_active = self.managed.is_some();
                     if let Some(renderer) = &mut self.renderer {
-                        if let Err(err) = renderer.render_frame() {
-                            crate::android_log_error(&format!("Unbound: frame error: {err:#}"));
-                        } else {
-                            let pres_us = t_pres0.elapsed().as_micros() as u64;
-                            self.frame_count += 1;
-                            if self.frame_count == 1 {
-                                unbound_graphics::stage_profile::emit_first_frame_present(
-                                    pres_us as f64 / 1000.0,
-                                );
-                            } else {
-                                unbound_graphics::stage_profile::maybe_emit_burst();
-                                self.perf_window_frames += 1;
-                                self.perf_tick_us += tick_us;
-                                self.perf_present_us += pres_us;
-                                if self.perf_window_frames >= 300 {
-                                    let n = f64::from(self.perf_window_frames);
-                                    crate::android_log_info(&format!(
-                                        "Unbound: frame_perf n={} tick_avg={:.2}ms present_avg={:.2}ms",
-                                        self.frame_count,
-                                        self.perf_tick_us as f64 / (1000.0 * n),
-                                        self.perf_present_us as f64 / (1000.0 * n),
-                                    ));
-                                    self.perf_window_frames = 0;
-                                    self.perf_tick_us = 0;
-                                    self.perf_present_us = 0;
-                                }
+                        match renderer.render_frame(managed_active) {
+                            Err(err) => {
+                                crate::android_log_error(&format!("Unbound: frame error: {err:#}"));
                             }
-                            if self.frame_count == 1 || self.frame_count == 30 {
-                                crate::android_log_info(&format!(
-                                    "Unbound: rendered frame {}",
-                                    self.frame_count
-                                ));
+                            Ok((pres_frames, pres_us)) => {
+                                self.frame_count += 1;
+                                if self.frame_count > 1 {
+                                    unbound_graphics::stage_profile::maybe_emit_burst();
+                                    self.perf_window_frames += 1;
+                                    self.perf_tick_us += tick_us;
+                                    self.perf_present_frames += pres_frames;
+                                    self.perf_present_us += pres_us;
+                                    if self.perf_window_frames >= 300 {
+                                        let n = f64::from(self.perf_window_frames);
+                                        let present_avg = if self.perf_present_frames > 0 {
+                                            self.perf_present_us as f64
+                                                / (1000.0 * self.perf_present_frames as f64)
+                                        } else {
+                                            0.0
+                                        };
+                                        crate::android_log_info(&format!(
+                                            "Unbound: frame_perf n={} tick_avg={:.2}ms present_avg={:.2}ms",
+                                            self.frame_count,
+                                            self.perf_tick_us as f64 / (1000.0 * n),
+                                            present_avg,
+                                        ));
+                                        self.perf_window_frames = 0;
+                                        self.perf_tick_us = 0;
+                                        self.perf_present_frames = 0;
+                                        self.perf_present_us = 0;
+                                    }
+                                }
+                                if self.frame_count == 1 || self.frame_count == 30 {
+                                    crate::android_log_info(&format!(
+                                        "Unbound: rendered frame {}",
+                                        self.frame_count
+                                    ));
+                                }
                             }
                         }
                     }
@@ -531,6 +539,9 @@ mod app_loop {
                 managed.shutdown();
             }
             crate::audio::shutdown_device();
+            if let Some(renderer) = &self.renderer {
+                renderer.flush();
+            }
             plugins::shutdown_plugins();
             self.renderer = None;
             self.window = None;

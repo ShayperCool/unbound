@@ -1,7 +1,7 @@
 //! Unified Android rendering runtime backed by `unbound-render` (`GpuBackend` + `UnityRenderer` +
 //! `SurfacePresenter`) and host-precompiled `shaders.ushader` bundles on Vulkan / OpenGL ES 3.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 static GPU_SHADER_CAPS: AtomicU32 = AtomicU32::new(0);
@@ -21,9 +21,9 @@ use crate::asset_pack::AndroidPackManifest;
 use crate::plugins;
 #[cfg(target_os = "android")]
 use unbound_render::{
-    backend::GpuBackend,
+    backend::{GpuBackend, RenderThreadPresenter},
     device::RenderResources,
-    executor::Presented,
+    executor::{Presented, UnityRenderer},
     protocol::RenderBackend,
     surface::{PresentMode, SurfacePresenter},
 };
@@ -73,6 +73,108 @@ pub fn gpu_vendor_name(vendor_id: u32) -> String {
     }
 }
 
+/// Parses `UNBOUND_ANDROID_DIRECT_RENDER` (`1`/`true`/`yes` forces single-threaded direct
+/// rendering on `android_main` as a debug escape hatch; default `false` runs rendering and
+/// swapchain presentation on the dedicated `"Unbound Render"` thread).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn android_direct_render_env(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
+}
+
+#[cfg(target_os = "android")]
+fn android_direct_render_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        android_direct_render_env(
+            std::env::var("UNBOUND_ANDROID_DIRECT_RENDER")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Lock-free atomic presentation counters written on `"Unbound Render"` and polled on
+/// `android_main` for `frame_perf` / first-frame telemetry without touching EGL/GLES.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct PresentTelemetry {
+    total_frames: AtomicU64,
+    /// Packed `(window_frames_u16 << 48) | window_present_us_u48` so `take_window()` snapshots
+    /// frame count and accumulated present time atomically with zero cross-field skew.
+    window_packed: AtomicU64,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl PresentTelemetry {
+    const WINDOW_US_BITS: u32 = 48;
+    const WINDOW_US_MASK: u64 = (1u64 << Self::WINDOW_US_BITS) - 1;
+
+    pub(crate) fn record_present(&self, present_us: u64) -> u64 {
+        let mut cur = self.window_packed.load(Ordering::Relaxed);
+        loop {
+            let frames = (cur >> Self::WINDOW_US_BITS).saturating_add(1).min(0xFFFF);
+            let us = (cur & Self::WINDOW_US_MASK)
+                .saturating_add(present_us)
+                .min(Self::WINDOW_US_MASK);
+            let next = (frames << Self::WINDOW_US_BITS) | us;
+            match self.window_packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        self.total_frames.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn take_window(&self) -> (u64, u64) {
+        let packed = self.window_packed.swap(0, Ordering::AcqRel);
+        (
+            packed >> Self::WINDOW_US_BITS,
+            packed & Self::WINDOW_US_MASK,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_frames(&self) -> u64 {
+        self.total_frames.load(Ordering::Acquire)
+    }
+}
+
+/// Wait-free packed `(width, height)` mirror updated on `android_main` and `"Unbound Render"`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct AtomicSurfaceSize(AtomicU64);
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl AtomicSurfaceSize {
+    pub(crate) fn new(w: u32, h: u32) -> Self {
+        Self(AtomicU64::new(Self::pack(w.max(1), h.max(1))))
+    }
+
+    #[inline]
+    fn pack(w: u32, h: u32) -> u64 {
+        ((u64::from(w)) << 32) | u64::from(h)
+    }
+
+    #[inline]
+    pub(crate) fn store(&self, w: u32, h: u32) {
+        self.0
+            .store(Self::pack(w.max(1), h.max(1)), Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn load(&self) -> (u32, u32) {
+        let packed = self.0.load(Ordering::Acquire);
+        ((packed >> 32) as u32, packed as u32)
+    }
+}
+
 #[cfg(target_os = "android")]
 struct GlobalAndroidRender {
     backend: Arc<GpuBackend>,
@@ -83,7 +185,9 @@ struct GlobalAndroidRender {
 impl Default for GlobalAndroidRender {
     fn default() -> Self {
         let backend = Arc::new(GpuBackend::new());
-        backend.enable_direct_mode();
+        if android_direct_render_enabled() {
+            backend.enable_direct_mode();
+        }
         Self {
             backend,
             latest: Arc::new(Mutex::new(None)),
@@ -105,6 +209,15 @@ fn backend_arc() -> Arc<GpuBackend> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .backend
+        .clone()
+}
+
+#[cfg(target_os = "android")]
+fn latest_arc() -> Arc<Mutex<Option<Presented>>> {
+    global_render()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .latest
         .clone()
 }
 
@@ -602,13 +715,282 @@ pub(crate) fn android_present_policy_for_vsync_count(vsync_count: i32) -> Androi
     }
 }
 
+#[cfg(target_os = "android")]
+struct AndroidRenderInitResult {
+    resources: RenderResources,
+    presenter: SurfacePresenter,
+    renderer: UnityRenderer,
+    backend_kind: wgpu::Backend,
+    gpu_identity: AndroidGpuIdentity,
+    surface_size: (u32, u32),
+}
+
+/// Initializes the Android GPU device, surface presenter, and `UnityRenderer` (called exclusively
+/// inside `"Unbound Render"` in threaded mode, or on `android_main` when
+/// `UNBOUND_ANDROID_DIRECT_RENDER=1` is set).
+#[cfg(target_os = "android")]
+#[allow(clippy::too_many_arguments)]
+fn init_android_render_stack(
+    window: Arc<Window>,
+    physical_size: (u32, u32),
+    cache_dir: Option<std::path::PathBuf>,
+    backend_order: Vec<MobileBackend>,
+    allow_software_vulkan: bool,
+    surface_options: unbound_render::device::MobileSurfaceOptions,
+    color_space: i32,
+    android_app: AndroidApp,
+    build_id: String,
+    unity_version: String,
+    shader_load: Option<std::thread::JoinHandle<()>>,
+    backend: Arc<GpuBackend>,
+    latest: Arc<Mutex<Option<Presented>>>,
+    mode_label: &'static str,
+) -> Result<AndroidRenderInitResult> {
+    let gpu_span = unbound_graphics::stage_profile::StageSpan::begin();
+    let (resources, surface) = select_mobile_backend(
+        &backend_order,
+        allow_software_vulkan,
+        |mb| {
+            let win = window.clone();
+            let (resources, surface) =
+                unbound_render::device::initialize_mobile_surface_renderer_with_options(
+                    mb.to_wgpu(),
+                    |instance| instance.create_surface(win).map_err(anyhow::Error::from),
+                    cache_dir.as_deref(),
+                    surface_options,
+                )?;
+            let meta = SelectedAdapterMeta {
+                device_type: AdapterDeviceKind::from(resources.adapter_info.device_type),
+                name: resources.adapter_info.name.clone(),
+            };
+            Ok(((resources, surface), meta))
+        },
+        |is_warn, msg| {
+            if is_warn {
+                crate::android_log_warn(msg);
+            } else {
+                crate::android_log_info(msg);
+            }
+        },
+    )?;
+
+    let backend_kind = resources.adapter_info.backend;
+    let (renderer_id, device_type_name) = match backend_kind {
+        wgpu::Backend::Vulkan => (unbound_plugin_api::RENDERER_VULKAN, "Vulkan"),
+        _ => (unbound_plugin_api::RENDERER_OPENGLES30, "OpenGLES3"),
+    };
+    // Android's host-precompiled `shaders.ushader` bundle is compiled with Vulkan conventions
+    // (reversed-Z and top-down wgpu NDC, which wgpu's GL backend translates automatically),
+    // so both Vulkan and GLES3 runtime paths must use `GraphicsDevice::Vulkan` conventions.
+    // Shadow comparison strictness in `unbound_render` is gated on `adapter_info.backend ==
+    // wgpu::Backend::Vulkan`, so GLES3 retains inclusive `GL_GEQUAL` shadow comparison.
+    unbound_graphics::set_current_device(unbound_graphics::GraphicsDevice::Vulkan);
+    plugins::init_graphics_interface(renderer_id);
+    if backend_kind == wgpu::Backend::Vulkan {
+        expose_vulkan_handles(&resources.device, &resources.queue);
+    }
+
+    let initial_present_mode =
+        android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count())
+            .to_surface_mode();
+    let prefer_srgb = color_space == 1;
+    let presenter = SurfacePresenter::new_with_color_space(
+        &resources,
+        surface,
+        physical_size,
+        initial_present_mode,
+        prefer_srgb,
+    )?;
+    let surface_size = presenter.surface_size();
+    gpu_span.finish("gpu_device_init");
+
+    if let Some(handle) = shader_load
+        && handle.join().is_err()
+    {
+        crate::android_log_warn(
+            "Unbound: background shader bundle loader panicked; retrying on render thread",
+        );
+        load_precompiled_shaders_from_apk(&android_app, &build_id, &unity_version);
+    }
+
+    // Every newly created `wgpu::Device` (initial launch, resume fallback, or Activity
+    // recreation in the same process) clears `latest` so `present_frame` never binds a
+    // `TextureView` created on a previous device.
+    *latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let precompiled = precompiled_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .precompiled
+        .clone();
+    backend.set_gpu_upload_flusher(
+        resources.device.clone(),
+        resources.queue.clone(),
+        backend_kind,
+    );
+    let (renderer, mut caps) = unbound_render::create_unity_renderer_with_color_space(
+        &resources,
+        &backend,
+        &[],
+        None,
+        precompiled,
+        latest,
+        None,
+        false,
+        color_space,
+    );
+    // When the adapter cannot render to signed-normalized GBuffer normal targets
+    // (`Rgba8Snorm`), cap `max_color_targets` to 4 so URP uses Forward rendering
+    // instead of corrupting signed normals in a 5-MRT Deferred GBuffer.
+    let snorm_renderable = resources
+        .adapter
+        .get_texture_format_features(wgpu::TextureFormat::Rgba8Snorm)
+        .allowed_usages
+        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
+    if !snorm_renderable {
+        caps.max_color_targets = caps.max_color_targets.min(4);
+    }
+    GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
+    crate::android_log_info(&format!(
+        "Unbound: installed unified Android renderer (mode={mode_label}, backend={backend_kind:?}, max_color_targets={}, limits_bytes_per_sample={}, snorm_renderable={}, msaa_mask=0x{:x})",
+        caps.max_color_targets,
+        resources
+            .device
+            .limits()
+            .max_color_attachment_bytes_per_sample,
+        snorm_renderable,
+        caps.msaa_sample_mask,
+    ));
+
+    let info = &resources.adapter_info;
+    let memory_mb = query_android_gpu_memory_mb(&resources.device);
+    let gpu_identity = AndroidGpuIdentity {
+        device_type: device_type_name,
+        name: info.name.clone(),
+        vendor: gpu_vendor_name(info.vendor),
+        version: if info.driver_info.is_empty() {
+            format!("{:?}", info.backend)
+        } else {
+            info.driver_info.clone()
+        },
+        vendor_id: info.vendor as i32,
+        device_id: info.device as i32,
+        memory_mb,
+    };
+    set_gpu_identity(Some(gpu_identity.clone()));
+
+    Ok(AndroidRenderInitResult {
+        resources,
+        presenter,
+        renderer,
+        backend_kind,
+        gpu_identity,
+        surface_size,
+    })
+}
+
+/// Swapchain presenter + GPU device resources owned exclusively on `"Unbound Render"`.
+///
+/// Keeping `SurfacePresenter` on the exact same thread as `UnityRenderer` enforces EGL's
+/// single-thread `EGLContext` affinity (create, draw, blit, swap, suspend, recreate, and destroy
+/// all run on `"Unbound Render"`).
+#[cfg(target_os = "android")]
+struct AndroidRenderThreadPresenter {
+    presenter: Option<SurfacePresenter>,
+    resources: RenderResources,
+    latest: Arc<Mutex<Option<Presented>>>,
+    telemetry: Arc<PresentTelemetry>,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidRenderThreadPresenter {
+    fn sync_present_mode(&mut self) {
+        if let Some(sp) = self.presenter.as_mut() {
+            let desired =
+                android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count())
+                    .to_surface_mode();
+            sp.set_present_mode(desired);
+        }
+    }
+
+    fn present_latest(&mut self) {
+        let Some(sp) = self.presenter.as_mut() else {
+            return;
+        };
+        if !sp.has_surface() {
+            return;
+        }
+        let desired =
+            android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count())
+                .to_surface_mode();
+        sp.set_present_mode(desired);
+        let frame = self
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let t0 = std::time::Instant::now();
+        if sp.present_frame_direct(frame.as_ref()) {
+            let pres_us = t0.elapsed().as_micros() as u64;
+            let count = self.telemetry.record_present(pres_us);
+            if count == 1 {
+                unbound_graphics::stage_profile::emit_first_frame_present(pres_us as f64 / 1000.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl RenderThreadPresenter<UnityRenderer> for AndroidRenderThreadPresenter {
+    fn on_end_frame(&mut self, _renderer: &mut UnityRenderer, _end_frames: usize) {
+        self.present_latest();
+    }
+
+    fn on_before_renderer_drop(&mut self) {
+        // Destroy `EGLSurface` / `VkSurfaceKHR` and release the `Arc<Window>` inside
+        // `wgpu::Surface` strictly BEFORE `UnityRenderer` and `RenderResources` drop.
+        self.presenter = None;
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for AndroidRenderThreadPresenter {
+    fn drop(&mut self) {
+        self.presenter = None;
+        if self.resources.adapter_info.backend == wgpu::Backend::Vulkan {
+            plugins::vulkan::detach_device();
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+enum AndroidRenderMode {
+    /// Dedicated `"Unbound Render"` thread owns `UnityRenderer`, `SurfacePresenter`, and
+    /// `RenderResources` (default on Android GLES and Vulkan).
+    Threaded {
+        backend: Arc<GpuBackend>,
+        telemetry: Arc<PresentTelemetry>,
+        surface_size: Arc<AtomicSurfaceSize>,
+    },
+    /// Legacy single-threaded `android_main` escape hatch (`UNBOUND_ANDROID_DIRECT_RENDER=1`).
+    Direct {
+        backend: Arc<GpuBackend>,
+        presenter: Option<SurfacePresenter>,
+        resources: RenderResources,
+        latest: Arc<Mutex<Option<Presented>>>,
+        telemetry: Arc<PresentTelemetry>,
+    },
+}
+
 /// Unified Android surface + `unbound-render` host driven by `UnboundAndroidApp`.
 #[cfg(target_os = "android")]
 pub struct AndroidUnifiedRenderer {
-    resources: RenderResources,
-    presenter: SurfacePresenter,
+    mode: AndroidRenderMode,
+    backend_kind: wgpu::Backend,
     gpu_identity: AndroidGpuIdentity,
-    latest: Arc<Mutex<Option<Presented>>>,
 }
 
 #[cfg(target_os = "android")]
@@ -632,165 +1014,107 @@ impl AndroidUnifiedRenderer {
             })
         });
 
+        // Query physical window dimensions on `android_main` before handing `Arc<Window>` to
+        // `"Unbound Render"`, so the render thread never calls back into winit/JNI queries.
         let size = window.inner_size();
-        let w = size.width.max(1);
-        let h = size.height.max(1);
+        let physical_size = (size.width.max(1), size.height.max(1));
         let cache_dir = android_app.internal_data_path();
-
         let backend_order = effective_backend_order(&manifest.graphics_apis);
         let allow_software_vulkan = unbound_render::device::software_gpu();
-        let gpu_span = unbound_graphics::stage_profile::StageSpan::begin();
         let surface_options = unbound_render::device::MobileSurfaceOptions {
             use_32_bit_display_buffer: manifest.use_32_bit_display_buffer,
         };
-        let (resources, surface) = select_mobile_backend(
-            &backend_order,
-            allow_software_vulkan,
-            |backend| {
-                let win = window.clone();
-                let (resources, surface) =
-                    unbound_render::device::initialize_mobile_surface_renderer_with_options(
-                        backend.to_wgpu(),
-                        |instance| instance.create_surface(win).map_err(anyhow::Error::from),
-                        cache_dir.as_deref(),
-                        surface_options,
-                    )?;
-                let meta = SelectedAdapterMeta {
-                    device_type: AdapterDeviceKind::from(resources.adapter_info.device_type),
-                    name: resources.adapter_info.name.clone(),
+        let color_space = manifest.color_space;
+        let build_id = manifest.build_id.clone();
+        let unity_version = manifest.unity_version.clone();
+        let app_clone = android_app.clone();
+        let backend = backend_arc();
+        let latest = latest_arc();
+
+        if android_direct_render_enabled() {
+            backend.enable_direct_mode();
+            let init = init_android_render_stack(
+                window,
+                physical_size,
+                cache_dir,
+                backend_order,
+                allow_software_vulkan,
+                surface_options,
+                color_space,
+                app_clone,
+                build_id,
+                unity_version,
+                shader_load,
+                Arc::clone(&backend),
+                Arc::clone(&latest),
+                "direct",
+            )?;
+            backend.install(init.renderer);
+            return Ok(Self {
+                mode: AndroidRenderMode::Direct {
+                    backend,
+                    presenter: Some(init.presenter),
+                    resources: init.resources,
+                    latest,
+                    telemetry: Arc::new(PresentTelemetry::default()),
+                },
+                backend_kind: init.backend_kind,
+                gpu_identity: init.gpu_identity,
+            });
+        }
+
+        let telemetry = Arc::new(PresentTelemetry::default());
+        let rt_telemetry = Arc::clone(&telemetry);
+        let rt_backend = Arc::clone(&backend);
+        let rt_latest = Arc::clone(&latest);
+        let (backend_kind, gpu_identity, surface_size_vals) =
+            backend.install_on_render_thread(move || {
+                let init = init_android_render_stack(
+                    window,
+                    physical_size,
+                    cache_dir,
+                    backend_order,
+                    allow_software_vulkan,
+                    surface_options,
+                    color_space,
+                    app_clone,
+                    build_id,
+                    unity_version,
+                    shader_load,
+                    rt_backend,
+                    Arc::clone(&rt_latest),
+                    "threaded",
+                )?;
+                let rt_presenter = AndroidRenderThreadPresenter {
+                    presenter: Some(init.presenter),
+                    resources: init.resources,
+                    latest: rt_latest,
+                    telemetry: rt_telemetry,
                 };
-                Ok(((resources, surface), meta))
-            },
-            |is_warn, msg| {
-                if is_warn {
-                    crate::android_log_warn(msg);
-                } else {
-                    crate::android_log_info(msg);
-                }
-            },
-        )?;
+                Ok::<_, anyhow::Error>((
+                    init.renderer,
+                    Box::new(rt_presenter) as Box<dyn RenderThreadPresenter<UnityRenderer>>,
+                    (init.backend_kind, init.gpu_identity, init.surface_size),
+                ))
+            })?;
 
-        let (renderer_id, device_type_name) = match resources.adapter_info.backend {
-            wgpu::Backend::Vulkan => (unbound_plugin_api::RENDERER_VULKAN, "Vulkan"),
-            _ => (unbound_plugin_api::RENDERER_OPENGLES30, "OpenGLES3"),
-        };
-        // Android's host-precompiled `shaders.ushader` bundle is compiled with Vulkan conventions
-        // (reversed-Z and top-down wgpu NDC, which wgpu's GL backend translates automatically),
-        // so both Vulkan and GLES3 runtime paths must use `GraphicsDevice::Vulkan` conventions.
-        // Shadow comparison strictness in `unbound_render` is gated on `adapter_info.backend ==
-        // wgpu::Backend::Vulkan`, so GLES3 retains inclusive `GL_GEQUAL` shadow comparison.
-        unbound_graphics::set_current_device(unbound_graphics::GraphicsDevice::Vulkan);
-        plugins::init_graphics_interface(renderer_id);
-        if resources.adapter_info.backend == wgpu::Backend::Vulkan {
-            expose_vulkan_handles(&resources.device, &resources.queue);
-        }
-
-        let initial_present_mode =
-            android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count())
-                .to_surface_mode();
-        let prefer_srgb = manifest.color_space == 1;
-        let presenter = SurfacePresenter::new_with_color_space(
-            &resources,
-            surface,
-            (w, h),
-            initial_present_mode,
-            prefer_srgb,
-        )?;
-        gpu_span.finish("gpu_device_init");
-
-        if let Some(handle) = shader_load
-            && handle.join().is_err()
-        {
-            crate::android_log_warn(
-                "Unbound: background shader bundle loader panicked; retrying on main thread",
-            );
-            load_precompiled_shaders_from_apk(
-                android_app,
-                &manifest.build_id,
-                &manifest.unity_version,
-            );
-        }
-
-        let latest = {
-            // Every newly created `wgpu::Device` (initial launch, resume fallback, or Activity
-            // recreation in the same process) clears `latest` and reinstalls `UnityRenderer` so
-            // `present_frame` never binds a `TextureView` created on a previous device.
-            let global = global_render().lock().unwrap_or_else(|e| e.into_inner());
-            *global.latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let precompiled = precompiled_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .precompiled
-                .clone();
-            global.backend.enable_direct_mode();
-            global.backend.set_gpu_upload_flusher(
-                resources.device.clone(),
-                resources.queue.clone(),
-                resources.adapter_info.backend,
-            );
-            let mut caps = unbound_render::install_unity_renderer_with_color_space(
-                &resources,
-                &global.backend,
-                &[],
-                None,
-                precompiled,
-                global.latest.clone(),
-                None,
-                false,
-                manifest.color_space,
-            );
-            // When the adapter cannot render to signed-normalized GBuffer normal targets
-            // (`Rgba8Snorm`), cap `max_color_targets` to 4 so URP uses Forward rendering
-            // instead of corrupting signed normals in a 5-MRT Deferred GBuffer.
-            let snorm_renderable = resources
-                .adapter
-                .get_texture_format_features(wgpu::TextureFormat::Rgba8Snorm)
-                .allowed_usages
-                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
-            if !snorm_renderable {
-                caps.max_color_targets = caps.max_color_targets.min(4);
-            }
-            GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
-            crate::android_log_info(&format!(
-                "Unbound: installed unified Android renderer (max_color_targets={}, limits_bytes_per_sample={}, snorm_renderable={}, msaa_mask=0x{:x})",
-                caps.max_color_targets,
-                resources
-                    .device
-                    .limits()
-                    .max_color_attachment_bytes_per_sample,
-                snorm_renderable,
-                caps.msaa_sample_mask,
-            ));
-            global.latest.clone()
-        };
-
-        let info = &resources.adapter_info;
-        let memory_mb = query_android_gpu_memory_mb(&resources.device);
-        let gpu_identity = AndroidGpuIdentity {
-            device_type: device_type_name,
-            name: info.name.clone(),
-            vendor: gpu_vendor_name(info.vendor),
-            version: if info.driver_info.is_empty() {
-                format!("{:?}", info.backend)
-            } else {
-                info.driver_info.clone()
-            },
-            vendor_id: info.vendor as i32,
-            device_id: info.device as i32,
-            memory_mb,
-        };
-        set_gpu_identity(Some(gpu_identity.clone()));
-
+        let surface_size = Arc::new(AtomicSurfaceSize::new(
+            surface_size_vals.0,
+            surface_size_vals.1,
+        ));
         Ok(Self {
-            resources,
-            presenter,
+            mode: AndroidRenderMode::Threaded {
+                backend,
+                telemetry,
+                surface_size,
+            },
+            backend_kind,
             gpu_identity,
-            latest,
         })
     }
 
     pub fn backend(&self) -> wgpu::Backend {
-        self.resources.adapter_info.backend
+        self.backend_kind
     }
 
     pub fn gpu_identity(&self) -> &AndroidGpuIdentity {
@@ -798,52 +1122,213 @@ impl AndroidUnifiedRenderer {
     }
 
     pub fn surface_size(&self) -> (u32, u32) {
-        self.presenter.surface_size()
+        match &self.mode {
+            AndroidRenderMode::Threaded { surface_size, .. } => surface_size.load(),
+            AndroidRenderMode::Direct { presenter, .. } => presenter
+                .as_ref()
+                .map_or((1, 1), SurfacePresenter::surface_size),
+        }
+    }
+
+    pub fn flush(&self) {
+        match &self.mode {
+            AndroidRenderMode::Threaded { backend, .. }
+            | AndroidRenderMode::Direct { backend, .. } => backend.flush(),
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.presenter.resize(width, height);
+        let w = width.max(1);
+        let h = height.max(1);
+        match &mut self.mode {
+            AndroidRenderMode::Threaded {
+                backend,
+                surface_size,
+                ..
+            } => {
+                surface_size.store(w, h);
+                backend.post_with_presenter(move |_renderer, presenter| {
+                    if let Some(p) = presenter.and_then(|p| {
+                        p.as_any_mut()
+                            .downcast_mut::<AndroidRenderThreadPresenter>()
+                    }) && let Some(sp) = p.presenter.as_mut()
+                    {
+                        sp.resize(w, h);
+                    }
+                });
+            }
+            AndroidRenderMode::Direct { presenter, .. } => {
+                if let Some(sp) = presenter.as_mut() {
+                    sp.resize(w, h);
+                }
+            }
+        }
     }
 
+    /// Synchronous barrier that drains any in-flight frame, notifies plugins of surface loss,
+    /// and destroys `EGLSurface` / `VkSurfaceKHR` on `"Unbound Render"` before `suspended()`
+    /// drops `self.window`.
     pub fn suspend_surface(&mut self) {
-        plugins::notify_before_reset();
-        self.presenter.suspend_surface();
+        match &mut self.mode {
+            AndroidRenderMode::Threaded { backend, .. } => {
+                let _ = backend.call_with_presenter(|renderer, presenter| {
+                    renderer.flush_deferred();
+                    plugins::notify_before_reset();
+                    if let Some(p) = presenter.and_then(|p| {
+                        p.as_any_mut()
+                            .downcast_mut::<AndroidRenderThreadPresenter>()
+                    }) && let Some(sp) = p.presenter.as_mut()
+                    {
+                        sp.suspend_surface();
+                    }
+                });
+            }
+            AndroidRenderMode::Direct { presenter, .. } => {
+                plugins::notify_before_reset();
+                if let Some(sp) = presenter.as_mut() {
+                    sp.suspend_surface();
+                }
+            }
+        }
     }
 
-    fn sync_present_mode(&mut self) {
-        let desired =
-            android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count())
-                .to_surface_mode();
-        self.presenter.set_present_mode(desired);
-    }
-
+    /// Synchronous barrier that creates a fresh `wgpu::Surface` and reconfigures
+    /// `SurfacePresenter` on `"Unbound Render"`, then notifies plugins of reset completion.
     pub fn recreate_surface(&mut self, window: Arc<Window>) -> Result<()> {
         let size = window.inner_size();
-        let surface = self.resources.instance.create_surface(window)?;
-        self.sync_present_mode();
-        self.presenter
-            .recreate_surface(surface, (size.width.max(1), size.height.max(1)))?;
-        plugins::notify_after_reset();
-        Ok(())
+        let physical_size = (size.width.max(1), size.height.max(1));
+        match &mut self.mode {
+            AndroidRenderMode::Threaded {
+                backend,
+                surface_size,
+                ..
+            } => {
+                let result = backend.call_with_presenter(move |_renderer, presenter| {
+                    let p = presenter
+                        .and_then(|p| {
+                            p.as_any_mut()
+                                .downcast_mut::<AndroidRenderThreadPresenter>()
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Android render-thread presenter is not installed")
+                        })?;
+                    let surface = p.resources.instance.create_surface(window)?;
+                    p.sync_present_mode();
+                    let sp = p
+                        .presenter
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("SurfacePresenter already torn down"))?;
+                    sp.recreate_surface(surface, physical_size)?;
+                    let new_size = sp.surface_size();
+                    plugins::notify_after_reset();
+                    Ok::<(u32, u32), anyhow::Error>(new_size)
+                });
+                match result {
+                    Some(Ok((w, h))) => {
+                        surface_size.store(w, h);
+                        Ok(())
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Err(anyhow::anyhow!("Android render thread stopped")),
+                }
+            }
+            AndroidRenderMode::Direct {
+                presenter,
+                resources,
+                ..
+            } => {
+                let surface = resources.instance.create_surface(window)?;
+                let desired = android_present_policy_for_vsync_count(
+                    unbound_mobile_runtime::rpc::vsync_count(),
+                )
+                .to_surface_mode();
+                let sp = presenter
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("SurfacePresenter already torn down"))?;
+                sp.set_present_mode(desired);
+                sp.recreate_surface(surface, physical_size)?;
+                plugins::notify_after_reset();
+                Ok(())
+            }
+        }
     }
 
-    pub fn render_frame(&mut self) -> Result<()> {
-        self.sync_present_mode();
-        let frame = self
-            .latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let _ = self.presenter.present_frame_direct(frame.as_ref());
-        Ok(())
+    /// Returns `(presented_frames_delta, present_us_delta)` for `frame_perf` telemetry.
+    ///
+    /// In threaded mode (default), `"Unbound Render"` presents each frame immediately after
+    /// `Command::EndFrame` execution, so this is a wait-free atomic telemetry check on
+    /// `android_main` (with zero EGL calls). In direct mode (`UNBOUND_ANDROID_DIRECT_RENDER=1`),
+    /// presents synchronously on `android_main`.
+    pub fn render_frame(&mut self, managed_active: bool) -> Result<(u64, u64)> {
+        match &mut self.mode {
+            AndroidRenderMode::Threaded {
+                backend, telemetry, ..
+            } => {
+                if !managed_active {
+                    backend.post_with_presenter(|_renderer, presenter| {
+                        if let Some(p) = presenter.and_then(|p| {
+                            p.as_any_mut()
+                                .downcast_mut::<AndroidRenderThreadPresenter>()
+                        }) {
+                            p.present_latest();
+                        }
+                    });
+                }
+                Ok(telemetry.take_window())
+            }
+            AndroidRenderMode::Direct {
+                presenter,
+                latest,
+                telemetry,
+                ..
+            } => {
+                let Some(sp) = presenter.as_mut() else {
+                    return Ok((0, 0));
+                };
+                let desired = android_present_policy_for_vsync_count(
+                    unbound_mobile_runtime::rpc::vsync_count(),
+                )
+                .to_surface_mode();
+                sp.set_present_mode(desired);
+                let frame = latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let t0 = std::time::Instant::now();
+                if sp.present_frame_direct(frame.as_ref()) {
+                    let pres_us = t0.elapsed().as_micros() as u64;
+                    let count = telemetry.record_present(pres_us);
+                    if count == 1 {
+                        unbound_graphics::stage_profile::emit_first_frame_present(
+                            pres_us as f64 / 1000.0,
+                        );
+                    }
+                    Ok(telemetry.take_window())
+                } else {
+                    Ok((0, 0))
+                }
+            }
+        }
     }
 }
 
 #[cfg(target_os = "android")]
 impl Drop for AndroidUnifiedRenderer {
     fn drop(&mut self) {
-        if self.resources.adapter_info.backend == wgpu::Backend::Vulkan {
-            plugins::vulkan::detach_device();
+        match &mut self.mode {
+            AndroidRenderMode::Threaded { backend, .. } => {
+                // Drains FIFO, drops `SurfacePresenter` (destroying `EGLSurface`) BEFORE
+                // dropping `UnityRenderer` / `RenderResources`, and joins `"Unbound Render"`
+                // cleanly before `UnboundAndroidApp` drops `self.window`.
+                backend.shutdown_render_thread();
+            }
+            AndroidRenderMode::Direct {
+                presenter,
+                resources,
+                ..
+            } => {
+                *presenter = None;
+                if resources.adapter_info.backend == wgpu::Backend::Vulkan {
+                    plugins::vulkan::detach_device();
+                }
+            }
         }
     }
 }
@@ -1592,9 +2077,10 @@ pub extern "C" fn unbound_android_sprite_batch_end_frame(release_all: i32) {
 #[cfg(test)]
 mod selection_rules_tests {
     use super::{
-        AdapterDeviceKind, AndroidPresentPolicy, LazyShaderBundleOutcome, MobileBackend,
-        SelectedAdapterMeta, android_present_policy_for_vsync_count, effective_backend_order,
-        is_software_adapter, open_or_extract_lazy_shader_bundle, select_mobile_backend,
+        AdapterDeviceKind, AndroidPresentPolicy, AtomicSurfaceSize, LazyShaderBundleOutcome,
+        MobileBackend, PresentTelemetry, SelectedAdapterMeta, android_direct_render_env,
+        android_present_policy_for_vsync_count, effective_backend_order, is_software_adapter,
+        open_or_extract_lazy_shader_bundle, select_mobile_backend,
         selection_rules_for_unity_version,
     };
     use std::cell::Cell;
@@ -2207,5 +2693,43 @@ mod selection_rules_tests {
         assert_eq!(packed["x"], 8);
         assert_eq!(packed["y"], 4);
         assert_eq!(packed["z"], 2);
+    }
+
+    #[test]
+    fn android_direct_render_env_defaults_to_threaded_and_honors_escape_hatch() {
+        // Default (unset or falsy): dedicated "Unbound Render" thread is enabled.
+        assert!(!android_direct_render_env(None));
+        assert!(!android_direct_render_env(Some("")));
+        assert!(!android_direct_render_env(Some("0")));
+        assert!(!android_direct_render_env(Some("false")));
+        // Explicit escape hatch enables legacy direct mode on android_main.
+        assert!(android_direct_render_env(Some("1")));
+        assert!(android_direct_render_env(Some(" 1 ")));
+        assert!(android_direct_render_env(Some("true")));
+        assert!(android_direct_render_env(Some("TRUE")));
+        assert!(android_direct_render_env(Some("yes")));
+        assert!(android_direct_render_env(Some("YES")));
+    }
+
+    #[test]
+    fn present_telemetry_and_atomic_surface_size_track_render_thread_state() {
+        let telemetry = PresentTelemetry::default();
+        assert_eq!(telemetry.total_frames(), 0);
+        assert_eq!(telemetry.take_window(), (0, 0));
+
+        assert_eq!(telemetry.record_present(1_200), 1);
+        assert_eq!(telemetry.record_present(800), 2);
+        assert_eq!(telemetry.total_frames(), 2);
+        assert_eq!(telemetry.take_window(), (2, 2_000));
+        // Second drain is empty while total stays intact.
+        assert_eq!(telemetry.take_window(), (0, 0));
+        assert_eq!(telemetry.total_frames(), 2);
+
+        let size = AtomicSurfaceSize::new(0, 0);
+        assert_eq!(size.load(), (1, 1));
+        size.store(1080, 2400);
+        assert_eq!(size.load(), (1080, 2400));
+        size.store(2400, 1080);
+        assert_eq!(size.load(), (2400, 1080));
     }
 }
