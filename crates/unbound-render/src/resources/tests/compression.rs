@@ -1,4 +1,8 @@
 use super::*;
+use crate::resources::compression::{
+    can_upload_blocks_with_policy, mobile_non_hdr_block_decode_count,
+    resolve_block_packet_for_device,
+};
 
 #[test]
 fn imported_etc_selects_device_storage_and_keeps_the_retained_fallback() {
@@ -46,13 +50,36 @@ fn imported_etc_selects_device_storage_and_keeps_the_retained_fallback() {
             height: 2,
             ..packet
         };
+        // Non-block-multiple ETC2 uploads natively when ETC2 is supported on Vulkan/GLES/Metal.
+        let odd_native = resolve_block_packet(
+            &odd,
+            wgpu::Features::TEXTURE_COMPRESSION_ETC2 | wgpu::Features::TEXTURE_COMPRESSION_BC,
+        )
+        .unwrap();
         assert_eq!(
-            resolve_block_packet(
+            odd_native.format,
+            if colour {
+                texture_format::ETC_RGB_COLOR
+            } else {
+                texture_format::ETC_RGB_DATA
+            }
+        );
+        assert_eq!(odd_native.data, [0; 8]);
+        // Control: when non-multiple ETC2 is disabled or ETC2 is absent, odd packets decode safely.
+        assert_eq!(
+            resolve_block_packet_for_device(
                 &odd,
-                wgpu::Features::TEXTURE_COMPRESSION_ETC2 | wgpu::Features::TEXTURE_COMPRESSION_BC
+                wgpu::Features::TEXTURE_COMPRESSION_ETC2 | wgpu::Features::TEXTURE_COMPRESSION_BC,
+                false,
             )
             .unwrap()
             .data,
+            [2, 2, 2, 255].repeat(6)
+        );
+        assert_eq!(
+            resolve_block_packet(&odd, wgpu::Features::TEXTURE_COMPRESSION_BC)
+                .unwrap()
+                .data,
             [2, 2, 2, 255].repeat(6)
         );
     }
@@ -115,11 +142,18 @@ fn etc_upload_requires_etc2_and_retains_its_actual_block_size() {
             12,
             wgpu::Features::TEXTURE_COMPRESSION_BC
         ));
-        assert!(!can_upload_blocks(
+        assert!(can_upload_blocks(
             code,
             7,
             5,
             wgpu::Features::TEXTURE_COMPRESSION_ETC2
+        ));
+        assert!(!can_upload_blocks_with_policy(
+            code,
+            7,
+            5,
+            wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+            false
         ));
         let physical = copy_extent(format, true, [0, 0], [0, 0], [3, 1]).unwrap();
         assert_eq!((physical.width, physical.height), (4, 4));
@@ -561,7 +595,8 @@ fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
     use wgpu::Features as F;
     let all_mobile_features = F::TEXTURE_COMPRESSION_ETC2 | F::TEXTURE_COMPRESSION_ASTC;
 
-    // 1. NPOT ETC2 must never pass `can_upload_blocks`, even when ETC2 is advertised.
+    // 1. NPOT ETC2 uploads natively when TEXTURE_COMPRESSION_ETC2 is supported on Vulkan/GLES/Metal,
+    //    and falls back to software decode when ETC2 is absent or non-multiple ETC2 is disallowed.
     for (code, bw, bh, bpb, expected_rgba_fmt, w, h) in [
         (
             texture_format::ETC_RGB_COLOR,
@@ -570,7 +605,7 @@ fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
             8usize,
             texture_format::SRGB_RGBA8,
             137u32,
-            94u32,
+            91u32,
         ),
         (
             texture_format::ETC_RGBA_COLOR,
@@ -592,8 +627,16 @@ fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
         ),
     ] {
         assert!(
-            !can_upload_blocks(code, w as i32, h as i32, all_mobile_features),
-            "NPOT ETC2 {w}x{h} format code {code} must never pass can_upload_blocks"
+            can_upload_blocks(code, w as i32, h as i32, all_mobile_features),
+            "NPOT ETC2 {w}x{h} format code {code} must upload natively when ETC2 is supported"
+        );
+        assert!(
+            !can_upload_blocks(code, w as i32, h as i32, F::TEXTURE_COMPRESSION_ASTC),
+            "NPOT ETC2 {w}x{h} format code {code} must fall back without ETC2"
+        );
+        assert!(
+            !can_upload_blocks_with_policy(code, w as i32, h as i32, all_mobile_features, false),
+            "NPOT ETC2 {w}x{h} must fall back when backend forbids non-multiple ETC2"
         );
 
         let block_bytes = w.div_ceil(bw) as usize * h.div_ceil(bh) as usize * bpb;
@@ -608,11 +651,21 @@ fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
             ..owned::Texture::default()
         };
 
-        let resolved = resolve_block_packet(&pkt, all_mobile_features)
-            .expect("NPOT ETC2 packet must be decoded by resolve_block_packet");
-        assert_eq!(resolved.format, expected_rgba_fmt);
-        assert_eq!((resolved.width, resolved.height), (w as i32, h as i32));
-        assert_eq!(resolved.data.len(), (w as usize) * (h as usize) * 4);
+        assert!(
+            resolve_block_packet(&pkt, all_mobile_features).is_none(),
+            "NPOT ETC2 {w}x{h} must stay native when TEXTURE_COMPRESSION_ETC2 is supported"
+        );
+        let fallback = resolve_block_packet(&pkt, F::TEXTURE_COMPRESSION_ASTC)
+            .expect("NPOT ETC2 packet must decode when ETC2 is absent");
+        assert_eq!(fallback.format, expected_rgba_fmt);
+        assert_eq!((fallback.width, fallback.height), (w as i32, h as i32));
+        assert_eq!(fallback.data.len(), (w as usize) * (h as usize) * 4);
+
+        let disallowed = resolve_block_packet_for_device(&pkt, all_mobile_features, false)
+            .expect("NPOT ETC2 packet must decode when backend disallows non-multiple ETC2");
+        assert_eq!(disallowed.format, expected_rgba_fmt);
+        assert_eq!((disallowed.width, disallowed.height), (w as i32, h as i32));
+        assert_eq!(disallowed.data.len(), (w as usize) * (h as usize) * 4);
 
         let mobile = decode_blocks_mobile(&pkt)
             .unwrap_or_else(|e| panic!("decode_blocks_mobile failed for code {code} {w}x{h}: {e}"));
@@ -886,4 +939,518 @@ fn astc_all_six_footprints_hardware_and_software_fallback_decode_cleanly() {
             );
         }
     }
+}
+
+#[test]
+fn decode_blocks_mobile_tracks_non_hdr_expansion_counter() {
+    let before = mobile_non_hdr_block_decode_count();
+    let astc_256 = owned::Texture {
+        width: 256,
+        height: 256,
+        format: texture_format::ASTC_COLOR_FIRST + 2, // ASTC_6x6
+        mip_count: 1,
+        layers: 1,
+        dimension: 2,
+        data: vec![0u8; 256u32.div_ceil(6) as usize * 256u32.div_ceil(6) as usize * 16],
+        ..owned::Texture::default()
+    };
+    let etc_137 = owned::Texture {
+        width: 137,
+        height: 91,
+        format: texture_format::ETC_RGB_COLOR,
+        mip_count: 1,
+        layers: 1,
+        dimension: 2,
+        data: vec![0u8; 137u32.div_ceil(4) as usize * 91u32.div_ceil(4) as usize * 8],
+        ..owned::Texture::default()
+    };
+    let dec_astc = decode_blocks_mobile(&astc_256).expect("ASTC 6x6 256x256 decode");
+    assert_eq!(dec_astc.format, texture_format::SRGB_RGBA8);
+    let dec_etc = decode_blocks_mobile(&etc_137).expect("ETC2 137x91 decode");
+    assert_eq!(dec_etc.format, texture_format::SRGB_RGBA8);
+    let after = mobile_non_hdr_block_decode_count();
+    assert!(
+        after >= before + 2,
+        "decode_blocks_mobile must increment mobile_non_hdr_block_decode_count for non-HDR textures (before={before}, after={after})"
+    );
+}
+
+#[test]
+fn non_block_multiple_astc_and_etc2_upload_and_render_with_repeat_and_clamp() {
+    let _gpu_lock = crate::gpu_test_lock();
+
+    // Build a high-contrast quadrant + bright edge border pattern so any wrong row stride,
+    // padded-block extent leak, or broken Repeat/ClampToEdge wrap causes an immediate tile diff.
+    let build_pattern_rgba = |w: u32, h: u32| -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if x + 1 == w || y + 1 == h {
+                    [240, 240, 240, 255]
+                } else if x < w / 2 && y < h / 2 {
+                    [220, 40, 40, 255]
+                } else if x >= w / 2 && y < h / 2 {
+                    [40, 220, 40, 255]
+                } else if x < w / 2 && y >= h / 2 {
+                    [40, 60, 220, 255]
+                } else {
+                    [230, 210, 40, 255]
+                };
+                out.extend_from_slice(&px);
+            }
+        }
+        out
+    };
+
+    // Construct a patterned NPOT ETC2 RGB8 texture (137x91) using constant-color differential
+    // ETC2 blocks per 4x4 block (4 colored quadrants + bright edge blocks on right/bottom).
+    let build_etc2_rgb_pattern = |w: u32, h: u32| -> Vec<u8> {
+        let bx_count = w.div_ceil(4);
+        let by_count = h.div_ceil(4);
+        let mut blocks = Vec::with_capacity((bx_count * by_count * 8) as usize);
+        let make_block = |r5: u8, g5: u8, b5: u8| -> [u8; 8] {
+            // Differential mode (diff=1, flip=0), dR=dG=dB=0, table 0, all pixel indices = 0.
+            [r5 << 3, g5 << 3, b5 << 3, 0x02, 0, 0, 0, 0]
+        };
+        for by in 0..by_count {
+            for bx in 0..bx_count {
+                let blk = if bx + 1 == bx_count || by + 1 == by_count {
+                    make_block(30, 30, 30)
+                } else if bx < bx_count / 2 && by < by_count / 2 {
+                    make_block(28, 4, 4)
+                } else if bx >= bx_count / 2 && by < by_count / 2 {
+                    make_block(4, 28, 4)
+                } else if bx < bx_count / 2 && by >= by_count / 2 {
+                    make_block(4, 6, 28)
+                } else {
+                    make_block(29, 27, 4)
+                };
+                blocks.extend_from_slice(&blk);
+            }
+        }
+        blocks
+    };
+
+    // Prepare the 4 test packets + their decoded ground-truth RGBA images.
+    let mut packets: Vec<(&str, owned::Texture, Vec<u8>, wgpu::TextureFormat)> = Vec::new();
+    for (name, w, h) in [
+        ("ASTC_6x6_256x256", 256u32, 256u32),
+        ("ASTC_6x6_512x512", 512, 512),
+        ("ASTC_6x6_137x91", 137, 91),
+    ] {
+        let src = build_pattern_rgba(w, h);
+        let blocks = unbound_assets::texture::compress_astc_rgba(&src, w, h, 6, 50)
+            .expect("encode ASTC 6x6 blocks");
+        let pkt = owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            format: texture_format::ASTC_DATA_FIRST + 2, // ASTC 6x6 linear
+            mip_count: 1,
+            layers: 1,
+            dimension: 2,
+            data: blocks,
+            ..owned::Texture::default()
+        };
+        let truth = decode_blocks_mobile(&pkt).expect("decode ASTC ground truth");
+        packets.push((
+            name,
+            pkt,
+            truth.data,
+            wgpu::TextureFormat::Astc {
+                block: wgpu::AstcBlock::B6x6,
+                channel: wgpu::AstcChannel::Unorm,
+            },
+        ));
+    }
+    {
+        let (w, h) = (137u32, 91u32);
+        let blocks = build_etc2_rgb_pattern(w, h);
+        let pkt = owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            format: texture_format::ETC_RGB_DATA, // ETC2 RGB8 linear
+            mip_count: 1,
+            layers: 1,
+            dimension: 2,
+            data: blocks,
+            ..owned::Texture::default()
+        };
+        let truth = decode_blocks_mobile(&pkt).expect("decode ETC2 ground truth");
+        packets.push((
+            "ETC2_137x91",
+            pkt,
+            truth.data,
+            wgpu::TextureFormat::Etc2Rgb8Unorm,
+        ));
+    }
+
+    // Probe both PRIMARY (Vulkan/Metal/DX12) and GL (OpenGL/GLES) backends so native compressed
+    // hardware paths AND software fallback paths are exercised wherever the host driver supports them.
+    let mut tested_adapters = 0usize;
+    for backends in [wgpu::Backends::PRIMARY, wgpu::Backends::GL] {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Ok(adapter) =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
+            continue;
+        };
+        let wanted = wgpu::Features::TEXTURE_COMPRESSION_ASTC
+            | wgpu::Features::TEXTURE_COMPRESSION_ETC2
+            | wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let required_features = adapter.features() & wanted;
+        let Ok((device, queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("compression-gpu-test"),
+                required_features,
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+        else {
+            continue;
+        };
+        tested_adapters += 1;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compressed-wrap-readback"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                struct Params { uv_min: vec2<f32>, uv_scale: vec2<f32> };
+                @group(0) @binding(0) var tex: texture_2d<f32>;
+                @group(0) @binding(1) var samp: sampler;
+                @group(0) @binding(2) var<uniform> params: Params;
+
+                struct VsOut {
+                    @builtin(position) pos: vec4<f32>,
+                    @location(0) uv: vec2<f32>,
+                };
+
+                @vertex
+                fn vs(@builtin(vertex_index) vid: u32) -> VsOut {
+                    var pos = array<vec2<f32>, 3>(
+                        vec2<f32>(-1.0, -1.0),
+                        vec2<f32>(3.0, -1.0),
+                        vec2<f32>(-1.0, 3.0),
+                    );
+                    let p = pos[vid];
+                    var out: VsOut;
+                    out.pos = vec4<f32>(p, 0.0, 1.0);
+                    // Map clip-space [-1, 1] -> [0, 1] with y=0 at top row of framebuffer.
+                    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+                    return out;
+                }
+
+                @fragment
+                fn fs(in: VsOut) -> @location(0) vec4<f32> {
+                    let uv = params.uv_min + in.uv * params.uv_scale;
+                    return textureSample(tex, samp, uv);
+                }
+                "#
+                .into(),
+            ),
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compressed-wrap-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compressed-wrap-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("compressed-wrap-pso"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let rt_size = 64u32;
+        let rt = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("compressed-wrap-rt"),
+            size: wgpu::Extent3d {
+                width: rt_size,
+                height: rt_size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let rt_view = rt.create_view(&Default::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compressed-wrap-readback"),
+            size: (rt_size * rt_size * 4) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let repeat_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("repeat-params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Repeat: sample uv in [0.0, 2.0] across the exact wrap seam at 1.0!
+        let repeat_data: [f32; 4] = [0.0, 0.0, 2.0, 2.0];
+        queue.write_buffer(&repeat_params, 0, bytemuck::cast_slice(&repeat_data));
+
+        let clamp_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("clamp-params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // ClampToEdge: sample uv in [-0.25, 1.25] past all 4 edges!
+        let clamp_data: [f32; 4] = [-0.25, -0.25, 1.5, 1.5];
+        queue.write_buffer(&clamp_params, 0, bytemuck::cast_slice(&clamp_data));
+
+        for (name, pkt, truth, expected_native_fmt) in &packets {
+            let gpu = crate::resources::upload_texture(&device, &queue, None, pkt, 1);
+            let expected_native = device
+                .features()
+                .contains(expected_native_fmt.required_features());
+            if expected_native {
+                assert_eq!(
+                    gpu.texture.format(),
+                    *expected_native_fmt,
+                    "{name} on {:?} must upload natively as {expected_native_fmt:?} (NOT RGBA8)",
+                    adapter.get_info().backend
+                );
+            } else {
+                assert_eq!(gpu.texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+            }
+            assert_eq!(
+                (gpu.texture.size().width, gpu.texture.size().height),
+                (pkt.width as u32, pkt.height as u32),
+                "{name} must preserve exact logical texture dimensions"
+            );
+
+            for (mode_name, sampler, params_buf, uv_min, uv_scale, is_repeat) in [
+                (
+                    "Repeat",
+                    &repeat_sampler,
+                    &repeat_params,
+                    0.0f32,
+                    2.0f32,
+                    true,
+                ),
+                (
+                    "ClampToEdge",
+                    &clamp_sampler,
+                    &clamp_params,
+                    -0.25f32,
+                    1.5f32,
+                    false,
+                ),
+            ] {
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("compressed-wrap-bg"),
+                    layout: &bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&gpu.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: params_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("compressed-wrap-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &rt_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &rt,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(rt_size * 4),
+                            rows_per_image: Some(rt_size),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: rt_size,
+                        height: rt_size,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit([encoder.finish()]);
+
+                let slice = readback.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                rx.recv().unwrap().expect("map readback buffer");
+                let actual = slice.get_mapped_range().expect("mapped readback").to_vec();
+                readback.unmap();
+
+                // Verify BOTH global MAE and localized 8x8 tile MAE against exact reference sampling.
+                let (tw, th) = (pkt.width as u32, pkt.height as u32);
+                let mut total_abs_err = 0u64;
+                let mut worst_tile_mae = 0.0f64;
+                for tile_y in (0..rt_size).step_by(8) {
+                    for tile_x in (0..rt_size).step_by(8) {
+                        let mut tile_err = 0u64;
+                        for dy in 0..8 {
+                            for dx in 0..8 {
+                                let px = tile_x + dx;
+                                let py = tile_y + dy;
+                                let u = uv_min + ((px as f32 + 0.5) / rt_size as f32) * uv_scale;
+                                let v = uv_min + ((py as f32 + 0.5) / rt_size as f32) * uv_scale;
+                                let u_wrapped = if is_repeat {
+                                    u.rem_euclid(1.0)
+                                } else {
+                                    u.clamp(0.0, 1.0 - f32::EPSILON)
+                                };
+                                let v_wrapped = if is_repeat {
+                                    v.rem_euclid(1.0)
+                                } else {
+                                    v.clamp(0.0, 1.0 - f32::EPSILON)
+                                };
+                                let sx = ((u_wrapped * tw as f32).floor() as u32).min(tw - 1);
+                                let sy = ((v_wrapped * th as f32).floor() as u32).min(th - 1);
+                                // Allow +/-1 texel nearest-neighbor tie tolerance on exact borders.
+                                let mut best_px_err = u32::MAX;
+                                let actual_idx = ((py * rt_size + px) * 4) as usize;
+                                let a = &actual[actual_idx..actual_idx + 4];
+                                for ox in -1i32..=1 {
+                                    for oy in -1i32..=1 {
+                                        let nx = if is_repeat {
+                                            (sx as i32 + ox).rem_euclid(tw as i32) as u32
+                                        } else {
+                                            (sx as i32 + ox).clamp(0, tw as i32 - 1) as u32
+                                        };
+                                        let ny = if is_repeat {
+                                            (sy as i32 + oy).rem_euclid(th as i32) as u32
+                                        } else {
+                                            (sy as i32 + oy).clamp(0, th as i32 - 1) as u32
+                                        };
+                                        let ti = ((ny * tw + nx) * 4) as usize;
+                                        let t_px = &truth[ti..ti + 4];
+                                        let err: u32 = (0..4)
+                                            .map(|c| (a[c] as i32 - t_px[c] as i32).unsigned_abs())
+                                            .sum();
+                                        best_px_err = best_px_err.min(err);
+                                    }
+                                }
+                                tile_err += u64::from(best_px_err);
+                            }
+                        }
+                        total_abs_err += tile_err;
+                        let tile_mae = tile_err as f64 / (64.0 * 4.0);
+                        worst_tile_mae = worst_tile_mae.max(tile_mae);
+                    }
+                }
+                let global_mae = total_abs_err as f64 / (f64::from(rt_size * rt_size) * 4.0);
+                assert!(
+                    global_mae <= 2.0 && worst_tile_mae <= 4.0,
+                    "{name} ({mode_name}, backend={:?}, native={expected_native}) pixel mismatch: global_mae={global_mae:.2}, worst_8x8_tile_mae={worst_tile_mae:.2}",
+                    adapter.get_info().backend
+                );
+            }
+        }
+    }
+    assert!(
+        tested_adapters >= 1,
+        "at least one headless GPU adapter must execute compressed texture upload/readback tests"
+    );
 }

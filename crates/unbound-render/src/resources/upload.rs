@@ -1,4 +1,4 @@
-use super::compression::{block_format, resolve_block_packet};
+use super::compression::{block_format, is_etc_format, resolve_block_packet_for_device};
 use super::formats::{
     FormatFallback, format_supports_storage_binding, integer_format, norm_format_caps,
     report_fallback, screen_ordered, texture_storage,
@@ -9,6 +9,99 @@ use super::texture::{
     GpuTexture, NativeDepthResolve, create_sampled_view, gpu_mip_count, is_depth_only, view_usage,
 };
 use crate::protocol::{owned, texture_format};
+
+/// Whether this device's native HAL backend can allocate non-block-multiple ETC2/EAC textures
+/// with exact logical dimensions (`vkCreateImage`, `glTexStorage2D`/`glCompressedTexSubImage2D`,
+/// or `MTLTextureDescriptor`), bypassing WebGPU's `wgpu_core` block-multiple validation check so
+/// NPOT ETC2 sprites keep compressed VRAM storage and exact native `Repeat`/`ClampToEdge` wrapping.
+fn supports_non_multiple_etc2(device: &wgpu::Device) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+    if unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.is_some() {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if unsafe { device.as_hal::<wgpu::hal::api::Gles>() }.is_some() {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_some() {
+        return true;
+    }
+    let _ = device;
+    false
+}
+
+/// Allocates a native non-block-multiple ETC2/EAC texture directly through `wgpu-hal` and wraps it
+/// in an ordinary `wgpu::Texture` owned by `device`. Preserves exact logical `(width, height)`,
+/// mip chain, `view_formats`, and native hardware `Repeat`/`ClampToEdge` wrap semantics.
+fn create_native_non_multiple_compressed_texture(
+    device: &wgpu::Device,
+    desc: &wgpu::TextureDescriptor<'_>,
+) -> Option<wgpu::Texture> {
+    use wgpu::hal::Device as _;
+    let mut hal_usage = wgpu::TextureUses::empty();
+    hal_usage.set(
+        wgpu::TextureUses::COPY_SRC,
+        desc.usage.contains(wgpu::TextureUsages::COPY_SRC),
+    );
+    hal_usage.set(
+        wgpu::TextureUses::COPY_DST,
+        desc.usage.contains(wgpu::TextureUsages::COPY_DST),
+    );
+    hal_usage.set(
+        wgpu::TextureUses::RESOURCE,
+        desc.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING),
+    );
+    let hal_desc = wgpu::hal::TextureDescriptor {
+        label: desc.label,
+        size: desc.size,
+        mip_level_count: desc.mip_level_count,
+        sample_count: desc.sample_count,
+        dimension: desc.dimension,
+        format: desc.format,
+        usage: hal_usage,
+        memory_flags: wgpu::hal::MemoryFlags::empty(),
+        view_formats: desc.view_formats.to_vec(),
+    };
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+    if let Some(hal_dev) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
+        if let Ok(hal_tex) = unsafe { hal_dev.create_texture(&hal_desc) } {
+            return Some(unsafe {
+                device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                    hal_tex,
+                    desc,
+                    wgpu::TextureUses::UNINITIALIZED,
+                )
+            });
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(hal_dev) = unsafe { device.as_hal::<wgpu::hal::api::Gles>() } {
+        if let Ok(hal_tex) = unsafe { hal_dev.create_texture(&hal_desc) } {
+            return Some(unsafe {
+                device.create_texture_from_hal::<wgpu::hal::api::Gles>(
+                    hal_tex,
+                    desc,
+                    wgpu::TextureUses::UNINITIALIZED,
+                )
+            });
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(hal_dev) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
+        if let Ok(hal_tex) = unsafe { hal_dev.create_texture(&hal_desc) } {
+            return Some(unsafe {
+                device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                    hal_tex,
+                    desc,
+                    wgpu::TextureUses::UNINITIALIZED,
+                )
+            });
+        }
+    }
+    None
+}
 
 /// Multisample color storage is sampled only when bindTextureMS exposes the samples.
 /// GL retains texture storage because native plugins access its texture name.
@@ -113,7 +206,11 @@ pub fn upload_texture_with_options(
             &keep_compressed
         }
         _ if block_format(t.format).is_some() && !t.render_target => {
-            resolved = resolve_block_packet(t, device.features());
+            resolved = resolve_block_packet_for_device(
+                t,
+                device.features(),
+                t.dimension != 3 && supports_non_multiple_etc2(device),
+            );
             resolved.as_ref().unwrap_or(t)
         }
         _ => t,
@@ -303,9 +400,19 @@ pub fn upload_texture_with_options(
                 usage,
                 view_formats,
             };
+            let needs_hal_non_multiple_etc = !depth_only
+                && !render_target
+                && !volume
+                && compressed.is_some_and(|fmt| {
+                    let (bw, bh) = fmt.block_dimensions();
+                    is_etc_format(fmt) && (width % bw != 0 || height % bh != 0)
+                });
             let texture = if !depth_only && native_packed != wgpu::MetalPackedFormat::None {
                 device
                     .create_texture_metal_packed(&color_desc, native_packed)
+                    .unwrap_or_else(|| allocate(&color_desc))
+            } else if needs_hal_non_multiple_etc {
+                create_native_non_multiple_compressed_texture(device, &color_desc)
                     .unwrap_or_else(|| allocate(&color_desc))
             } else {
                 allocate(&color_desc)

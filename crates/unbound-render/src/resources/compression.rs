@@ -1,5 +1,17 @@
 use super::formats::{FormatFallback, report_fallback};
 use crate::protocol::{owned, texture_format};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Counts how many times [`decode_blocks_mobile`] expanded a non-HDR compressed texture to CPU
+/// RGBA8 (a 4x-9x memory expansion). Used for diagnostics and regression gates.
+static MOBILE_NON_HDR_BLOCK_DECODE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the cumulative number of non-HDR compressed textures expanded to CPU RGBA8 by
+/// [`decode_blocks_mobile`] in this process.
+#[allow(dead_code)]
+pub fn mobile_non_hdr_block_decode_count() -> u64 {
+    MOBILE_NON_HDR_BLOCK_DECODE_COUNT.load(Ordering::Relaxed)
+}
 
 /// A block-compressed packet as RGBA8, decoded as a GPU samples it (BC3 colour always in
 /// four-colour mode; colour codes sampled through an sRGB view in linear projects, the others
@@ -24,9 +36,10 @@ pub(super) fn decode_blocks(t: &owned::Texture) -> owned::Texture {
     report_fallback(
         t.format,
         &FormatFallback::Unsupported(if format.is_astc() {
-            "ASTC blocks decoded because the device lacks their format or the base extent is not a whole number of blocks".to_string()
+            "ASTC blocks decoded because the device lacks their format".to_string()
         } else if format.is_etc() {
-            "ETC blocks decoded because the device lacks ETC2 or the base extent is not a whole number of blocks".to_string()
+            "ETC blocks decoded because the device lacks ETC2 or non-multiple ETC2 upload support"
+                .to_string()
         } else if format == BlockFormat::Bc6h {
             "the device has no BC formats: the blocks are decoded, HDR colour clamped to 0..1"
                 .to_string()
@@ -248,6 +261,21 @@ pub(crate) fn decode_blocks_mobile(t: &owned::Texture) -> anyhow::Result<owned::
         }
     }
 
+    if !is_hdr {
+        let total = MOBILE_NON_HDR_BLOCK_DECODE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        let expanded_bytes = data.len();
+        tracing::warn!(
+            format = t.format,
+            width,
+            height,
+            mips,
+            compressed_bytes = t.data.len(),
+            expanded_rgba8_bytes = expanded_bytes,
+            total_non_hdr_decodes = total,
+            "decode_blocks_mobile: software-decoding non-HDR compressed texture to RGBA8"
+        );
+    }
+
     Ok(owned::Texture {
         format: if is_hdr {
             texture_format::RGBA_HALF
@@ -336,14 +364,42 @@ pub fn block_format(code: i32) -> Option<wgpu::TextureFormat> {
     })
 }
 
+/// Whether `format` is an ETC2 or EAC block-compressed texture format.
+pub fn is_etc_format(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Etc2Rgb8Unorm
+            | wgpu::TextureFormat::Etc2Rgb8UnormSrgb
+            | wgpu::TextureFormat::Etc2Rgb8A1Unorm
+            | wgpu::TextureFormat::Etc2Rgb8A1UnormSrgb
+            | wgpu::TextureFormat::Etc2Rgba8Unorm
+            | wgpu::TextureFormat::Etc2Rgba8UnormSrgb
+            | wgpu::TextureFormat::EacR11Unorm
+            | wgpu::TextureFormat::EacR11Snorm
+            | wgpu::TextureFormat::EacRg11Unorm
+            | wgpu::TextureFormat::EacRg11Snorm
+    )
+}
+
 /// Whether native blocks can retain their logical dimensions on this device.
 ///
-/// ASTC natively supports arbitrary positive texture dimensions on Vulkan, Metal, and OpenGL ES
-/// (including POT sizes like 64x64 / 1024x1024 with 5x5, 6x6, 10x10, and 12x12 block footprints,
-/// as well as mipless NPOT sprites), while BCn and ETC2 still require block-aligned dimensions.
+/// Both ASTC and ETC2/EAC natively support arbitrary positive texture dimensions on Vulkan, Metal,
+/// and OpenGL ES (including POT sizes like 256/512/1024/2048 with 5x5, 6x6, 10x10, and 12x12 ASTC
+/// block footprints, as well as NPOT ETC2/ASTC sprites like 137x91), while BCn still requires
+/// block-aligned dimensions.
 pub fn can_upload_blocks(code: i32, width: i32, height: i32, features: wgpu::Features) -> bool {
+    can_upload_blocks_with_policy(code, width, height, features, true)
+}
+
+pub(super) fn can_upload_blocks_with_policy(
+    code: i32,
+    width: i32,
+    height: i32,
+    features: wgpu::Features,
+    allow_non_multiple_etc: bool,
+) -> bool {
     block_format(code).is_some_and(|format| {
-        let aligned = if format.is_astc() {
+        let aligned = if format.is_astc() || (allow_non_multiple_etc && is_etc_format(format)) {
             true
         } else {
             let (bw, bh) = format.block_dimensions();
@@ -392,12 +448,21 @@ pub(super) fn packet_images(t: &owned::Texture) -> u32 {
 
 /// Selects compressed storage only after the render device exists. Imported ETC packets
 /// retain the prior BC7 fallback; runtime ETC packets use their decoded RGBA pixels instead.
+#[allow(dead_code)]
 pub(super) fn resolve_block_packet(
     t: &owned::Texture,
     features: wgpu::Features,
 ) -> Option<owned::Texture> {
+    resolve_block_packet_for_device(t, features, true)
+}
+
+pub(super) fn resolve_block_packet_for_device(
+    t: &owned::Texture,
+    features: wgpu::Features,
+    allow_non_multiple_etc: bool,
+) -> Option<owned::Texture> {
     let upload = |code: i32| {
-        can_upload_blocks(code, t.width, t.height, features)
+        can_upload_blocks_with_policy(code, t.width, t.height, features, allow_non_multiple_etc)
             && (t.dimension != 3 || volume_blocks(code, features))
     };
     if texture_format::etc_bc7_fallback(t.format) {
