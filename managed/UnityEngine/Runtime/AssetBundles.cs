@@ -956,19 +956,28 @@ namespace UnityEngine
 
         public Object[] LoadAssetWithSubAssets(string name, Type type) => LoadAssetWithSubAssets_Internal(name, type);
 
+        // Preserve first-seen order and Unity object equality. A single result needs no set.
+        static void AddUnique(List<Object> result, ref HashSet<Object> seen, Object value)
+        {
+            if (value == null) return;
+            if (result.Count == 0 || (seen ??= new HashSet<Object> { result[0] }).Add(value))
+                result.Add(value);
+        }
+
         internal Object[] LoadAssetWithSubAssets_Internal(string name, Type type)
         {
             CheckName(name);
             ThrowIfUnloaded();
-            var result = new List<Object>();
             var matches = Lookup(name);
+            if (matches.Count == 0) return Array.Empty<Object>();
+            var result = new List<Object>();
+            HashSet<Object> seen = null;
             for (int index = 0; index < matches.Count; index++)
             {
                 var entry = matches[index];
                 PreloadSubset(entry);
                 var main = Resolve(entry.Asset);
-                var o = Typed(main, type);
-                if (o != null && !result.Contains(o)) result.Add(o);
+                AddUnique(result, ref seen, Typed(main, type));
                 // When a texture asset only records the Texture2D in m_Container and places its
                 // sliced Sprite sub-assets in m_PreloadTable, surface those sub-sprites too.
                 if (main is Texture2D mainTex && (type == null || type.IsAssignableFrom(typeof(Sprite))))
@@ -978,10 +987,7 @@ namespace UnityEngine
                         if (i < m_PreloadIsLocal.Count && !m_PreloadIsLocal[i]) continue;
                         if (Resolve(m_PreloadTable[i]) is Sprite subSprite
                             && (ReferenceEquals(subSprite.texture, mainTex) || subSprite.texture == null))
-                        {
-                            var typedSub = Typed(subSprite, type);
-                            if (typedSub != null && !result.Contains(typedSub)) result.Add(typedSub);
-                        }
+                            AddUnique(result, ref seen, Typed(subSprite, type));
                     }
                 }
             }
@@ -1016,11 +1022,9 @@ namespace UnityEngine
                     BundleFiles.LoadSubset(AssetGuid, allSeeds);
             }
             var result = new List<Object>();
+            HashSet<Object> seenObjects = null;
             foreach (var entry in m_Container)
-            {
-                var o = Typed(Resolve(entry.Asset), type);
-                if (o != null && !result.Contains(o)) result.Add(o);
-            }
+                AddUnique(result, ref seenObjects, Typed(Resolve(entry.Asset), type));
             return result.ToArray();
         }
 
