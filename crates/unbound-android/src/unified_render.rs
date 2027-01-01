@@ -946,8 +946,11 @@ impl RenderThreadPresenter<UnityRenderer> for AndroidRenderThreadPresenter {
     }
 
     fn on_before_renderer_drop(&mut self) {
-        // Destroy `EGLSurface` / `VkSurfaceKHR` and release the `Arc<Window>` inside
-        // `wgpu::Surface` strictly BEFORE `UnityRenderer` and `RenderResources` drop.
+        // Release the previous frame's `wgpu::TextureView` (`Presented.color`) AND destroy
+        // `EGLSurface` / `VkSurfaceKHR` (and its `Arc<Window>`) on `"Unbound Render"` strictly
+        // BEFORE `UnityRenderer` and `RenderResources` drop so the old `wgpu::Device` /
+        // `EGLContext` is never kept alive past thread exit.
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.presenter = None;
     }
 
@@ -959,6 +962,7 @@ impl RenderThreadPresenter<UnityRenderer> for AndroidRenderThreadPresenter {
 #[cfg(target_os = "android")]
 impl Drop for AndroidRenderThreadPresenter {
     fn drop(&mut self) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.presenter = None;
         if self.resources.adapter_info.backend == wgpu::Backend::Vulkan {
             plugins::vulkan::detach_device();
@@ -1212,6 +1216,14 @@ impl AndroidUnifiedRenderer {
                         .ok_or_else(|| {
                             anyhow::anyhow!("Android render-thread presenter is not installed")
                         })?;
+                    let sp = p
+                        .presenter
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("SurfacePresenter already torn down"))?;
+                    // Drop any still-live surface before attaching a new one to `ANativeWindow`
+                    // so consecutive `resumed()` callbacks without an intervening `suspended()`
+                    // never fail with `EGL_BAD_ALLOC`.
+                    sp.suspend_surface();
                     let surface = p.resources.instance.create_surface(window)?;
                     p.sync_present_mode();
                     let sp = p
@@ -1237,14 +1249,15 @@ impl AndroidUnifiedRenderer {
                 resources,
                 ..
             } => {
+                let sp = presenter
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("SurfacePresenter already torn down"))?;
+                sp.suspend_surface();
                 let surface = resources.instance.create_surface(window)?;
                 let desired = android_present_policy_for_vsync_count(
                     unbound_mobile_runtime::rpc::vsync_count(),
                 )
                 .to_surface_mode();
-                let sp = presenter
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("SurfacePresenter already torn down"))?;
                 sp.set_present_mode(desired);
                 sp.recreate_surface(surface, physical_size)?;
                 plugins::notify_after_reset();
@@ -1265,7 +1278,9 @@ impl AndroidUnifiedRenderer {
                 backend, telemetry, ..
             } => {
                 if !managed_active {
-                    backend.post_with_presenter(|_renderer, presenter| {
+                    // Without a managed tick to overlap, wait synchronously on the present so
+                    // `RenderQueue` cannot accumulate unbounded requests on slow swapchains.
+                    let _ = backend.call_with_presenter(|_renderer, presenter| {
                         if let Some(p) = presenter.and_then(|p| {
                             p.as_any_mut()
                                 .downcast_mut::<AndroidRenderThreadPresenter>()
@@ -1321,9 +1336,11 @@ impl Drop for AndroidUnifiedRenderer {
             }
             AndroidRenderMode::Direct {
                 presenter,
+                latest,
                 resources,
                 ..
             } => {
+                *latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *presenter = None;
                 if resources.adapter_info.backend == wgpu::Backend::Vulkan {
                     plugins::vulkan::detach_device();
