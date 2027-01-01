@@ -4,6 +4,7 @@
 //! and transitive GUID reachability walk over enabled build scenes, `Resources/`, `StreamingAssets/`,
 //! `ProjectSettings/`, and `PlayerSettings.preloadedAssets`.
 
+use crate::pack::ref_scan::is_editor_only_reference;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -238,26 +239,6 @@ const HEX_NIBBLE_LUT: [u8; 256] = {
     }
     table
 };
-
-/// TMP_FontAsset keeps a source font reference under UNITY_EDITOR even for static atlases.
-/// Match the exact field owning this flow map, including when Unity wraps before `guid:`.
-/// A runtime `m_SourceFontFile` or any other reference to the same GUID still counts.
-fn is_editor_only_reference(bytes: &[u8], guid_pos: usize) -> bool {
-    let Some(open) = crate::pack::ref_scan::flow_map_start(bytes, guid_pos) else {
-        return false;
-    };
-    let Some(before_key) = bytes[..open]
-        .trim_ascii_end()
-        .strip_suffix(b"m_SourceFontFile_EditorRef:")
-    else {
-        return false;
-    };
-    before_key
-        .iter()
-        .rev()
-        .take_while(|&&b| b != b'\n')
-        .all(u8::is_ascii_whitespace)
-}
 
 /// Scans `bytes` for Unity YAML (`guid: <32-hex>`) and UI Toolkit URL (`guid=<32-hex>`)
 /// references and appends parsed GUIDs.

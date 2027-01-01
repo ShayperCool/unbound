@@ -410,11 +410,31 @@ fn is_prefab_bookkeeping_line(line: &[u8], current_class_id: Option<i32>) -> boo
 const FLOW_WRAP_WINDOW: usize = 256;
 
 /// Find the opening brace of a flat Unity flow mapping without crossing a sibling mapping.
-pub(crate) fn flow_map_start(bytes: &[u8], key_pos: usize) -> Option<usize> {
+fn flow_map_start(bytes: &[u8], key_pos: usize) -> Option<usize> {
     let start = key_pos.saturating_sub(FLOW_WRAP_WINDOW);
     let back = &bytes[start..key_pos];
     let offset = back.iter().rposition(|&b| matches!(b, b'{' | b'}'))?;
     (back[offset] == b'{').then_some(start + offset)
+}
+
+/// TMP_FontAsset keeps a source font reference under UNITY_EDITOR even for static atlases.
+/// Match the exact field owning this flow map, including when Unity wraps before `guid:`.
+/// A runtime `m_SourceFontFile` or any other reference to the same GUID still counts.
+pub(crate) fn is_editor_only_reference(bytes: &[u8], guid_pos: usize) -> bool {
+    let Some(open) = flow_map_start(bytes, guid_pos) else {
+        return false;
+    };
+    let Some(before_key) = bytes[..open]
+        .trim_ascii_end()
+        .strip_suffix(b"m_SourceFontFile_EditorRef:")
+    else {
+        return false;
+    };
+    before_key
+        .iter()
+        .rev()
+        .take_while(|&&b| b != b'\n')
+        .all(u8::is_ascii_whitespace)
 }
 
 fn extract_file_id_near_guid(

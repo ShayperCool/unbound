@@ -333,7 +333,9 @@ pub(crate) fn scan_yaml_guid_references(text: &str) -> BTreeSet<String> {
                 && bytes[j..j + 32].iter().all(|b| b.is_ascii_hexdigit())
                 && (j + 32 == bytes.len() || !bytes[j + 32].is_ascii_hexdigit())
             {
-                if let Ok(s) = std::str::from_utf8(&bytes[j..j + 32]) {
+                if !crate::pack::ref_scan::is_editor_only_reference(bytes, i)
+                    && let Ok(s) = std::str::from_utf8(&bytes[j..j + 32])
+                {
                     out.insert(s.to_ascii_lowercase());
                 }
                 i = j + 32;
@@ -348,6 +350,22 @@ pub(crate) fn scan_yaml_guid_references(text: &str) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_yaml_scan_follows_only_runtime_font_references() {
+        let yaml = "MonoBehaviour:
+  m_SourceFontFile_EditorRef: {fileID: 12800000,
+    guid: 00000000000000000000000000000001, type: 3}
+  m_SourceFontFile: {fileID: 0}
+--- !u!114 &2
+MonoBehaviour:
+  m_SourceFontFile_EditorRef: {fileID: 12800000, guid: 00000000000000000000000000000002, type: 3}
+  m_SourceFontFile: {fileID: 12800000, guid: 00000000000000000000000000000003, type: 3}";
+        assert_eq!(
+            scan_yaml_guid_references(yaml),
+            BTreeSet::from([Guid(3).to_string()])
+        );
+    }
 
     #[test]
     fn is_lighting_or_probes_doc_detects_both_classes() {
