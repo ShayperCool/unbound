@@ -17,17 +17,17 @@
 pub(crate) mod desktop_incremental;
 
 use self::desktop_incremental::{
-    BundleSyncSession, CachedIlPassManifest, CachedRpGlobalsManifest, CachedScriptedItemManifest,
+    BundleSyncSession, CachedRpGlobalsManifest, CachedScriptedItemManifest,
     CachedScriptedItemOutcome, CachedSynthesizedRpGlobal, DESKTOP_ICON_CACHE_VERSION,
     DESKTOP_IL_CACHE_VERSION, DESKTOP_PLAYER_BIN_CACHE_VERSION,
     DESKTOP_PROJECT_SETTINGS_CACHE_VERSION, DESKTOP_RESOURCE_CACHE_VERSION,
     DESKTOP_RP_GLOBAL_CACHE_VERSION, DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION,
-    DESKTOP_UDOC_CACHE_VERSION, DesktopCacheLayout, UdocCacheHeader,
+    DESKTOP_UDOC_CACHE_VERSION, DesktopCacheLayout, UdocCacheHeader, cached_il_passes,
     compute_editor_bake_env_fingerprint, encode_udoc_cache_entry, fingerprint_dll_directory,
     hash_file_blake3, hash_files_parallel, publish_cache_dir_atomic, publish_cache_file_atomic,
     read_audio_cache_header, read_audio_cache_payload, read_udoc_cache_header,
-    read_udoc_cache_payload, sync_generated_shaders_dir, try_load_il_cache_entry,
-    unique_tmp_suffix, validate_udoc_deps_and_key, write_bytes_atomic, write_cache_bytes_atomic,
+    read_udoc_cache_payload, sync_generated_shaders_dir, unique_tmp_suffix,
+    validate_udoc_deps_and_key, write_bytes_atomic, write_cache_bytes_atomic,
 };
 use crate::asset_discovery::{
     AssetDiscoveryOptions, discover_mobile_assets_with_scenes, has_editor_segment,
@@ -5231,84 +5231,36 @@ fn compile_and_stage_desktop_managed(
         il_hasher.update(fname.as_bytes());
         il_hasher.update(b"\0");
         il_hasher.update(&[u8::from(*is_plugin)]);
-        if let Some(d) = input_hashes.get(src_path) {
-            il_hasher.update(d.as_bytes());
-        }
+        let digest = input_hashes
+            .get(src_path)
+            .with_context(|| format!("hashing input assembly {}", src_path.display()))?;
+        il_hasher.update(digest.as_bytes());
         il_hasher.update(b"\0");
     }
     let il_key = il_hasher.finalize().to_hex()[..32].to_string();
     let il_entry_dir = cache.il_passes_dir.join(&il_key);
 
-    let (report, cached_manifest, cached_dlls_dir) =
-        if let Some((manifest, dlls_dir)) = try_load_il_cache_entry(&il_entry_dir) {
-            println!(
-                "Reused cached IL-rewritten desktop assemblies ({} DLL(s))",
-                manifest.output_dlls.len()
-            );
-            (manifest.to_report(), manifest, dlls_dir)
-        } else {
-            fs::create_dir_all(&cache.il_passes_dir)?;
-            let work_dir = cache
-                .il_passes_dir
-                .join(format!("{il_key}.tmp.{}", unique_tmp_suffix()));
-            let work_dlls_dir = work_dir.join("dlls");
-            fs::create_dir_all(&work_dlls_dir)?;
-
-            for (fname, (src_path, _)) in &input_dlls {
-                fs::copy(src_path, work_dlls_dir.join(fname)).with_context(|| {
-                    format!(
-                        "staging input assembly {} for IL passes",
-                        src_path.display()
-                    )
-                })?;
-            }
-
-            let report_res = crate::il_passes::rewrite_mobile_assemblies(
-                runtime,
-                target.as_str(),
-                &work_dlls_dir,
-                facade_cache_dir.as_deref(),
-                &project.version.to_string(),
-                &search_dirs,
-                &plugin_dll_names,
-            );
-            let report = match report_res {
-                Ok(r) => r,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&work_dir);
-                    return Err(err);
-                }
-            };
-            let _ = normalize_staged_game_dlls(&work_dlls_dir, target.pe_machine());
-
-            let mut out_files: Vec<(String, PathBuf)> = Vec::new();
-            for entry in fs::read_dir(&work_dlls_dir)?.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
-                    && name.to_ascii_lowercase().ends_with(".dll")
-                {
-                    out_files.push((name.to_string(), p));
-                }
-            }
-            let out_paths: Vec<PathBuf> = out_files.iter().map(|(_, p)| p.clone()).collect();
-            let out_hashes = hash_files_parallel(&out_paths);
-            let mut output_dlls = BTreeMap::new();
-            for (name, p) in out_files {
-                if let Some(d) = out_hashes.get(&p) {
-                    output_dlls.insert(name, d.clone());
-                }
-            }
-
-            let manifest = CachedIlPassManifest::from_report(&report, output_dlls);
-            write_bytes_atomic(
-                &work_dir.join("manifest.json"),
-                &serde_json::to_vec(&manifest)?,
-            )?;
-            publish_cache_dir_atomic(&work_dir, &il_entry_dir, "manifest.json")?;
-            let final_dlls_dir = il_entry_dir.join("dlls");
-            (report, manifest, final_dlls_dir)
-        };
+    let (cached_manifest, reused) = cached_il_passes(&il_entry_dir, &input_dlls, |dlls| {
+        let report = crate::il_passes::rewrite_mobile_assemblies(
+            runtime,
+            target.as_str(),
+            dlls,
+            facade_cache_dir.as_deref(),
+            &project.version.to_string(),
+            &search_dirs,
+            &plugin_dll_names,
+        )?;
+        normalize_staged_game_dlls(dlls, target.pe_machine())?;
+        Ok(report)
+    })?;
+    if reused {
+        println!(
+            "Reused cached IL-rewritten desktop assemblies ({} DLL(s))",
+            cached_manifest.output_dlls.len()
+        );
+    }
+    let report = cached_manifest.to_report();
+    let cached_dlls_dir = il_entry_dir.join("dlls");
 
     // Diff-sync the rewritten DLLs and optional dev PDBs into `<Data>/Assemblies/`.
     for (fname, digest) in &cached_manifest.output_dlls {
@@ -9536,7 +9488,7 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
     }
 
     #[test]
-    fn il_cache_manifest_roundtrip_and_atomic_cache_dir_publication() {
+    fn atomic_cache_dir_publication_requires_staged_artifacts() {
         let base = std::env::temp_dir().join(format!(
             "unbound-il-cache-publish-test-{}",
             unique_tmp_suffix()
@@ -9545,67 +9497,28 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         let work_dir = base.join("work-1");
         fs::create_dir_all(work_dir.join("dlls")).unwrap();
         fs::write(work_dir.join("dlls/Game.dll"), b"dll-bytes").unwrap();
-
-        let mut output_dlls = BTreeMap::new();
-        output_dlls.insert("Game.dll".to_string(), "deadbeef".to_string());
-        let report = crate::il_passes::MobileIlRewriteReport {
-            rewritten: 1,
-            passes_executed: vec!["PassA".to_string()],
-            engine_math_dll: None,
-            has_boot_metadata: true,
-            assembly_metadata: BTreeMap::new(),
-            runtime_init_methods: vec![crate::il_passes::MobileRuntimeInitMethodMetadata {
-                assembly_file_name: "Game.dll".to_string(),
-                type_full_name: "Game.Boot".to_string(),
-                method_name: "Init".to_string(),
-            }],
-        };
-        let manifest = CachedIlPassManifest::from_report(&report, output_dlls);
-        write_bytes_atomic(
-            &work_dir.join("manifest.json"),
-            &serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-
-        // Publish into a fresh target directory.
+        fs::write(work_dir.join("manifest.json"), b"{}").unwrap();
         publish_cache_dir_atomic(&work_dir, &entry_dir, "manifest.json").unwrap();
-        let (loaded, dlls_dir) = try_load_il_cache_entry(&entry_dir).expect("valid IL cache hit");
-        assert_eq!(loaded.rewritten, 1);
-        assert_eq!(loaded.to_report().runtime_init_methods.len(), 1);
-        assert!(dlls_dir.join("Game.dll").is_file());
+        assert!(entry_dir.join("dlls/Game.dll").is_file());
 
-        // Concurrent second publish must preserve the winning complete entry without deleting it.
-        let work_dir2 = base.join("work-2");
-        fs::create_dir_all(work_dir2.join("dlls")).unwrap();
-        fs::write(work_dir2.join("dlls/Game.dll"), b"other-bytes").unwrap();
-        fs::write(work_dir2.join("manifest.json"), b"{}").unwrap();
-        publish_cache_dir_atomic(&work_dir2, &entry_dir, "manifest.json").unwrap();
-        assert!(!work_dir2.exists());
-        assert_eq!(
-            fs::read(entry_dir.join("dlls/Game.dll")).unwrap(),
-            b"dll-bytes",
-            "concurrent publish must not clobber an already complete entry"
-        );
-
-        // Missing output DLL must invalidate `try_load_il_cache_entry`.
-        fs::remove_file(entry_dir.join("dlls/Game.dll")).unwrap();
-        assert!(try_load_il_cache_entry(&entry_dir).is_none());
-
-        // Incomplete entry (missing sentinel) must be replaced cleanly on publish.
-        fs::remove_file(entry_dir.join("manifest.json")).unwrap();
-        let work_dir3 = base.join("work-3");
-        fs::create_dir_all(work_dir3.join("dlls")).unwrap();
-        fs::write(work_dir3.join("dlls/Game.dll"), b"recovered-bytes").unwrap();
-        write_bytes_atomic(
-            &work_dir3.join("manifest.json"),
-            &serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-        publish_cache_dir_atomic(&work_dir3, &entry_dir, "manifest.json").unwrap();
-        assert_eq!(
-            fs::read(entry_dir.join("dlls/Game.dll")).unwrap(),
-            b"recovered-bytes"
-        );
+        // A complete concurrent winner survives, but a marker with a missing DLL does not.
+        for missing in [None, Some("dlls/Game.dll"), Some("manifest.json")] {
+            if let Some(path) = missing {
+                fs::remove_file(entry_dir.join(path)).unwrap();
+            }
+            fs::create_dir_all(work_dir.join("dlls")).unwrap();
+            fs::write(work_dir.join("dlls/Game.dll"), b"recovered-bytes").unwrap();
+            fs::write(work_dir.join("manifest.json"), b"{}").unwrap();
+            publish_cache_dir_atomic(&work_dir, &entry_dir, "manifest.json").unwrap();
+            assert!(!work_dir.exists());
+            assert!(entry_dir.join("manifest.json").is_file());
+            let expected: &[u8] = if missing.is_some() {
+                b"recovered-bytes"
+            } else {
+                b"dll-bytes"
+            };
+            assert_eq!(fs::read(entry_dir.join("dlls/Game.dll")).unwrap(), expected);
+        }
 
         // GeneratedShaders sync must materialize files and prune orphans.
         let unbound_dir = base.join("pdata");

@@ -27,7 +27,7 @@ pub(crate) use crate::incremental::{
     write_file_atomic as write_bytes_atomic,
 };
 use crate::incremental::{
-    load_versioned_json, manifest_path_for_root, metadata_is_executable,
+    cache_dir, load_versioned_json, manifest_path_for_root, metadata_is_executable,
     mtime_nanos_i128 as metadata_mtime_nanos, normalize_rel_path, prepare_dest_for_overwrite,
     prune_empty_dirs_deepest_first, read_binary_payload_at, read_verified_binary_payload_at,
     save_json_atomic, set_file_executable,
@@ -49,8 +49,9 @@ pub(crate) const DESKTOP_UDOC_CACHE_VERSION: u32 = 8;
 /// Cache format version for `ProjectSettings/*.asset.udoc` cache entries.
 pub(crate) const DESKTOP_PROJECT_SETTINGS_CACHE_VERSION: u32 = 2;
 
-/// Cache format version for Cecil IL-rewritten + PE-normalized game/plugin assembly batches.
-pub(crate) const DESKTOP_IL_CACHE_VERSION: u32 = 1;
+/// Cecil IL-rewritten + PE-normalized game/plugin assembly batches.
+/// Version 2 checks the full output inventory and key-bound manifest digest.
+pub(crate) const DESKTOP_IL_CACHE_VERSION: u32 = 2;
 
 /// Cache format version for stripped/PE-patched desktop player executables and stripped PhysX libs.
 pub(crate) const DESKTOP_PLAYER_BIN_CACHE_VERSION: u32 = 1;
@@ -816,7 +817,6 @@ pub(crate) struct CachedRuntimeInitMethodMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CachedIlPassManifest {
-    pub(crate) format_version: u32,
     pub(crate) rewritten: usize,
     pub(crate) passes_executed: Vec<String>,
     pub(crate) engine_math_dll: Option<String>,
@@ -867,7 +867,6 @@ impl CachedIlPassManifest {
             })
             .collect();
         Self {
-            format_version: DESKTOP_IL_CACHE_VERSION,
             rewritten: report.rewritten,
             passes_executed: report.passes_executed.clone(),
             engine_math_dll: report.engine_math_dll.clone(),
@@ -924,20 +923,41 @@ impl CachedIlPassManifest {
     }
 }
 
-/// Validates and loads a cached IL-pass entry from `<il_passes_dir>/<il_key>/`.
-pub(crate) fn try_load_il_cache_entry(entry_dir: &Path) -> Option<(CachedIlPassManifest, PathBuf)> {
-    let manifest_path = entry_dir.join("manifest.json");
-    let dlls_dir = entry_dir.join("dlls");
-    let manifest: CachedIlPassManifest =
-        load_versioned_json(&manifest_path, |m: &CachedIlPassManifest| {
-            m.format_version == DESKTOP_IL_CACHE_VERSION
-        })?;
-    for file_name in manifest.output_dlls.keys() {
-        if !dlls_dir.join(file_name).is_file() {
-            return None;
-        }
-    }
-    Some((manifest, dlls_dir))
+/// Every input survives the in-place IL passes. They can also emit an engine
+/// math assembly. An empty batch is valid only when no DLLs were requested.
+pub(crate) fn cached_il_passes(
+    entry: &Path,
+    inputs: &BTreeMap<String, (PathBuf, bool)>,
+    rewrite: impl FnOnce(&Path) -> Result<MobileIlRewriteReport>,
+) -> Result<(CachedIlPassManifest, bool)> {
+    cache_dir::load_or_build(
+        entry,
+        DESKTOP_IL_CACHE_VERSION,
+        |dir, manifest: &CachedIlPassManifest| {
+            let mut expected: BTreeSet<_> = inputs.keys().collect();
+            expected.extend(manifest.engine_math_dll.iter());
+            manifest.output_dlls.keys().eq(expected)
+                && cache_dir::hash_outputs(&dir.join("dlls"))
+                    .is_ok_and(|files| files == manifest.output_dlls)
+        },
+        |work| {
+            let dlls = work.join("dlls");
+            fs::create_dir(&dlls)?;
+            for (name, (src, _)) in inputs {
+                if Path::new(name).file_name() != Some(name.as_ref()) {
+                    bail!("invalid assembly file name {name:?}");
+                }
+                fs::copy(src, dlls.join(name)).with_context(|| {
+                    format!("staging input assembly {} for IL passes", src.display())
+                })?;
+            }
+            let report = rewrite(&dlls)?;
+            Ok(CachedIlPassManifest::from_report(
+                &report,
+                cache_dir::hash_outputs(&dlls)?,
+            ))
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,4 +1273,156 @@ pub(crate) fn read_audio_cache_header(
 /// Reads the audio payload bytes from a `.uac` file starting at `payload_offset`.
 pub(crate) fn read_audio_cache_payload(path: &Path, payload_offset: u64) -> Result<Vec<u8>> {
     read_binary_payload_at(path, payload_offset)
+}
+
+#[cfg(test)]
+mod il_cache_tests {
+    use super::*;
+
+    #[test]
+    fn il_cache_recovers_in_one_retry() {
+        let base = std::env::temp_dir().join(format!("unbound-il-retry-{}", unique_tmp_suffix()));
+        let entry = base.join("entry");
+        let dll = entry.join("dlls/Game.dll");
+        let math = entry.join("dlls/Generated.dll");
+        let json = entry.join("manifest.json");
+        let input = base.join("Game.dll");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(&input, b"unmodified").unwrap();
+        let inputs = BTreeMap::from([("Game.dll".to_owned(), (input, false))]);
+        let build = |expect_hit| {
+            let (loaded, hit) = cached_il_passes(&entry, &inputs, |dir| {
+                assert_eq!(fs::read(dir.join("Game.dll"))?, b"unmodified");
+                fs::write(dir.join("Game.dll"), b"valid replacement")?;
+                fs::write(dir.join("Generated.dll"), b"generated")?;
+                Ok(MobileIlRewriteReport {
+                    rewritten: 1,
+                    passes_executed: vec!["PassA".to_string()],
+                    engine_math_dll: Some("Generated.dll".to_owned()),
+                    has_boot_metadata: true,
+                    runtime_init_methods: vec![MobileRuntimeInitMethodMetadata {
+                        assembly_file_name: "Game.dll".to_string(),
+                        type_full_name: "Game.Boot".to_string(),
+                        method_name: "Init".to_string(),
+                    }],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+            assert_eq!(hit, expect_hit);
+            assert_eq!(loaded.rewritten, 1);
+            assert_eq!(loaded.to_report().runtime_init_methods.len(), 1);
+            assert_eq!(loaded.output_dlls.len(), 2);
+            let files: BTreeMap<_, _> = loaded
+                .output_dlls
+                .iter()
+                .map(|(name, digest)| {
+                    let bytes = fs::read(entry.join("dlls").join(name)).unwrap();
+                    assert_eq!(&crate::incremental::blake3_hex(&bytes), digest);
+                    (name.clone(), bytes)
+                })
+                .collect();
+            (fs::read(&json).unwrap(), files)
+        };
+        let clean = build(false);
+        assert_eq!(build(true), clean);
+        fs::remove_file(&dll).unwrap();
+        assert_eq!(build(false), clean);
+        fs::write(&dll, b"v").unwrap();
+        assert_eq!(build(false), clean);
+        fs::write(&dll, b"wrong replacement").unwrap();
+        assert_eq!(build(false), clean);
+        #[cfg(unix)]
+        {
+            let outside = base.join("outside");
+            fs::rename(&dll, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &dll).unwrap();
+            assert_eq!(build(false), clean);
+            assert!(dll.symlink_metadata().unwrap().is_file());
+            assert_eq!(fs::read(&outside).unwrap(), b"valid replacement");
+        }
+        fs::remove_file(&math).unwrap();
+        assert_eq!(build(false), clean);
+        fs::write(entry.join("dlls/Extra.dll"), b"foreign").unwrap();
+        assert_eq!(build(false), clean);
+        assert!(!entry.join("dlls/Extra.dll").exists());
+        fs::write(&json, b"{").unwrap();
+        assert_eq!(build(false), clean);
+        fs::remove_file(&json).unwrap();
+        assert_eq!(build(false), clean);
+        fs::remove_file(entry.join("manifest.blake3")).unwrap();
+        assert_eq!(build(false), clean);
+        assert_eq!(build(true), clean);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn il_cache_concurrent_publishers_return_the_winning_manifest() {
+        let base = std::env::temp_dir().join(format!("unbound-il-writers-{}", unique_tmp_suffix()));
+        let entry = base.join("entry");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("manifest.json"), b"partial").unwrap();
+        let input = base.join("Game.dll");
+        fs::write(&input, b"original").unwrap();
+        let inputs = BTreeMap::from([("Game.dll".to_owned(), (input, true))]);
+        let barrier = std::sync::Barrier::new(2);
+        let publish = |id: u8| {
+            let (manifest, _) = cached_il_passes(&entry, &inputs, |dir| {
+                fs::write(dir.join("Game.dll"), [id])?;
+                barrier.wait();
+                Ok(MobileIlRewriteReport {
+                    rewritten: id.into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+            manifest.rewritten
+        };
+        std::thread::scope(|s| {
+            let other = s.spawn(|| publish(1));
+            let winner = publish(2);
+            assert_eq!(other.join().unwrap(), winner);
+            assert_eq!(
+                fs::read(entry.join("dlls/Game.dll")).unwrap(),
+                [winner as u8]
+            );
+            let (again, hit) =
+                cached_il_passes(&entry, &inputs, |_| panic!("expected a cache hit")).unwrap();
+            assert!(hit);
+            assert_eq!(again.rewritten, winner);
+        });
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 3); // input, entry, lock
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn il_cache_rejects_partial_batches_but_accepts_empty_input() {
+        let base = std::env::temp_dir().join(format!("unbound-il-partial-{}", unique_tmp_suffix()));
+        fs::create_dir_all(&base).unwrap();
+        let entry = base.join("entry");
+        let input = base.join("Game.dll");
+        fs::write(&input, b"original").unwrap();
+        let inputs = BTreeMap::from([("Game.dll".to_owned(), (input, true))]);
+        assert!(
+            cached_il_passes(&entry, &inputs, |dir| {
+                fs::remove_file(dir.join("Game.dll"))?;
+                Ok(Default::default())
+            })
+            .is_err()
+        );
+        assert!(!entry.exists());
+        assert!(cached_il_passes(&entry, &inputs, |_| bail!("failed rewrite")).is_err());
+        assert!(!entry.exists());
+        let empty = BTreeMap::new();
+        let (_, hit) = cached_il_passes(&entry, &empty, |_| Ok(Default::default())).unwrap();
+        assert!(!hit);
+        let (_, hit) =
+            cached_il_passes(&entry, &empty, |_| panic!("expected a cache hit")).unwrap();
+        assert!(hit);
+        let (repaired, hit) =
+            cached_il_passes(&entry, &inputs, |_| Ok(Default::default())).unwrap();
+        assert!(!hit);
+        assert_eq!(repaired.output_dlls.len(), 1);
+        fs::remove_dir_all(base).unwrap();
+    }
 }

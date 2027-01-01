@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
+#[path = "cache_dir.rs"]
+pub(crate) mod cache_dir;
+pub use cache_dir::publish_cache_dir_atomic;
+
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns a process- and thread-unique suffix (`<pid>.<seq>`) for temporary files and
@@ -434,42 +438,6 @@ pub fn publish_cache_file_atomic(tmp_file: &Path, cache_file: &Path) -> Result<(
         });
     }
     Ok(())
-}
-
-/// Publishes a populated temporary directory `work_dir` into content-addressed `entry_dir`
-/// without pre-deleting a valid concurrent entry.
-///
-/// If `rename` fails because `entry_dir` already exists and contains `sentinel_file`, the
-/// concurrent winner is preserved and `work_dir` is discarded. If `entry_dir` exists but is
-/// incomplete (missing `sentinel_file`), it is removed and publication is retried once.
-pub fn publish_cache_dir_atomic(
-    work_dir: &Path,
-    entry_dir: &Path,
-    sentinel_file: &str,
-) -> Result<()> {
-    match fs::rename(work_dir, entry_dir) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            if entry_dir.join(sentinel_file).is_file() {
-                let _ = fs::remove_dir_all(work_dir);
-                return Ok(());
-            }
-            if entry_dir.exists() {
-                let _ = fs::remove_dir_all(entry_dir);
-            }
-            if let Err(retry_err) = fs::rename(work_dir, entry_dir) {
-                let _ = fs::remove_dir_all(work_dir);
-                if entry_dir.join(sentinel_file).is_file() {
-                    return Ok(());
-                }
-                bail!(
-                    "failed to publish cache directory {} (initial: {first_err}; retry: {retry_err})",
-                    entry_dir.display()
-                );
-            }
-            Ok(())
-        }
-    }
 }
 
 // =============================================================================
