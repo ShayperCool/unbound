@@ -311,8 +311,13 @@ namespace UnityEditor
             }
         }
 
+        // Observe actual enumeration separately from list allocations, including when a
+        // detailed consumer reuses its buffers. Summary and camera reads never write this.
+        internal static long RecordGroupsEnumerated { get; private set; }
+
         static void AddEntries(Group group, List<string> entries)
         {
+            RecordGroupsEnumerated++;
             var writer = new RecordWriter(entries);
             if (group.Name != null) writer.Add(group.Name);
             foreach (var operation in group.Operations) writer.Append(operation);

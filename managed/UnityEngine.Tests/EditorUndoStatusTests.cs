@@ -146,16 +146,39 @@ namespace UnityEngine.Tests
                     Undo.IncrementCurrentGroup();
                     Undo.SetCurrentGroupName("Move");
                 }
+                long visits = Undo.RecordGroupsEnumerated;
                 for (int i = 0; i < 5; i++) EditorGuiNativeBridge.ReadStatusBytesForTests();
                 long start = GC.GetAllocatedBytesForCurrentThread();
                 for (int i = 0; i < 40; i++) EditorGuiNativeBridge.ReadStatusBytesForTests();
-                return (GC.GetAllocatedBytesForCurrentThread() - start) / 40;
+                long allocated = (GC.GetAllocatedBytesForCurrentThread() - start) / 40;
+                Assert.Equal(visits, Undo.RecordGroupsEnumerated);
+
+                Assert.True(EditorGuiNativeBridge.TryReadCameraMotion(out _));
+                start = GC.GetAllocatedBytesForCurrentThread();
+                bool incremental = true;
+                for (int i = 0; i < 40; i++) incremental &= EditorGuiNativeBridge.TryReadCameraMotion(out _);
+                long cameraBytes = GC.GetAllocatedBytesForCurrentThread() - start;
+                Assert.True(incremental);
+                Assert.Equal(0, cameraBytes);
+                Assert.Equal(visits, Undo.RecordGroupsEnumerated);
+
+                // Each fixture group has one named entry. The detailed reader must still
+                // enumerate the real stacks, including the redo side of a split history.
+                CheckRecords();
+                Assert.Equal(visits + Undo.UndoRecords.Count + Undo.RedoRecords.Count, Undo.RecordGroupsEnumerated);
+                return allocated;
             }
 
             // Same labels and fixed-width counts. The test bridge also copies the response.
             long shallow = Measure(1);
-            long deep = Measure(9999);
+            Measure(99);
+            Measure(900);
+            Measure(4000);
+            long deep = Measure(5000);
             Assert.True(deep <= shallow, $"Status allocated {shallow} B at 1 group and {deep} B at 10000");
+            for (int i = 0; i < 5000; i++) Undo.PerformUndo();
+            Assert.Equal(5000, Undo.RedoRecords.Count);
+            Measure(0);
         }
     }
 }
