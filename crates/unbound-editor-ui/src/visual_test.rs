@@ -3663,7 +3663,12 @@ fn multi_window_review_regressions_maximize_open_fail_blit_step_and_save_quit() 
         );
         assert_eq!(quit_now, !fail);
         if fail {
-            app.sync_from_shared_and_bridge(false);
+            // Deliver only the failed save response. A full sync would also enqueue
+            // unrelated panel commands before the next simulated close.
+            let mut responses = Vec::new();
+            bridge.drain_native_responses(&mut responses);
+            assert_eq!(responses.len(), 1);
+            app.apply_native_response(responses.pop().unwrap());
             assert!(!app.state.exit_in_flight);
             assert!(
                 app.state
