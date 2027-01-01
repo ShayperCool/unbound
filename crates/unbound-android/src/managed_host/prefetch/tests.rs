@@ -165,7 +165,7 @@ fn asset_preload_can_overlap_a_scene_without_replacing_newer_results() {
 }
 
 #[test]
-fn android_follow_prefetch_orders_docs_audio_textures_and_respects_cancel_and_cap() {
+fn android_follow_prefetch_orders_docs_textures_audio_and_respects_cancel_and_cap() {
     let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());

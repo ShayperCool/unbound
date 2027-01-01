@@ -1,8 +1,10 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.U2D;
@@ -411,6 +413,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(o.GetSecondaryTextureCount(), a.GetSecondaryTextureCount());
                 Assert.Equal(o.GetBones(), a.GetBones());
                 Assert.Equal(o.GetBindPoses().ToArray(), a.GetBindPoses().ToArray());
+                Assert.Equal(o.m_BoneWeights, a.m_BoneWeights);
             }
 
             // Empty payload control
@@ -535,13 +538,18 @@ namespace UnityEngine.Tests
                 Assert.Equal((long)pcmA.Length * sizeof(float), audio.ClipSampleBytes(preloaded.m_Handle));
                 source.Stop();
 
-                // UnloadAudioData after deferred LoadAudioData (before GetData/Play) still unloads cleanly.
+                // UnloadAudioData after deferred LoadAudioData (when background native decode populated
+                // native samples while managed NativeSamplesLoaded is still false) still releases native bytes.
                 Assert.True(lazy.UnloadAudioData());
                 Assert.Equal(0L, audio.ClipSampleBytes(lazy.m_Handle));
                 Assert.True(lazy.LoadAudioData());
                 Assert.Equal(2, audio.LoadClipDataCalls);
+                // Simulate background worker completing native PCM decode before managed GetData/Play.
+                Assert.True(audio.LoadClipData(lazy.m_Handle));
+                Assert.True(audio.ClipSampleBytes(lazy.m_Handle) > 0L);
                 Assert.True(lazy.UnloadAudioData());
                 Assert.Equal(AudioDataLoadState.Unloaded, lazy.loadState);
+                Assert.Equal(0L, audio.ClipSampleBytes(lazy.m_Handle));
 
                 // Control (non-standalone / Editor): LoadAudioData hydrates synchronously immediately.
                 ProjectInfo.IsAndroidPlayer = false;
@@ -565,13 +573,34 @@ namespace UnityEngine.Tests
         // Goal 4: Standalone Boot starts prefetch early & flushes GfxStream before AfterSceneLoad
         // ------------------------------------------------------------------
 
+        static (SynchronizationContext? Sync, int MainThreadId, bool Booted, bool DeferFirstEof) CaptureBootDriverState()
+        {
+            var flags = BindingFlags.Static | BindingFlags.NonPublic;
+            bool booted = (bool)typeof(PlayerLoopDriver).GetField("s_Booted", flags)!.GetValue(null)!;
+            bool deferEof = (bool)typeof(PlayerLoopDriver).GetField("s_DeferFirstEndOfFrame", flags)!.GetValue(null)!;
+            return (SynchronizationContext.Current, PlayerLoopDriver.s_MainThreadId, booted, deferEof);
+        }
+
+        static void RestoreBootDriverState((SynchronizationContext? Sync, int MainThreadId, bool Booted, bool DeferFirstEof) prev)
+        {
+            var flags = BindingFlags.Static | BindingFlags.NonPublic;
+            SynchronizationContext.SetSynchronizationContext(prev.Sync);
+            PlayerLoopDriver.s_MainThreadId = prev.MainThreadId;
+            typeof(PlayerLoopDriver).GetField("s_Booted", flags)!.SetValue(null, prev.Booted);
+            typeof(PlayerLoopDriver).GetField("s_DeferFirstEndOfFrame", flags)!.SetValue(null, prev.DeferFirstEof);
+            SceneRegistry.ResetToUntitled();
+        }
+
         [Fact]
         public void BootStandaloneStartsPrefetchBeforeSceneLoadAndFlushesPendingGfxStreamBeforePlayModeStart()
         {
+            var prevDriverState = CaptureBootDriverState();
+            var prevHooks = EditorHooks.Current;
             var prevCall = Native.CallOverride;
             var prevDocLoader = Native.DocumentLoaderOverride;
             var prevReader = SceneLoader.DocumentReader;
             var prevRefs = new List<(string Guid, long FileId)>(PreloadedAssets.Refs);
+            var prevConfigRefs = new List<(string Guid, long FileId)>(PreloadedAssets.ConfigRefs);
             var prevLoaded = PreloadedAssets.Loaded;
             var prevBuildScenes = new List<(string Path, string Guid)>(ProjectInfo.BuildScenes);
             bool prevAndroid = ProjectInfo.IsAndroidPlayer;
@@ -622,6 +651,7 @@ namespace UnityEngine.Tests
 
                 PreloadedAssets.Refs.Clear();
                 PreloadedAssets.Refs.Add(("cccccccccccccccccccccccccccccccc", 11400000));
+                PreloadedAssets.ConfigRefs.Clear();
                 ProjectInfo.BuildScenes.Clear();
                 ProjectInfo.BuildScenes.Add(("Assets/Scenes/BootTest.unity", "dddddddddddddddddddddddddddddddd"));
 
@@ -646,6 +676,43 @@ namespace UnityEngine.Tests
                 // 2) Pending GfxStream commands recorded during initial scene load were flushed in Boot.
                 Assert.False(GfxStream.Pending);
                 Assert.True(GfxStream.FlushCount > flushesBefore, "Boot must flush pending GfxStream uploads after initial scene load");
+
+                // Control A: Non-standalone Boot skips the standalone-only early GfxStream.Flush() guard.
+                events.Clear();
+                EditorHooks.Register(StandaloneEditorHooks.Instance);
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsDesktopPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                GfxStream.Flush();
+                long flushesBeforeEditor = GfxStream.FlushCount;
+
+                PlayerLoopDriver.Boot("Assets/Scenes/BootTest.unity");
+
+                Assert.True(GfxStream.Pending, "non-standalone Boot must not trigger standalone-only GfxStream.Flush");
+                Assert.Equal(flushesBeforeEditor, GfxStream.FlushCount);
+                GfxStream.Flush();
+
+                // Control B: PreloadPlayerAssets with an existingPreloadGen and empty refs still clears that generation.
+                events.Clear();
+                PreloadedAssets.Refs.Clear();
+                PreloadedAssets.ConfigRefs.Clear();
+                PlayerLoopDriver.PreloadPlayerAssets(overlapFirstScene: null, existingPreloadGen: 77);
+                Assert.Contains(events, e => e.StartsWith("clear:", StringComparison.Ordinal) && e.Contains("\"generation\":77"));
+
+                // Control C: When initial scene loading throws during standalone Boot, Boot still clears
+                // both the preload generation and the early boot scene prefetch before returning.
+                events.Clear();
+                ProjectInfo.IsAndroidPlayer = true;
+                PreloadedAssets.Refs.Add(("cccccccccccccccccccccccccccccccc", 11400000));
+                Native.DocumentLoaderOverride = _ => throw new InvalidOperationException("simulated scene load failure");
+                PlayerLoopDriver.Boot("Assets/Scenes/BootTest.unity");
+                string failedAssetEvt = Assert.Single(events, e => e.StartsWith("assets-prefetch:", StringComparison.Ordinal));
+                string failedSceneEvt = Assert.Single(events, e => e.StartsWith("scene-prefetch:", StringComparison.Ordinal));
+                string failedAssetGen = failedAssetEvt.Substring("assets-prefetch:".Length);
+                string failedSceneGen = failedSceneEvt.Substring("scene-prefetch:".Length);
+                Assert.Contains(events, e => e.StartsWith("clear:", StringComparison.Ordinal) && e.Contains($"\"generation\":{failedAssetGen}"));
+                Assert.Contains(events, e => e.StartsWith("clear:", StringComparison.Ordinal) && e.Contains($"\"generation\":{failedSceneGen}"));
+                Assert.False(SceneLoader.TryTakeBootScenePrefetch("Assets/Scenes/BootTest.unity", out _));
             }
             finally
             {
@@ -655,6 +722,8 @@ namespace UnityEngine.Tests
                 Native.DocumentLoaderOverride = prevDocLoader;
                 PreloadedAssets.Refs.Clear();
                 PreloadedAssets.Refs.AddRange(prevRefs);
+                PreloadedAssets.ConfigRefs.Clear();
+                PreloadedAssets.ConfigRefs.AddRange(prevConfigRefs);
                 PreloadedAssets.Loaded = prevLoaded;
                 ProjectInfo.BuildScenes.Clear();
                 ProjectInfo.BuildScenes.AddRange(prevBuildScenes);
@@ -663,6 +732,8 @@ namespace UnityEngine.Tests
                 ProjectInfo.IsIosPlayer = prevIos;
                 AssetDatabaseRuntime.ClearInfoCache();
                 GfxStream.Flush();
+                EditorHooks.Register(prevHooks);
+                RestoreBootDriverState(prevDriverState);
             }
         }
     }
