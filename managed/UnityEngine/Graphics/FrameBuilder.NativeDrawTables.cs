@@ -363,6 +363,7 @@ namespace Unbound.Runtime
             internal int Slot;
             internal SkinnedMeshRenderer Renderer;
             internal Mesh SourceMesh;
+            internal int SourceContentVersion;
             internal Mesh SkinnedMesh;
             internal ulong MeshHandle;
             internal int SubMeshCount;
@@ -389,8 +390,11 @@ namespace Unbound.Runtime
             internal readonly Dictionary<Material, int> FallbackMaterialMap = new Dictionary<Material, int>(ReferenceEqualityComparer.Instance);
             internal CachedDrawTableMesh[] Meshes = new CachedDrawTableMesh[64];
             internal int MeshCount;
+            internal int[] FreeMeshIndices = Array.Empty<int>();
+            internal int FreeMeshIndexCount;
             internal readonly Dictionary<Mesh, int> MeshMap = new Dictionary<Mesh, int>(ReferenceEqualityComparer.Instance);
             internal int[] SlotMeshIndex = Array.Empty<int>();
+            internal int[] SlotTrackedPos = Array.Empty<int>();
             internal int[] TrackedMeshSlots = Array.Empty<int>();
             internal int TrackedMeshSlotCount;
             internal int LodEpoch = -1;
@@ -428,16 +432,22 @@ namespace Unbound.Runtime
 
             internal void RecordSkinnedSlot(in CachedSkinnedSlot entry)
             {
+                var recorded = entry;
+                if (recorded.SourceMesh is not null)
+                {
+                    recorded.SourceMesh.m_UsedByMeshFilter = true;
+                    recorded.SourceContentVersion = recorded.SourceMesh.m_ContentVersion;
+                }
                 var span = CollectionsMarshal.AsSpan(SkinnedSlots);
                 for (int i = 0; i < span.Length; i++)
                 {
-                    if (span[i].Slot == entry.Slot)
+                    if (span[i].Slot == recorded.Slot)
                     {
-                        span[i] = entry;
+                        span[i] = recorded;
                         return;
                     }
                 }
-                SkinnedSlots.Add(entry);
+                SkinnedSlots.Add(recorded);
             }
 
             internal void RemoveSkinnedSlot(int slot)
@@ -509,11 +519,14 @@ namespace Unbound.Runtime
                     int newLen = Math.Max(slot + 1, Math.Max(64, oldLen * 2));
                     Array.Resize(ref SlotMeshIndex, newLen);
                     Array.Fill(SlotMeshIndex, -1, oldLen, newLen - oldLen);
+                    Array.Resize(ref SlotTrackedPos, newLen);
+                    Array.Fill(SlotTrackedPos, -1, oldLen, newLen - oldLen);
                 }
-                if (SlotMeshIndex[slot] < 0)
+                if (SlotTrackedPos[slot] < 0)
                 {
                     if (TrackedMeshSlotCount == TrackedMeshSlots.Length)
                         Array.Resize(ref TrackedMeshSlots, Math.Max(64, TrackedMeshSlots.Length * 2));
+                    SlotTrackedPos[slot] = TrackedMeshSlotCount;
                     TrackedMeshSlots[TrackedMeshSlotCount++] = slot;
                 }
                 SlotMeshIndex[slot] = meshIdx;
@@ -521,8 +534,20 @@ namespace Unbound.Runtime
 
             internal void ClearMeshSlot(int slot)
             {
-                if ((uint)slot < (uint)SlotMeshIndex.Length)
-                    SlotMeshIndex[slot] = -1;
+                if ((uint)slot >= (uint)SlotMeshIndex.Length) return;
+                SlotMeshIndex[slot] = -1;
+                int pos = SlotTrackedPos[slot];
+                if (pos >= 0)
+                {
+                    int lastIdx = --TrackedMeshSlotCount;
+                    if (pos != lastIdx)
+                    {
+                        int movedSlot = TrackedMeshSlots[lastIdx];
+                        TrackedMeshSlots[pos] = movedSlot;
+                        SlotTrackedPos[movedSlot] = pos;
+                    }
+                    SlotTrackedPos[slot] = -1;
+                }
             }
 
             internal void ClearTrackedMeshes()
@@ -532,12 +557,16 @@ namespace Unbound.Runtime
                     Array.Clear(Meshes, 0, MeshCount);
                     MeshCount = 0;
                 }
+                FreeMeshIndexCount = 0;
                 MeshMap.Clear();
                 for (int i = 0; i < TrackedMeshSlotCount; i++)
                 {
                     int s = TrackedMeshSlots[i];
                     if ((uint)s < (uint)SlotMeshIndex.Length)
+                    {
                         SlotMeshIndex[s] = -1;
+                        SlotTrackedPos[s] = -1;
+                    }
                 }
                 TrackedMeshSlotCount = 0;
             }
@@ -659,7 +688,6 @@ namespace Unbound.Runtime
         {
             if (s_ShadowSlotCacheDepth != 0) return;
             int slotLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
-            int meshVersion = Mesh.s_AnyVersion;
             for (int ti = 0; ti < MaxNativeDrawTables; ti++)
             {
                 var table = s_NativeDrawTables[ti];
@@ -668,21 +696,13 @@ namespace Unbound.Runtime
                     || table.TexDestroyed != Texture.s_DestroyedEpoch
                     || table.WindEpoch != SpeedTreeWindSystem.TreeRegistryEpoch
                     || table.EntryCount > MaxRetainedShadowSlotDraws;
-                if (!drop && table.MeshVersion != meshVersion)
-                {
-                    for (int i = 0; i < table.MeshCount; i++)
-                    {
-                        var m = table.Meshes[i].Mesh;
-                        if (m != null && m.m_Destroyed) { drop = true; break; }
-                    }
-                }
                 if (!drop)
                 {
                     for (int i = 0; i < table.MaterialCount; i++)
                     {
                         var m = table.Materials[i].Material;
                         var dm = table.Materials[i].DrawnMaterial;
-                        if (m == null || m.m_Destroyed || (dm != null && dm.m_Destroyed)) { drop = true; break; }
+                        if (m is null || m.m_Destroyed || (dm is not null && dm.m_Destroyed)) { drop = true; break; }
                     }
                 }
                 if (!drop)
@@ -690,7 +710,7 @@ namespace Unbound.Runtime
                     for (int i = 0; i < table.FallbackMaterialCount; i++)
                     {
                         var m = table.FallbackMaterials[i].Material;
-                        if (m == null || m.m_Destroyed) { drop = true; break; }
+                        if (m is null || m.m_Destroyed) { drop = true; break; }
                     }
                 }
                 if (!drop && table.SkinnedSlots.Count > 0)
@@ -699,18 +719,84 @@ namespace Unbound.Runtime
                     for (int i = 0; i < skinned.Length; i++)
                     {
                         ref readonly var s = ref skinned[i];
-                        if (s.Renderer == null || s.Renderer.m_Destroyed
-                            || (s.SourceMesh != null && s.SourceMesh.m_Destroyed)
-                            || (s.SkinnedMesh != null && s.SkinnedMesh.m_Destroyed)
-                            || (s.SkinRoot != null && s.SkinRoot.m_Destroyed))
+                        if (s.Renderer is null || s.Renderer.m_Destroyed
+                            || (s.SourceMesh is not null && s.SourceMesh.m_Destroyed)
+                            || (s.SkinnedMesh is not null && s.SkinnedMesh.m_Destroyed)
+                            || (s.SkinRoot is not null && s.SkinRoot.m_Destroyed))
                         {
                             drop = true;
                             break;
                         }
                     }
                 }
-                if (drop) table.Clear();
+                if (drop)
+                {
+                    table.Clear();
+                }
+                else
+                {
+                    // Prune destroyed Mesh references unconditionally (Object.DestroyImmediate on a
+                    // Mesh does not increment Mesh.s_AnyVersion) and recycle their Mesh table slots
+                    // so destroyed procedural meshes are neither retained nor leak table capacity.
+                    PruneDestroyedTableMeshes(table);
+                }
             }
+        }
+
+        static unsafe void InvalidateDirtyMeshSlots(NativeDrawTableState table)
+        {
+            long seq = s_Sequence;
+            int write = 0;
+            for (int ti = 0; ti < table.TrackedMeshSlotCount; ti++)
+            {
+                int slot = table.TrackedMeshSlots[ti];
+                if ((uint)slot >= (uint)table.SlotMeshIndex.Length) continue;
+                int mIdx = table.SlotMeshIndex[slot];
+                if (mIdx < 0)
+                {
+                    table.SlotTrackedPos[slot] = -1;
+                    continue;
+                }
+                if (table.Meshes[mIdx].Dirty)
+                {
+                    RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, 0u,
+                        RenderWorldNative.DrawSlotUncached, null, 0, 0,
+                        ReadOnlySpan<NativeDrawEntry>.Empty, false, 0, 0, false, ZeroDistKey, ref seq);
+                    table.SlotMeshIndex[slot] = -1;
+                    table.SlotTrackedPos[slot] = -1;
+                    s_NativeDrawTableSlotInvalidations++;
+                }
+                else
+                {
+                    table.SlotTrackedPos[slot] = write;
+                    table.TrackedMeshSlots[write++] = slot;
+                }
+            }
+            table.TrackedMeshSlotCount = write;
+        }
+
+        static unsafe void PruneDestroyedTableMeshes(NativeDrawTableState table)
+        {
+            bool anyDestroyed = false;
+            for (int i = 0; i < table.MeshCount; i++)
+            {
+                ref var cm = ref table.Meshes[i];
+                var m = cm.Mesh;
+                if (m is not null && m.m_Destroyed)
+                {
+                    cm.Dirty = true;
+                    anyDestroyed = true;
+                    table.MeshMap.Remove(m);
+                    cm.Mesh = null;
+                    if (table.FreeMeshIndexCount == table.FreeMeshIndices.Length)
+                        Array.Resize(ref table.FreeMeshIndices, Math.Max(32, table.FreeMeshIndices.Length * 2));
+                    table.FreeMeshIndices[table.FreeMeshIndexCount++] = i;
+                }
+            }
+            if (!anyDestroyed) return;
+            InvalidateDirtyMeshSlots(table);
+            for (int i = 0; i < table.MeshCount; i++)
+                table.Meshes[i].Dirty = false;
         }
 
         static unsafe uint BeginNativeDrawTablePass(NativeDrawTableState table, bool isShadows, byte passMode, bool useSortLayer, uint lightingProfileMask, bool anyTextMesh, List<string> passTags, RendererLists.TaggedStates tagged = null, bool excludeMotion = false)
@@ -954,6 +1040,20 @@ namespace Unbound.Runtime
             return table.Stamp;
         }
 
+        internal static (int MaxTrackedSlots, int MaxMeshEntries) GetNativeDrawTableMeshTrackingStats()
+        {
+            int maxSlots = 0;
+            int maxMeshes = 0;
+            for (int i = 0; i < s_NativeDrawTables.Length; i++)
+            {
+                var t = s_NativeDrawTables[i];
+                if (t == null) continue;
+                if (t.TrackedMeshSlotCount > maxSlots) maxSlots = t.TrackedMeshSlotCount;
+                if (t.MeshCount > maxMeshes) maxMeshes = t.MeshCount;
+            }
+            return (maxSlots, maxMeshes);
+        }
+
         static int GetOrRegisterDrawTableMesh(NativeDrawTableState table, Mesh mesh, ulong meshHandle, bool isStaticBatched)
         {
             mesh.m_UsedByMeshFilter = true;
@@ -969,9 +1069,17 @@ namespace Unbound.Runtime
                 existing.Dirty = false;
                 return existingIdx;
             }
-            int idx = table.MeshCount++;
-            if (idx == table.Meshes.Length)
-                Array.Resize(ref table.Meshes, Math.Max(64, table.Meshes.Length * 2));
+            int idx;
+            if (table.FreeMeshIndexCount > 0)
+            {
+                idx = table.FreeMeshIndices[--table.FreeMeshIndexCount];
+            }
+            else
+            {
+                idx = table.MeshCount++;
+                if (idx == table.Meshes.Length)
+                    Array.Resize(ref table.Meshes, Math.Max(64, table.Meshes.Length * 2));
+            }
             table.Meshes[idx] = new CachedDrawTableMesh
             {
                 Mesh = mesh,
@@ -994,13 +1102,16 @@ namespace Unbound.Runtime
             {
                 ref var cm = ref table.Meshes[i];
                 var mesh = cm.Mesh;
-                if (mesh == null) continue;
+                if (mesh is null) continue;
                 if (mesh.m_Destroyed || mesh.HasGraphicsBufferSync)
                 {
                     cm.Dirty = true;
                     anyDirtySlot = true;
                     table.MeshMap.Remove(mesh);
                     cm.Mesh = null;
+                    if (table.FreeMeshIndexCount == table.FreeMeshIndices.Length)
+                        Array.Resize(ref table.FreeMeshIndices, Math.Max(32, table.FreeMeshIndices.Length * 2));
+                    table.FreeMeshIndices[table.FreeMeshIndexCount++] = i;
                     continue;
                 }
                 if (mesh.m_ContentVersion == cm.ContentVersion
@@ -1032,28 +1143,7 @@ namespace Unbound.Runtime
 
             if (anyDirtySlot)
             {
-                long seq = s_Sequence;
-                int write = 0;
-                for (int ti = 0; ti < table.TrackedMeshSlotCount; ti++)
-                {
-                    int slot = table.TrackedMeshSlots[ti];
-                    if ((uint)slot >= (uint)table.SlotMeshIndex.Length) continue;
-                    int mIdx = table.SlotMeshIndex[slot];
-                    if (mIdx < 0) continue;
-                    if (table.Meshes[mIdx].Dirty)
-                    {
-                        RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, 0u,
-                            RenderWorldNative.DrawSlotUncached, null, 0, 0,
-                            ReadOnlySpan<NativeDrawEntry>.Empty, false, 0, 0, false, ZeroDistKey, ref seq);
-                        table.SlotMeshIndex[slot] = -1;
-                        s_NativeDrawTableSlotInvalidations++;
-                    }
-                    else
-                    {
-                        table.TrackedMeshSlots[write++] = slot;
-                    }
-                }
-                table.TrackedMeshSlotCount = write;
+                InvalidateDirtyMeshSlots(table);
 
                 for (int i = 0; i < table.MeshCount; i++)
                 {
@@ -1061,7 +1151,7 @@ namespace Unbound.Runtime
                     if (!cm.Dirty) continue;
                     cm.Dirty = false;
                     var mesh = cm.Mesh;
-                    if (mesh != null)
+                    if (mesh is not null)
                     {
                         cm.Handle = mesh.m_Handle;
                         cm.ContentVersion = mesh.m_ContentVersion;
@@ -1073,7 +1163,8 @@ namespace Unbound.Runtime
             }
 
             // Also invalidate cached SkinnedMeshRenderer slots whose source mesh was mutated or
-            // destroyed within the same SkinPass.
+            // destroyed within the same SkinPass (compare SourceContentVersion rather than m_Dirty
+            // alone so shared meshes synced in-place by MeshRenderer paths still invalidate SMRs).
             if (table.SkinnedSlots.Count > 0)
             {
                 long seq = s_Sequence;
@@ -1081,7 +1172,7 @@ namespace Unbound.Runtime
                 {
                     var cs = table.SkinnedSlots[i];
                     var src = cs.SourceMesh;
-                    if (src != null && (src.m_Destroyed || src.m_Dirty))
+                    if (src is not null && (src.m_Destroyed || src.m_ContentVersion != cs.SourceContentVersion || src.m_Dirty))
                     {
                         RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)cs.Slot, 0u,
                             RenderWorldNative.DrawSlotUncached, null, 0, 0,
@@ -1160,7 +1251,15 @@ namespace Unbound.Runtime
                             keep = true;
                     }
                 }
-                if (!keep)
+                if (keep)
+                {
+                    if (cs.SourceMesh is not null && cs.SourceContentVersion != cs.SourceMesh.m_ContentVersion)
+                    {
+                        cs.SourceContentVersion = cs.SourceMesh.m_ContentVersion;
+                        table.SkinnedSlots[i] = cs;
+                    }
+                }
+                else
                 {
                     RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)cs.Slot, 0u,
                         RenderWorldNative.DrawSlotFallback, null, 0, 0,

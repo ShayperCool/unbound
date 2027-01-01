@@ -2807,5 +2807,113 @@ namespace UnityEngine.Tests
             Assert.Equal(3, transpPass.Draws);
             Assert.Equal(0, transpPass.Directs);
         }
+
+        [Fact]
+        public void SharedMeshVertexEditStillInvalidatesSkinnedSlot_AndMeshTrackingStaysBounded()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = true;
+
+            var cam = MakeCamera();
+            var sharedMesh = MakeSkinnedMesh("SharedMrSmrQuad", singleTriangle: false);
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestSharedMeshSmr\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { name = "SharedMeshMat", renderQueue = 2000, enableInstancing = false });
+
+            var mrGo = Track(new GameObject("SharedMR"));
+            mrGo.transform.position = new Vector3(-2f, 0f, 0f);
+            var mf = mrGo.AddComponent<MeshFilter>();
+            mf.sharedMesh = sharedMesh;
+            var mr = mrGo.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = mat;
+
+            var smrGo = Track(new GameObject("SharedSMR"));
+            smrGo.transform.position = new Vector3(2f, 0f, 0f);
+            var boneGo = Track(new GameObject("SharedSMR_Bone"));
+            boneGo.transform.SetParent(smrGo.transform, worldPositionStays: false);
+            var smr = smrGo.AddComponent<SkinnedMeshRenderer>();
+            smr.sharedMesh = sharedMesh;
+            smr.bones = new[] { boneGo.transform };
+            smr.rootBone = boneGo.transform;
+            smr.sharedMaterial = mat;
+
+            (long Draws, long SlotInvs) RunSrpPass()
+            {
+                long i0 = FrameBuilder.s_NativeDrawTableSlotInvalidations;
+                var ctx = new ScriptableRenderContext();
+                Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                var culling = ctx.Cull(ref cullParams);
+                var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                {
+                    criteria = SortingCriteria.CommonOpaque,
+                })
+                {
+                    enableInstancing = false,
+                    perObjectData = PerObjectData.None,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.opaque);
+                var rlp = new RendererListParams(culling, drawing, filtering);
+                var rl = ctx.CreateRendererList(ref rlp);
+                var cb = new CommandBuffer();
+                cb.DrawRendererList(rl);
+                RenderStats.EndFrame();
+                ctx.ExecuteCommandBuffer(cb);
+                ctx.Submit();
+                cb.Dispose();
+                RenderStats.EndFrame();
+                FrameBuilder.EndFrameShadowSlotCache();
+                return (RenderStats.LastDraws, FrameBuilder.s_NativeDrawTableSlotInvalidations - i0);
+            }
+
+            // Populate both MeshRenderer and SkinnedMeshRenderer in the same draw table.
+            Time.s_FrameCount++;
+            SkinnedMeshRenderer.SkinningPass();
+            var f1 = RunSrpPass();
+            Assert.Equal(2, f1.Draws);
+
+            // Mutate vertices of sharedMesh WITHIN THE SAME SkinPass: the MeshRenderer path syncs
+            // sharedMesh in-place (clearing m_Dirty), yet the SkinnedMeshRenderer slot must STILL
+            // detect SourceContentVersion mismatch and invalidate.
+            sharedMesh.vertices = new[]
+            {
+                new Vector3(-1f, -0.5f, 0f),
+                new Vector3(1f, -0.5f, 0f),
+                new Vector3(1f, 0.5f, 0f),
+                new Vector3(-1f, 0.5f, 0f),
+            };
+            var fSharedEdit = RunSrpPass();
+            Assert.Equal(2, fSharedEdit.Draws);
+            Assert.True(fSharedEdit.SlotInvs >= 1,
+                "Editing a mesh shared by MeshRenderer and SkinnedMeshRenderer must still invalidate the cached SMR slot");
+
+            // Toggle sharedMesh null/non-null and cycle destroyed procedural meshes across many frames:
+            // TrackedMeshSlotCount and MeshCount must stay bounded (O(1) swap-remove & free-list reuse).
+            for (int iter = 0; iter < 30; iter++)
+            {
+                var transient = new Mesh
+                {
+                    name = "Transient_" + iter,
+                    vertices = new[]
+                    {
+                        new Vector3(-0.5f, -0.5f, 0f),
+                        new Vector3(0.5f, -0.5f, 0f),
+                        new Vector3(0.5f, 0.5f, 0f),
+                    },
+                    triangles = new[] { 0, 1, 2 },
+                };
+                transient.RecalculateBounds();
+                mf.sharedMesh = transient;
+                RunSrpPass();
+                mf.sharedMesh = null;
+                RunSrpPass();
+                Object.DestroyImmediate(transient);
+                RunSrpPass();
+            }
+            var (maxSlots, maxMeshes) = FrameBuilder.GetNativeDrawTableMeshTrackingStats();
+            Assert.True(maxSlots <= 4, $"TrackedMeshSlotCount grew unbounded: {maxSlots}");
+            Assert.True(maxMeshes <= 4, $"DrawTable MeshCount grew unbounded after destroying transient meshes: {maxMeshes}");
+        }
     }
 }

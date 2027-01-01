@@ -560,6 +560,8 @@ namespace Unbound.Runtime
             bool preCollectedCanvas = false;
             var preCanvasItems = s_PreCollectedCanvasItems;
             preCanvasItems.Clear();
+            try
+            {
             bool hasActiveSources = hasNonCanvasSources;
             bool noQueuedOrBrg = data.QueuedVisible.Count == 0 && !BatchCulling.HasOutputsFor(data, false, -1);
             if (!hasNonCanvasSources && hasActiveCanvasSources && noQueuedOrBrg)
@@ -598,8 +600,6 @@ namespace Unbound.Runtime
             bool canDirectEmit = noQueuedOrBrg && !hasActiveSources;
             var table = AcquireNativeDrawTable(isShadows: false, RenderWorldNative.PassModeSrpTagged, useSortLayer, lightingProfileMask, passTags, tagged, excludeMotionMeasured);
 
-            try
-            {
             var prevCollecting = s_CollectingList;
             var prevShadows = s_CollectingShadows;
             s_CollectingList = range;
