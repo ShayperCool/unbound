@@ -239,6 +239,26 @@ const HEX_NIBBLE_LUT: [u8; 256] = {
     table
 };
 
+/// TMP_FontAsset keeps a source font reference under UNITY_EDITOR even for static atlases.
+/// Match the exact field owning this flow map, including when Unity wraps before `guid:`.
+/// A runtime `m_SourceFontFile` or any other reference to the same GUID still counts.
+fn is_editor_only_reference(bytes: &[u8], guid_pos: usize) -> bool {
+    let Some(open) = crate::pack::ref_scan::flow_map_start(bytes, guid_pos) else {
+        return false;
+    };
+    let Some(before_key) = bytes[..open]
+        .trim_ascii_end()
+        .strip_suffix(b"m_SourceFontFile_EditorRef:")
+    else {
+        return false;
+    };
+    before_key
+        .iter()
+        .rev()
+        .take_while(|&&b| b != b'\n')
+        .all(u8::is_ascii_whitespace)
+}
+
 /// Scans `bytes` for Unity YAML (`guid: <32-hex>`) and UI Toolkit URL (`guid=<32-hex>`)
 /// references and appends parsed GUIDs.
 pub fn scan_guid_references(bytes: &[u8], out: &mut Vec<Guid>) {
@@ -272,7 +292,9 @@ pub fn scan_guid_references(bytes: &[u8], out: &mut Vec<Guid>) {
                         }
                         if ok {
                             if j + 32 == len || HEX_NIBBLE_LUT[bytes[j + 32] as usize] == 0xFF {
-                                out.push(Guid(val));
+                                if bytes[i + 4] == b'=' || !is_editor_only_reference(bytes, i) {
+                                    out.push(Guid(val));
+                                }
                                 i = j + 32;
                             } else {
                                 // Reject 33+ hex runs just like exact 32-hex scanning.
@@ -1016,6 +1038,37 @@ mod tests {
         assert_eq!(out[0].to_string(), "aabbccdd11223344556677889900aabb");
         assert_eq!(out[1].to_string(), "0123456789abcdef0123456789abcdef");
         assert_eq!(out[2].to_string(), "fedcba9876543210fedcba9876543210");
+    }
+
+    #[test]
+    fn static_tmp_font_skips_editor_source_in_single_line_and_wrapped_references() {
+        let font = "0123456789abcdef0123456789abcdef";
+        for (before_guid, after_guid) in [(" ", " "), (" ", "\n    "), ("\r\n    ", " ")] {
+            let yaml = format!(
+                "MonoBehaviour:
+  m_SourceFontFileGUID: {font}
+  m_SourceFontFile_EditorRef: {{fileID: 12800000,{before_guid}guid: {font},{after_guid}type: 3}}
+  m_SourceFontFile: {{fileID: 0}}
+  m_AtlasPopulationMode: 0
+  m_Material: {{fileID: 2100000, guid: 00000000000000000000000000000001, type: 2}}"
+            );
+            let mut out = Vec::new();
+            scan_guid_references(yaml.as_bytes(), &mut out);
+            assert_eq!(out, [Guid(1)], "{yaml}");
+        }
+    }
+
+    #[test]
+    fn dynamic_tmp_font_keeps_runtime_source_even_if_also_referenced_by_editor() {
+        let yaml = b"MonoBehaviour:
+  m_SourceFontFile_EditorRef: {fileID: 12800000, guid: 00000000000000000000000000000001,
+    type: 3}
+  m_SourceFontFile: {fileID: 12800000, guid: 00000000000000000000000000000001, type: 3}
+  m_AtlasPopulationMode: 1
+  custom_m_SourceFontFile_EditorRef: {fileID: 12800000, guid: 00000000000000000000000000000002, type: 3}";
+        let mut out = Vec::new();
+        scan_guid_references(yaml, &mut out);
+        assert_eq!(out, [Guid(1), Guid(2)]);
     }
 
     #[test]

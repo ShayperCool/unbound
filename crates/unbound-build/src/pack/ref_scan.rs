@@ -406,6 +406,17 @@ fn is_prefab_bookkeeping_line(line: &[u8], current_class_id: Option<i32>) -> boo
         || (current_class_id == Some(1001) && trimmed.starts_with(b"target:"))
 }
 
+// Unity wraps flow mappings at roughly 80 columns. Bound lookups even on non-YAML data.
+const FLOW_WRAP_WINDOW: usize = 256;
+
+/// Find the opening brace of a flat Unity flow mapping without crossing a sibling mapping.
+pub(crate) fn flow_map_start(bytes: &[u8], key_pos: usize) -> Option<usize> {
+    let start = key_pos.saturating_sub(FLOW_WRAP_WINDOW);
+    let back = &bytes[start..key_pos];
+    let offset = back.iter().rposition(|&b| matches!(b, b'{' | b'}'))?;
+    (back[offset] == b'{').then_some(start + offset)
+}
+
 fn extract_file_id_near_guid(
     bytes: &[u8],
     line_start: usize,
@@ -418,13 +429,7 @@ fn extract_file_id_near_guid(
     //    only that enclosing flow map may supply its `fileID`. Never cross an intervening `}`
     //    (backward), `{` (forward), quotes, or a `--- ` YAML document separator, and never
     //    fall through to sibling flow maps.
-    const FLOW_WRAP_WINDOW: usize = 256;
-    let back_start = guid_key_pos.saturating_sub(FLOW_WRAP_WINDOW);
-    let back = &bytes[back_start..guid_key_pos];
-    let flow_start = back
-        .iter()
-        .rposition(|&b| b == b'{' || b == b'}')
-        .and_then(|off| (back[off] == b'{').then_some(back_start + off));
+    let flow_start = flow_map_start(bytes, guid_key_pos);
     let fwd_end = (guid_key_pos + FLOW_WRAP_WINDOW).min(bytes.len());
     let fwd = &bytes[guid_key_pos..fwd_end];
     let flow_end = fwd
