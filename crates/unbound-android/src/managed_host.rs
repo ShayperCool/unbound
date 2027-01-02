@@ -1269,6 +1269,19 @@ fn read_umesh_docs_fast(pack_path: &str, local_file: &std::path::Path) -> anyhow
     unbound_bundle::umesh::read_docs_blob(&bytes)
 }
 
+/// Returns the number of meshes stored in a `.umesh` directly from disk (if extracted) or
+/// in-memory from the APK without copying the `.umesh` onto `/data`.
+fn read_umesh_mesh_count_fast(
+    pack_path: &str,
+    local_file: &std::path::Path,
+) -> anyhow::Result<usize> {
+    if local_file.is_file() {
+        return unbound_bundle::umesh::read_mesh_count_from_file(local_file);
+    }
+    let bytes = read_umesh_bytes_cached(pack_path, local_file)?;
+    unbound_bundle::umesh::read_mesh_count(&bytes)
+}
+
 /// Reads an indexed raw mesh payload (`UMB1` binary or legacy JSON) from a `.umesh` directly
 /// from disk (if extracted) or in-memory from the APK without copying the `.umesh` onto `/data`.
 fn read_umesh_payload_fast(
@@ -2803,18 +2816,22 @@ pub unsafe extern "C" fn unbound_android_call(
                 .map_err(anyhow::Error::from)
                 .and_then(|r| {
                     let guid = r.guid.to_ascii_lowercase();
-                    let (pack, local) = extracted_assets()
-                        .lock()
-                        .ok()
-                        .and_then(|t| {
-                            t.by_guid
-                                .get(&guid)
-                                .map(|a| (a.pack_path.clone(), a.local_file.clone()))
-                        })
-                        .ok_or_else(|| anyhow::anyhow!("upload-model-mesh: no asset {guid}"))?;
-                    let payload = read_umesh_payload_fast(&pack, &local, r.index)?;
-                    let owned = parse_umesh_payload_to_owned_mesh(&payload)?;
-                    drop(payload);
+                    prefetch().mark_mesh_consumed(&guid, r.index);
+                    let owned = if let Some(prefetched) = prefetch().take_mesh(&guid, r.index) {
+                        prefetched
+                    } else {
+                        let (pack, local) = extracted_assets()
+                            .lock()
+                            .ok()
+                            .and_then(|t| {
+                                t.by_guid
+                                    .get(&guid)
+                                    .map(|a| (a.pack_path.clone(), a.local_file.clone()))
+                            })
+                            .ok_or_else(|| anyhow::anyhow!("upload-model-mesh: no asset {guid}"))?;
+                        let payload = read_umesh_payload_fast(&pack, &local, r.index)?;
+                        parse_umesh_payload_to_owned_mesh(&payload)?
+                    };
                     crate::unified_render::upload_imported_mesh(r.handle, owned);
                     Ok(())
                 }) {
@@ -5637,6 +5654,7 @@ mod android_coreclr {
         let t_reg = std::time::Instant::now();
         super::register_lazy_dll_tables(data_dir.clone(), manifest);
         register_extracted_assets(data_dir.clone(), manifest);
+        super::prefetch::start_native_boot_prefetch(manifest);
         crate::android_log_info(&format!(
             "Unbound: registered {} indexed assets in {}ms",
             manifest.asset_index.len(),

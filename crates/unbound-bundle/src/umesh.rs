@@ -4429,6 +4429,20 @@ pub fn binary_mesh_to_json(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&serde_json::Value::Object(obj))?)
 }
 
+/// Returns the number of meshes stored in a `.umesh` buffer.
+pub fn read_mesh_count(bytes: &[u8]) -> Result<usize> {
+    Ok(parse_header(bytes)?.mesh_count)
+}
+
+/// Reads the number of meshes stored in a `.umesh` file on disk.
+pub fn read_mesh_count_from_file(path: &Path) -> Result<usize> {
+    let mut file = File::open(path)?;
+    let total_len = file.metadata()?.len();
+    let mut header = [0u8; HEADER_LEN];
+    file.read_exact(&mut header)?;
+    Ok(parse_header_bytes(&header, total_len)?.mesh_count)
+}
+
 /// Decompresses and returns the raw mesh chunk payload (`UMB1` binary or legacy JSON) for `index`.
 pub fn read_mesh_payload(bytes: &[u8], index: usize) -> Result<Vec<u8>> {
     let h = parse_header(bytes)?;

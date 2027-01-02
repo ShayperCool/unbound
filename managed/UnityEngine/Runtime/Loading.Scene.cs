@@ -29,13 +29,17 @@ namespace Unbound.Runtime
         internal static List<YDocument> ReadDocuments(SceneData scene)
         {
             long tRead = StageProfile.BeginTimestamp();
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
             string key = scene.LoadKey ?? scene.Path;
             var reader = DocumentReader;
             var loaderOverride = Native.DocumentLoaderOverride;
             if (BundleSceneDocumentCache.TryGet(key, reader, out var cached)
-                || BuildSceneDocumentCache.TryGet(key, reader, loaderOverride, out cached))
+                || BuildSceneDocumentCache.TryGet(key, reader, loaderOverride, out cached)
+                || TryTakeBootPrefetchedDocuments(key, reader, out cached))
             {
-                if (tRead != 0L) StageProfile.AddSceneReadDocsTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tRead);
+                long now = (tRead != 0L || tTel != 0L) ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+                if (tRead != 0L) StageProfile.AddSceneReadDocsTicks(now - tRead);
+                if (tTel != 0L) SceneLoadTelemetry.AddDocsTicks(now - tTel);
                 return cached;
             }
             try
@@ -57,7 +61,9 @@ namespace Unbound.Runtime
             }
             finally
             {
-                if (tRead != 0L) StageProfile.AddSceneReadDocsTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tRead);
+                long now = (tRead != 0L || tTel != 0L) ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+                if (tRead != 0L) StageProfile.AddSceneReadDocsTicks(now - tRead);
+                if (tTel != 0L) SceneLoadTelemetry.AddDocsTicks(now - tTel);
             }
         }
 
@@ -74,6 +80,7 @@ namespace Unbound.Runtime
             bool deferSettings = false)
         {
             long tBuild = StageProfile.BeginTimestamp();
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
             var file = ObjectGraphBuilder.Build(documents, scene.Path, null, ObjectGraphBuilder.Kind.Scene, scene);
             scene.File = file;
             if (!deferSettings) ApplySettings(scene, documents, firstOverride);
@@ -87,7 +94,12 @@ namespace Unbound.Runtime
             {
                 EditorHooks.Current.CaptureScenePrefabBaselines(scene);
             }
-            if (tBuild != 0L) StageProfile.AddSceneGraphBuildTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tBuild);
+            if (tBuild != 0L || tTel != 0L)
+            {
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (tBuild != 0L) StageProfile.AddSceneGraphBuildTicks(now - tBuild);
+                if (tTel != 0L) SceneLoadTelemetry.AddGraphTicks(now - tTel);
+            }
             return file;
         }
 
@@ -100,6 +112,8 @@ namespace Unbound.Runtime
 
         static string s_BootPrefetchKey;
         static ulong s_BootPrefetchGen;
+        static System.Threading.Tasks.Task<List<YDocument>> s_BootPrefetchDocsTask;
+        internal static bool AllowOffMainBootDocsInTests;
 
         static bool CanNativePrefetchKey(string key) =>
             (Native.IsReady || Native.CallOverride != null)
@@ -110,18 +124,58 @@ namespace Unbound.Runtime
             && !key.StartsWith("raw:", StringComparison.Ordinal);
 
         /// <summary>Starts native parallel prefetch for the boot startup scene early (before
-        /// preloaded assets and <c>RuntimeInitializeOnLoadMethod</c> callbacks) so disk/APK I/O
-        /// and texture decoding overlap with managed startup.</summary>
+        /// preloaded assets and <c>RuntimeInitializeOnLoadMethod</c> callbacks) so disk/APK I/O,
+        /// scene document decoding, and texture/mesh decoding overlap with managed startup.</summary>
         internal static void BeginBootScenePrefetch(string key)
         {
             ClearBootScenePrefetch();
             if (!CanNativePrefetchKey(key)) return;
-            ulong gen = Native.PrefetchSceneAssets(key, packAtlases: true).Generation;
+            var result = Native.PrefetchSceneAssets(key, packAtlases: true);
+            ulong gen = result.Generation;
             if (gen != 0)
             {
-                s_BootPrefetchKey = key.Replace('\\', '/');
+                string norm = key.Replace('\\', '/');
+                s_BootPrefetchKey = norm;
                 s_BootPrefetchGen = gen;
+                if (ProjectInfo.IsStandalonePlayer
+                    && (result.WarmPrefabs == null || result.WarmPrefabs.Length == 0)
+                    && ((Native.IsReady && Native.DocumentLoaderOverride == null) || AllowOffMainBootDocsInTests))
+                {
+                    string docKey = key;
+                    s_BootPrefetchDocsTask = System.Threading.Tasks.Task.Run(() => Native.TryLoadDocumentsOffMain(docKey));
+                }
             }
+        }
+
+        internal static bool TryTakeBootPrefetchedDocuments(
+            string key,
+            Func<string, List<YDocument>> reader,
+            out List<YDocument> documents)
+        {
+            documents = null;
+            var task = s_BootPrefetchDocsTask;
+            if (task == null || reader != Native.LoadDocuments || string.IsNullOrEmpty(key))
+                return false;
+            string bootKey = s_BootPrefetchKey;
+            if (string.IsNullOrEmpty(bootKey)
+                || !string.Equals(bootKey, key.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                return false;
+            s_BootPrefetchDocsTask = null;
+            if (s_BootPrefetchGen == 0) s_BootPrefetchKey = null;
+            try
+            {
+                if (!task.IsCompleted) task.Wait();
+                if (task.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && task.Result != null)
+                {
+                    documents = task.Result;
+                    return true;
+                }
+            }
+            catch (Exception)
+            {
+                // Fall back to synchronous ReadDocuments for standard error reporting.
+            }
+            return false;
         }
 
         internal static bool TryTakeBootScenePrefetch(string key, out ulong generation)
@@ -132,7 +186,7 @@ namespace Unbound.Runtime
                 && string.Equals(s_BootPrefetchKey, key.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))
             {
                 generation = s_BootPrefetchGen;
-                s_BootPrefetchKey = null;
+                if (s_BootPrefetchDocsTask == null) s_BootPrefetchKey = null;
                 s_BootPrefetchGen = 0;
                 return true;
             }
@@ -143,42 +197,54 @@ namespace Unbound.Runtime
         internal static void ClearBootScenePrefetch()
         {
             ulong gen = s_BootPrefetchGen;
+            var docsTask = s_BootPrefetchDocsTask;
             s_BootPrefetchKey = null;
             s_BootPrefetchGen = 0;
+            s_BootPrefetchDocsTask = null;
+            if (docsTask != null && docsTask.IsFaulted) _ = docsTask.Exception;
             if (gen != 0 && (Native.IsReady || Native.CallOverride != null))
                 Native.ClearScenePrefetch(gen);
         }
 
         internal static void LoadInto(SceneData scene, Action beforeAwake = null)
         {
-            ulong prefetchGen = 0;
-            string key = scene.LoadKey ?? scene.Path;
-            if (CanNativePrefetchKey(key))
-            {
-                long tPrefetch = StageProfile.BeginTimestamp();
-                if (!TryTakeBootScenePrefetch(key, out prefetchGen))
-                    prefetchGen = Native.PrefetchSceneAssets(key, packAtlases: Application.isPlaying).Generation;
-                if (tPrefetch != 0L) StageProfile.AddScenePrefetchTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrefetch);
-            }
-            AssetDatabaseRuntime.EnterPrefetchScope();
-            bool inScope = true;
-            LoadedFile file;
+            bool ownsTelemetry = !SceneLoadTelemetry.IsActive;
+            var telemetryScope = ownsTelemetry ? SceneLoadTelemetry.Enter() : default;
             try
             {
-                // Keep the parsed YDocument tree scoped strictly to ReadAndBuildInto so it is
-                // dead on the stack and eligible for GC before ActivateRoots (Awake/OnEnable)
-                // allocates game runtime state.
-                file = ReadAndBuildInto(scene, key);
-                if (file == null) return;
-                AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
-                prefetchGen = 0;
-                inScope = false;
+                ulong prefetchGen = 0;
+                string key = scene.LoadKey ?? scene.Path;
+                if (CanNativePrefetchKey(key))
+                {
+                    long tPrefetch = StageProfile.BeginTimestamp();
+                    if (!TryTakeBootScenePrefetch(key, out prefetchGen))
+                        prefetchGen = Native.PrefetchSceneAssets(key, packAtlases: Application.isPlaying).Generation;
+                    if (tPrefetch != 0L) StageProfile.AddScenePrefetchTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrefetch);
+                }
+                AssetDatabaseRuntime.EnterPrefetchScope();
+                bool inScope = true;
+                LoadedFile file;
+                try
+                {
+                    // Keep the parsed YDocument tree scoped strictly to ReadAndBuildInto so it is
+                    // dead on the stack and eligible for GC before ActivateRoots (Awake/OnEnable)
+                    // allocates game runtime state.
+                    file = ReadAndBuildInto(scene, key);
+                    if (file == null) return;
+                    AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
+                    prefetchGen = 0;
+                    inScope = false;
+                }
+                finally
+                {
+                    if (inScope) AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
+                }
+                FinishLoadPrepared(scene, file, beforeAwake);
             }
             finally
             {
-                if (inScope) AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
+                if (ownsTelemetry) SceneLoadTelemetry.Exit(scene.Name, isBoot: true, telemetryScope);
             }
-            FinishLoadPrepared(scene, file, beforeAwake);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
@@ -293,6 +359,7 @@ namespace Unbound.Runtime
         internal static void ActivateRoots(IReadOnlyList<GameObject> roots, Action beforeAwake = null)
         {
             long tActivate = StageProfile.BeginTimestamp();
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
             try
             {
                 if (beforeAwake != null)
@@ -310,7 +377,12 @@ namespace Unbound.Runtime
             }
             finally
             {
-                if (tActivate != 0L) StageProfile.AddSceneActivateTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tActivate);
+                if (tActivate != 0L || tTel != 0L)
+                {
+                    long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (tActivate != 0L) StageProfile.AddSceneActivateTicks(now - tActivate);
+                    if (tTel != 0L) SceneLoadTelemetry.AddActivateTicks(now - tTel);
+                }
             }
         }
 
@@ -495,7 +567,7 @@ namespace Unbound.Runtime
                     var entry = s_Entries[i];
                     if (entry.BundleId == bundleId
                         && string.Equals(entry.Key, key, StringComparison.Ordinal)
-                        && ReferenceEquals(entry.Reader, reader)
+                        && Equals(entry.Reader, reader)
                         && entry.OwnerBundle.TryGetTarget(out var entryOwner)
                         && ReferenceEquals(entryOwner, owner))
                     {

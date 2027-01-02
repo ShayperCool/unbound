@@ -237,5 +237,80 @@ namespace UnityEngine.Tests
                 ProjectInfo.IsIosPlayer = prevIos;
             }
         }
+
+        [Fact]
+        public void BeginBootScenePrefetch_DecodesDocumentsOffMainThreadAndHandsOffToReadDocuments()
+        {
+            var prevCall = Native.CallOverride;
+            var prevDocLoader = Native.DocumentLoaderOverride;
+            var prevReader = SceneLoader.DocumentReader;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevAllowOffMain = SceneLoader.AllowOffMainBootDocsInTests;
+
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = true;
+                ProjectInfo.IsDesktopPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                SceneLoader.DocumentReader = Native.LoadDocuments;
+                SceneLoader.AllowOffMainBootDocsInTests = true;
+                SceneLoader.ClearBootScenePrefetch();
+                BuildSceneDocumentCache.Clear();
+
+                int mainThreadId = Environment.CurrentManagedThreadId;
+                int docLoadCalls = 0;
+                int docLoadThreadId = 0;
+                var loadedGate = new System.Threading.ManualResetEventSlim(false);
+                var expectedDocs = new List<YDocument>();
+
+                Native.CallOverride = (method, _) => method switch
+                {
+                    "scene-prefetch" => "{\"generation\":9,\"guids\":[],\"warmPrefabs\":[]}",
+                    "scene-prefetch-clear" => "true",
+                    _ => throw new InvalidOperationException($"unexpected call: {method}"),
+                };
+                Native.DocumentLoaderOverride = key =>
+                {
+                    Assert.Equal("offmain:Assets/Scenes/BootOffMain.unity", key);
+                    System.Threading.Interlocked.Increment(ref docLoadCalls);
+                    System.Threading.Volatile.Write(ref docLoadThreadId, Environment.CurrentManagedThreadId);
+                    loadedGate.Set();
+                    return expectedDocs;
+                };
+
+                SceneLoader.BeginBootScenePrefetch("Assets/Scenes/BootOffMain.unity");
+                Assert.True(loadedGate.Wait(TimeSpan.FromSeconds(5)), "boot scene docs should decode off-main");
+                Assert.NotEqual(mainThreadId, System.Threading.Volatile.Read(ref docLoadThreadId));
+                Assert.Equal(1, System.Threading.Volatile.Read(ref docLoadCalls));
+
+                // Consuming boot gen first (just like SceneLoader.LoadInto does) must still allow
+                // ReadDocuments to claim the prefetched document list without re-reading synchronously.
+                Assert.True(SceneLoader.TryTakeBootScenePrefetch("Assets/Scenes/BootOffMain.unity", out ulong gen));
+                Assert.Equal(9UL, gen);
+
+                var scene = new SceneData
+                {
+                    Name = "BootOffMain",
+                    Path = "Assets/Scenes/BootOffMain.unity",
+                };
+                var docs = SceneLoader.ReadDocuments(scene);
+                Assert.Same(expectedDocs, docs);
+                Assert.Equal(1, System.Threading.Volatile.Read(ref docLoadCalls));
+            }
+            finally
+            {
+                SceneLoader.AllowOffMainBootDocsInTests = prevAllowOffMain;
+                SceneLoader.ClearBootScenePrefetch();
+                BuildSceneDocumentCache.Clear();
+                SceneLoader.DocumentReader = prevReader;
+                Native.DocumentLoaderOverride = prevDocLoader;
+                Native.CallOverride = prevCall;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
     }
 }

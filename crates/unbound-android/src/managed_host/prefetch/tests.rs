@@ -558,6 +558,7 @@ fn scene_prefetch_walks_multi_hop_prefabs_umesh_prioritizes_docs_and_skips_consu
     });
     batch.push(AndroidPrefetchTask::UmeshDocs {
         generation: 1,
+        guid: "model_guid".into(),
         pack_path: "assets/model.umesh".into(),
         local_file: tmp.join("assets/model.umesh"),
         follow_depth: 1,
@@ -568,6 +569,7 @@ fn scene_prefetch_walks_multi_hop_prefabs_umesh_prioritizes_docs_and_skips_consu
         .map(|t| match t {
             AndroidPrefetchTask::Doc { pack_path, .. } => pack_path.as_str(),
             AndroidPrefetchTask::UmeshDocs { pack_path, .. } => pack_path.as_str(),
+            AndroidPrefetchTask::UmeshPayload { .. } => "mesh_payload",
             AndroidPrefetchTask::Texture { .. } => "texture",
             AndroidPrefetchTask::Audio { .. } => "audio",
         })
@@ -893,8 +895,9 @@ fn scene_prefetch_walks_six_hop_config_chain_and_enforces_raised_caps() {
     let _ = trim_native_caches();
 
     assert_eq!(ANDROID_PREFETCH_TEXTURE_MAX_BYTES, 128 * 1024 * 1024);
-    assert_eq!(ANDROID_PREFETCH_DOCS_MAX_BYTES, 32 * 1024 * 1024);
-    assert_eq!(ANDROID_PREFETCH_MAX_DOCS, 1024);
+    assert_eq!(ANDROID_PREFETCH_DOCS_MAX_BYTES, 48 * 1024 * 1024);
+    assert_eq!(ANDROID_PREFETCH_MESH_MAX_BYTES, 48 * 1024 * 1024);
+    assert_eq!(ANDROID_PREFETCH_MAX_DOCS, 2048);
     assert_eq!(ANDROID_PREFETCH_FOLLOW_DEPTH, 6);
     assert_eq!(ANDROID_PREFETCH_MAX_REPORTED_GUIDS, 1024);
 
@@ -1079,6 +1082,220 @@ fn scene_prefetch_walks_six_hop_config_chain_and_enforces_raised_caps() {
             .textures
             .contains_key(tex7_guid),
         "hop-7 texture beyond ANDROID_PREFETCH_FOLLOW_DEPTH must stay bounded"
+    );
+
+    let _ = trim_native_caches();
+    register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn scene_prefetch_warms_umesh_payloads_and_adopts_native_boot_prefetch() {
+    let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = trim_native_caches();
+
+    let tmp = std::env::temp_dir().join(format!(
+        "unbound-android-prefetch-umesh-boot-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("assets")).unwrap();
+
+    let mesh_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let preload_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Build a valid `.umesh` container with 1 sub-mesh payload (3 vertices, 1 triangle).
+    fn b64_encode(input: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let v = (b0 << 16) | (b1 << 8) | b2;
+            out.push(T[((v >> 18) & 63) as usize] as char);
+            out.push(T[((v >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                T[((v >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[(v & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+    let mut pos_bytes = Vec::new();
+    for pos in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for c in pos {
+            pos_bytes.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let mut idx_bytes = Vec::new();
+    for idx in [0u32, 1, 2] {
+        idx_bytes.extend_from_slice(&idx.to_le_bytes());
+    }
+    let mesh_json = serde_json::json!({
+        "positions": b64_encode(&pos_bytes),
+        "submeshes": [b64_encode(&idx_bytes)],
+    })
+    .to_string()
+    .into_bytes();
+
+    let model_docs = vec![unbound_yaml::Document {
+        class_id: 43,
+        file_id: 4300000,
+        stripped: false,
+        type_name: "Mesh".into(),
+        body: unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![])),
+    }];
+    let umesh_bytes = unbound_bundle::umesh::encode(
+        4300000,
+        &unbound_scene::encode_documents(&model_docs),
+        &[mesh_json],
+    )
+    .unwrap();
+    std::fs::write(tmp.join("assets/model.umesh"), &umesh_bytes).unwrap();
+
+    let scene_docs = vec![unbound_yaml::Document {
+        class_id: 33,
+        file_id: 3300000,
+        stripped: false,
+        type_name: "MeshFilter".into(),
+        body: unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![(
+            "m_Mesh".into(),
+            unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                (
+                    "fileID".into(),
+                    unbound_yaml::Value::Scalar("4300000".into()),
+                ),
+                ("guid".into(), unbound_yaml::Value::Scalar(mesh_guid.into())),
+            ])),
+        )])),
+    }];
+    let scene_udoc =
+        unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&scene_docs)).unwrap();
+    std::fs::write(tmp.join("assets/boot.udoc"), &scene_udoc).unwrap();
+
+    let preload_udoc = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&[
+        unbound_yaml::Document {
+            class_id: 114,
+            file_id: 11400000,
+            stripped: false,
+            type_name: "MonoBehaviour".into(),
+            body: unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![])),
+        },
+    ]))
+    .unwrap();
+    std::fs::write(tmp.join("assets/preload.udoc"), &preload_udoc).unwrap();
+
+    let entry =
+        |guid: &str, unity: &str, pack: &str, kind: &str| crate::asset_pack::PackedAssetEntry {
+            guid: guid.into(),
+            unity_path: unity.into(),
+            pack_path: pack.into(),
+            kind: kind.into(),
+            main_file_id: 4300000,
+            main_name: None,
+            shader_name: None,
+            texture: None,
+            audio: None,
+        };
+    let asset_index = vec![
+        entry(
+            mesh_guid,
+            "Assets/Models/Cube.fbx",
+            "assets/model.umesh",
+            "model",
+        ),
+        entry(
+            preload_guid,
+            "Assets/Preload.asset",
+            "assets/preload.udoc",
+            "yaml",
+        ),
+    ];
+    let manifest = AndroidPackManifest {
+        scenes: vec![crate::asset_pack::PackedSceneEntry {
+            build_index: 0,
+            unity_path: "Assets/Scenes/Boot.unity".into(),
+            pack_path: "assets/boot.udoc".into(),
+        }],
+        asset_index,
+        ..Default::default()
+    };
+    register_extracted_assets(tmp.clone(), &manifest);
+
+    // 1. Start early native boot prefetch (simulating pre-PrepareDomain native preboot).
+    start_native_boot_prefetch(&manifest);
+
+    // Wait until both the model's `.umesh` doc AND parsed `owned::Mesh` payload are warmed.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut warmed = false;
+    while std::time::Instant::now() < deadline {
+        if prefetch().state.lock().ok().is_some_and(|st| {
+            st.docs.contains_key("assets/boot.udoc")
+                && st.docs.contains_key("assets/model.umesh")
+                && st.meshes.contains_key(&(mesh_guid.to_string(), 0))
+                && st.mesh_bytes > 0
+        }) {
+            warmed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        warmed,
+        "native boot prefetch must warm boot scene doc, .umesh doc, and parsed .umesh payload"
+    );
+
+    // 2. Simulate PlayerLoopDriver.Boot issuing `assets-prefetch` for preloaded assets before
+    //    `BeginBootScenePrefetch` calls `scene-prefetch`, then clearing the preload generation.
+    let preload_gen = start_assets_prefetch_for_guids(&[preload_guid.to_string()]);
+    assert!(preload_gen > 0);
+
+    let adopted =
+        handle_android_scene_prefetch(r#"{"key":"Assets/Scenes/Boot.unity","packAtlases":true}"#)
+            .unwrap();
+    let adopted_json: serde_json::Value = serde_json::from_str(&adopted).unwrap();
+    let boot_gen = adopted_json["generation"].as_u64().unwrap();
+    assert!(
+        boot_gen > preload_gen,
+        "adopting warm boot scene after intervening assets-prefetch must promote its generation ({boot_gen} > {preload_gen})"
+    );
+
+    // Clearing the earlier preload generation must NOT evict the promoted boot scene or its mesh!
+    let _ = prefetch().clear(preload_gen);
+    assert!(
+        prefetch()
+            .state
+            .lock()
+            .unwrap()
+            .docs
+            .contains_key("assets/boot.udoc"),
+        "clearing preload_gen must preserve promoted boot scene doc"
+    );
+    let taken_mesh = prefetch()
+        .take_mesh(mesh_guid, 0)
+        .expect("prefetched .umesh payload must survive preload clear and be consumable");
+    assert_eq!(taken_mesh.positions.len(), 3);
+    assert_eq!(taken_mesh.indices, vec![0, 1, 2]);
+    assert_eq!(prefetch().state.lock().unwrap().mesh_bytes, 0);
+
+    // Clearing boot_gen cleans up the remaining boot scene doc.
+    let _ = prefetch().clear(boot_gen);
+    assert!(
+        !prefetch()
+            .state
+            .lock()
+            .unwrap()
+            .docs
+            .contains_key("assets/boot.udoc")
     );
 
     let _ = trim_native_caches();
