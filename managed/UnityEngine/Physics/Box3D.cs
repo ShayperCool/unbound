@@ -15,7 +15,7 @@ namespace Unbound.Box3D
         const string Library = "unbound_physx";
 
         /// <summary>The shim version this binding was written for.</summary>
-        internal const int Version = 28;
+        internal const int Version = 29;
 
         // The per-body accessors acquire native state and scene RW locks, so they keep standard
         // GC transitions to stay safe if a concurrent step invokes managed contact callbacks.
@@ -220,13 +220,16 @@ namespace Unbound.Box3D
             internal Vector3 X, Y, Z;
         }
 
-        /// <summary>A body's pose and linear velocity (<c>ua3_bodies_state</c>).</summary>
+        internal const uint BodyStateFlagAwake = 1u << 0;
+
+        /// <summary>A body's pose, linear velocity, and awake flag (<c>ua3_bodies_state</c>).</summary>
         [StructLayout(LayoutKind.Sequential)]
         internal struct BodyState
         {
             internal Vector3 Position;
             internal Quaternion Rotation;
             internal Vector3 LinearVelocity;
+            internal uint Flags;
         }
 
         [StructLayout(LayoutKind.Sequential)]

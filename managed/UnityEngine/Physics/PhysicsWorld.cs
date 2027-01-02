@@ -448,6 +448,8 @@ namespace Unbound.Runtime
             int version = B3.ua3_version();
             if (version != B3.Version)
                 throw new InvalidOperationException($"Unbound: the unbound_physx library is version {version}, the engine expects {B3.Version}; rebuild with cargo build");
+            B3.ua3_bodies_set_transforms_soa(null, 0);
+            B3.ua3_bodies_state(null, 0, null);
             Physics.EnsureSettings();
             s_Space.SelectiveContactReports = Compat.SelectiveContactReportsMeasured;
             B3.ua3_settings(Physics.s_DefaultContactOffset, Physics.s_SleepThreshold, Physics.s_DefaultMaxDepenetrationVelocity,
@@ -1188,6 +1190,8 @@ namespace Unbound.Runtime
             rb.m_SyncRotation = rotation;
             rb.m_PreviousPosition = rb.m_CurrentPosition = position;
             rb.m_PreviousRotation = rb.m_CurrentRotation = rotation;
+            rb.m_HasCachedState = false;
+            rb.m_StateDirty = true;
             rb.m_InterpolationDisabled = true;
             rb.m_MassDirty = true;
             s_Space.WatchDirty = true;
@@ -1206,6 +1210,7 @@ namespace Unbound.Runtime
             rb.m_KinematicPending = false;
             if (!rb.m_IsKinematic) return;
             B3.ua3_body_set_type(rb.m_Body, (int)B3.BodyType.Kinematic);
+            rb.m_StateDirty = true;
             // Activation starts a real kinematic activity period without displacement.
             // A type setter on an already active dynamic body instead remains asleep.
             if (activate)
@@ -1225,6 +1230,8 @@ namespace Unbound.Runtime
             s_ByActor.Remove(rb.m_Body);
             B3.ua3_body_destroy(rb.m_Body);
             rb.m_Body = 0;
+            rb.m_HasCachedState = false;
+            rb.m_StateDirty = true;
             rb.ForgetMove();
         }
 
@@ -1760,6 +1767,7 @@ namespace Unbound.Runtime
                 if (h != null)
                 {
                     if (rb.m_IsKinematic) rb.RecordMoveTarget(position, rotation);
+                    else rb.m_StateDirty = true;
                     EnqueueSoaSync(ref batchCount, rb.m_Body, h, t.m_Slot, flags: rb.m_IsKinematic ? 3 : 1);
                 }
                 else
@@ -2015,19 +2023,9 @@ namespace Unbound.Runtime
                 s_Space.HasGravity = true;
             }
 
-            ReadBodyStates();
             s_Space.LastSimTime = Time.TimeAsDoubleNoCheck;
             s_Space.LastStepDt = deltaTime;
-            for (int i = 0; i < s_Rigidbodies.Count; i++)
-            {
-                var rb = s_Rigidbodies[i];
-                if (rb.m_Body == 0) continue;
-                rb.m_PreviousPosition = s_States[i].Position;
-                rb.m_PreviousRotation = s_States[i].Rotation;
-                rb.m_InterpolationDisabled = false;
-                rb.m_PreStepVelocity = s_States[i].LinearVelocity;
-                rb.BeginStep(deltaTime);
-            }
+            ReadPreStepBodyStates(deltaTime);
 
             foreach (var body in s_Space.Articulations)
                 body.m_PreStepVelocity = body.m_Link != 0 ? B3.ua3_body_get_linear_velocity(body.m_Link) : Vector3.zero;
@@ -2056,12 +2054,25 @@ namespace Unbound.Runtime
             {
                 var rb = s_Rigidbodies[i];
                 if (rb.m_Body == 0) continue;
-                rb.EndStep(s_States[i].LinearVelocity);
-                if (publishConstraints) rb.PublishConstrainedPose();
+                ref readonly var st = ref s_States[i];
+                bool isAwake = (st.Flags & B3.BodyStateFlagAwake) != 0;
+                rb.m_CachedPosition = st.Position;
+                rb.m_CachedRotation = st.Rotation;
+                rb.m_CachedLinearVelocity = st.LinearVelocity;
+                rb.m_HasCachedState = true;
+                rb.m_StateDirty = false;
+                rb.EndStep(st.LinearVelocity);
+                if (publishConstraints && isAwake && !rb.m_IsKinematic) rb.PublishConstrainedPose();
+                if (!isAwake && !rb.m_IsKinematic)
+                {
+                    rb.m_CurrentPosition = st.Position;
+                    rb.m_CurrentRotation = st.Rotation;
+                    continue;
+                }
                 var t = rb.m_GameObject.m_Transform;
                 if (t.m_Parent == null)
                 {
-                    WriteBack(rb, s_States[i].Position, s_States[i].Rotation);
+                    WriteBack(rb, st.Position, st.Rotation, isAwake);
                 }
                 else
                 {
@@ -2077,7 +2088,8 @@ namespace Unbound.Runtime
                 for (int i = 0; i < s_WriteBackChildren.Count; i++)
                 {
                     int idx = s_WriteBackChildren[i].Index;
-                    WriteBack(s_Rigidbodies[idx], s_States[idx].Position, s_States[idx].Rotation);
+                    ref readonly var st = ref s_States[idx];
+                    WriteBack(s_Rigidbodies[idx], st.Position, st.Rotation, (st.Flags & B3.BodyStateFlagAwake) != 0);
                 }
                 s_WriteBackChildren.Clear();
             }
@@ -2771,18 +2783,77 @@ namespace Unbound.Runtime
 
         static ulong[] s_StateBodies = new ulong[64];
         static B3.BodyState[] s_States = new B3.BodyState[64];
+        static int[] s_DirtyStateIndices = new int[64];
 
-        /// <summary>Every body's pose and linear velocity, in one native call, into
+        internal static long s_PreStepStateReadCalls;
+        internal static long s_PreStepStateReadBodies;
+
+        static void EnsureStateScratch(int count)
+        {
+            if (s_StateBodies.Length >= count) return;
+            int cap = count * 2;
+            s_StateBodies = new ulong[cap];
+            s_States = new B3.BodyState[cap];
+            s_DirtyStateIndices = new int[cap];
+        }
+
+        /// <summary>Populates each body's pre-step pose and linear velocity, reading from native
+        /// only for bodies whose state has not yet been cached or was mutated since the last step.</summary>
+        static unsafe void ReadPreStepBodyStates(float deltaTime)
+        {
+            int count = s_Rigidbodies.Count;
+            if (count == 0) return;
+            EnsureStateScratch(count);
+            int dirtyCount = 0;
+            for (int i = 0; i < count; i++)
+            {
+                var rb = s_Rigidbodies[i];
+                if (rb.m_Body == 0) continue;
+                if (!rb.m_HasCachedState || rb.m_StateDirty)
+                {
+                    s_StateBodies[dirtyCount] = rb.m_Body;
+                    s_DirtyStateIndices[dirtyCount] = i;
+                    dirtyCount++;
+                }
+                else
+                {
+                    rb.m_PreviousPosition = rb.m_CachedPosition;
+                    rb.m_PreviousRotation = rb.m_CachedRotation;
+                    rb.m_InterpolationDisabled = false;
+                    rb.m_PreStepVelocity = rb.m_CachedLinearVelocity;
+                    rb.BeginStep(deltaTime);
+                }
+            }
+            if (dirtyCount == 0) return;
+            s_PreStepStateReadCalls++;
+            s_PreStepStateReadBodies += dirtyCount;
+            fixed (ulong* bodies = s_StateBodies)
+            fixed (B3.BodyState* states = s_States)
+                B3.ua3_bodies_state(bodies, dirtyCount, states);
+            for (int d = 0; d < dirtyCount; d++)
+            {
+                var rb = s_Rigidbodies[s_DirtyStateIndices[d]];
+                ref readonly var st = ref s_States[d];
+                rb.m_CachedPosition = st.Position;
+                rb.m_CachedRotation = st.Rotation;
+                rb.m_CachedLinearVelocity = st.LinearVelocity;
+                rb.m_HasCachedState = true;
+                rb.m_StateDirty = false;
+                rb.m_PreviousPosition = st.Position;
+                rb.m_PreviousRotation = st.Rotation;
+                rb.m_InterpolationDisabled = false;
+                rb.m_PreStepVelocity = st.LinearVelocity;
+                rb.BeginStep(deltaTime);
+            }
+        }
+
+        /// <summary>Every body's pose, linear velocity, and awake flag, in one native call, into
         /// <see cref="s_States"/> (by index in <see cref="s_Rigidbodies"/>).</summary>
         static unsafe void ReadBodyStates()
         {
             int count = s_Rigidbodies.Count;
             if (count == 0) return;
-            if (s_StateBodies.Length < count)
-            {
-                s_StateBodies = new ulong[count * 2];
-                s_States = new B3.BodyState[count * 2];
-            }
+            EnsureStateScratch(count);
             for (int i = 0; i < count; i++) s_StateBodies[i] = s_Rigidbodies[i].m_Body;
             fixed (ulong* bodies = s_StateBodies)
             fixed (B3.BodyState* states = s_States)
@@ -2790,7 +2861,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A body's pose after a step goes to its transform (not counted as a transform change).</summary>
-        static void WriteBack(Rigidbody rb, Vector3 position, Quaternion rotation)
+        static void WriteBack(Rigidbody rb, Vector3 position, Quaternion rotation, bool isAwake)
         {
             var t = rb.m_GameObject.m_Transform;
             bool samePose = SamePose(position, rotation, rb.m_SyncPosition, rb.m_SyncRotation);
@@ -2814,6 +2885,7 @@ namespace Unbound.Runtime
                 B3.ua3_body_set_transform(rb.m_Body, p, q);
                 rb.m_SyncPosition = rb.m_CurrentPosition = p;
                 rb.m_SyncRotation = rb.m_CurrentRotation = q;
+                rb.m_StateDirty = true;
                 rb.m_TransformVersion = t.m_Version;
                 return;
             }
@@ -2822,7 +2894,7 @@ namespace Unbound.Runtime
             if (t.m_Version == rb.m_TransformVersion && samePose) return;
             // Native leaves a teleported body's Transform unpublished if Sleep preceded
             // simulation. Its actual physics pose remains readable through Rigidbody.
-            if (B3.ua3_body_is_awake(rb.m_Body) == 0) return;
+            if (!isAwake) return;
             SetTransformPose(rb, position, rotation);
         }
 
@@ -2830,8 +2902,11 @@ namespace Unbound.Runtime
         {
             var t = rb.m_GameObject.m_Transform;
             bool dirty = t.m_Version != rb.m_TransformVersion;
-            if (dirty || position != rb.m_SyncPosition) t.position = position;
-            if (dirty || !SameRotation(rotation, rb.m_SyncRotation)) t.rotation = rotation;
+            bool posChanged = dirty || position != rb.m_SyncPosition;
+            bool rotChanged = dirty || !SameRotation(rotation, rb.m_SyncRotation);
+            if (posChanged && rotChanged) t.SetPositionAndRotation(position, rotation);
+            else if (posChanged) t.position = position;
+            else if (rotChanged) t.rotation = rotation;
             rb.m_SyncPosition = position;
             rb.m_SyncRotation = rotation;
             rb.m_TransformVersion = t.m_Version;
@@ -2841,7 +2916,17 @@ namespace Unbound.Runtime
         {
             internal readonly int Depth;
             internal readonly Rigidbody Body;
-            internal InterpEntry(int depth, Rigidbody body) { Depth = depth; Body = body; }
+            internal readonly Vector3 Position;
+            internal readonly Quaternion Rotation;
+            internal readonly Vector3 LinearVelocity;
+            internal InterpEntry(int depth, Rigidbody body, Vector3 position, Quaternion rotation, Vector3 linearVelocity)
+            {
+                Depth = depth;
+                Body = body;
+                Position = position;
+                Rotation = rotation;
+                LinearVelocity = linearVelocity;
+            }
             public int CompareTo(InterpEntry other) => Depth.CompareTo(other.Depth);
         }
 
@@ -2863,21 +2948,37 @@ namespace Unbound.Runtime
             return depth;
         }
 
-        static void CollectAwakeInterpolated(bool requireEnabled)
+        static unsafe void CollectAwakeInterpolated(bool requireEnabled)
         {
             s_InterpolationOrder.Clear();
-            bool needSort = false;
-            int prevDepth = -1;
-            for (int i = 0; i < s_Rigidbodies.Count; i++)
+            int count = s_Rigidbodies.Count;
+            if (count == 0) return;
+            EnsureStateScratch(count);
+            int candidateCount = 0;
+            for (int i = 0; i < count; i++)
             {
                 var rb = s_Rigidbodies[i];
                 if (rb.m_Body == 0 || rb.m_Interpolation == RigidbodyInterpolation.None) continue;
                 if (requireEnabled && rb.m_InterpolationDisabled) continue;
-                if (B3.ua3_body_is_awake(rb.m_Body) == 0) continue;
+                s_StateBodies[candidateCount] = rb.m_Body;
+                s_DirtyStateIndices[candidateCount] = i;
+                candidateCount++;
+            }
+            if (candidateCount == 0) return;
+            fixed (ulong* bodies = s_StateBodies)
+            fixed (B3.BodyState* states = s_States)
+                B3.ua3_bodies_state(bodies, candidateCount, states);
+            bool needSort = false;
+            int prevDepth = -1;
+            for (int c = 0; c < candidateCount; c++)
+            {
+                ref readonly var st = ref s_States[c];
+                if ((st.Flags & B3.BodyStateFlagAwake) == 0) continue;
+                var rb = s_Rigidbodies[s_DirtyStateIndices[c]];
                 int depth = TransformDepth(rb.m_GameObject.m_Transform);
                 if (depth < prevDepth) needSort = true;
                 prevDepth = depth;
-                s_InterpolationOrder.Add(new InterpEntry(depth, rb));
+                s_InterpolationOrder.Add(new InterpEntry(depth, rb, st.Position, st.Rotation, st.LinearVelocity));
             }
             if (needSort) s_InterpolationOrder.Sort();
         }
@@ -2885,7 +2986,7 @@ namespace Unbound.Runtime
         /// <summary>Restores awake interpolated and extrapolated bodies' transforms to their simulated
         /// physics pose before FixedUpdate runs on frames with a fixed step (matches the Unity
         /// 6000.0.71f1 Editor).</summary>
-        static void ResetInterpolatedTransformPositions()
+        internal static void ResetInterpolatedTransformPositions()
         {
             if (!Time.HasFixedTimeStep) return;
             CompleteQueryJobs();
@@ -2898,15 +2999,14 @@ namespace Unbound.Runtime
             CollectAwakeInterpolated(requireEnabled: false);
             for (int i = 0; i < s_InterpolationOrder.Count; i++)
             {
-                var rb = s_InterpolationOrder[i].Body;
-                B3.ua3_body_get_transform(rb.m_Body, out var position, out var rotation);
-                SetTransformPose(rb, position, rotation);
+                var entry = s_InterpolationOrder[i];
+                SetTransformPose(entry.Body, entry.Position, entry.Rotation);
             }
             s_InterpolationOrder.Clear();
         }
 
         /// <summary>Interpolated and extrapolated bodies: their transforms show the pose between steps.</summary>
-        static void Interpolate()
+        internal static void Interpolate()
         {
             CompleteQueryJobs();
             using (Enter(s_Default)) InterpolateCurrent();
@@ -2935,8 +3035,10 @@ namespace Unbound.Runtime
             CollectAwakeInterpolated(requireEnabled: true);
             for (int i = 0; i < s_InterpolationOrder.Count; i++)
             {
-                var rb = s_InterpolationOrder[i].Body;
-                B3.ua3_body_get_transform(rb.m_Body, out var currentPosition, out var currentRotation);
+                var entry = s_InterpolationOrder[i];
+                var rb = entry.Body;
+                var currentPosition = entry.Position;
+                var currentRotation = entry.Rotation;
                 Vector3 position;
                 Quaternion rotation;
                 if (rb.m_Interpolation == RigidbodyInterpolation.Interpolate)
@@ -2946,7 +3048,7 @@ namespace Unbound.Runtime
                 }
                 else
                 {
-                    position = currentPosition + B3.ua3_body_get_linear_velocity(rb.m_Body) * ahead;
+                    position = currentPosition + entry.LinearVelocity * ahead;
                     var w = B3.ua3_body_get_angular_velocity(rb.m_Body);
                     float wMag = w.magnitude;
                     float angle = wMag * ahead;

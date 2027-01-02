@@ -126,7 +126,7 @@ namespace UnityEngine
         void WakeBody()
         {
             if (!m_Registered) return;
-            var rb = W.FindRigidbody(this);
+            var rb = Vehicles.FindRigidbodyCached(this);
             if (rb != null && rb.m_Body != 0 && !rb.m_IsKinematic) Unbound.Box3D.B3.ua3_body_set_awake(rb.m_Body, 1);
         }
 

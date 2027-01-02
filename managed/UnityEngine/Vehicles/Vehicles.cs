@@ -44,9 +44,49 @@ namespace Unbound.Runtime
             internal float LastThreshold;
             internal int LastBelow, LastAbove;
             internal bool LastExpansionLimited;
+            // Steady-state config & local-transform snapshot so unchanged moving vehicles skip
+            // WheelDef reconstruction and Travel() hierarchy math altogether.
+            internal bool HasConfigCache;
+            internal Vector3 CachedRbLocalScale;
+            internal uint CachedBaseMask;
+            internal int CachedBodyInclude, CachedBodyExclude;
+            internal WheelSnapshot[] CachedWheels = Array.Empty<WheelSnapshot>();
+            internal LocalTransformSnapshot[] CachedChain = Array.Empty<LocalTransformSnapshot>();
+            internal int CachedChainCount;
+        }
+
+        struct WheelSnapshot
+        {
+            internal Vector3 Center;
+            internal float Radius;
+            internal float SuspensionDistance;
+            internal JointSpring SuspensionSpring;
+            internal bool SuspensionExpansionLimited;
+            internal float ForceAppPointDistance;
+            internal float Mass;
+            internal float WheelDampingRate;
+            internal WheelFrictionCurve ForwardFriction;
+            internal WheelFrictionCurve SidewaysFriction;
+            internal float SprungMass;
+            internal int IncludeLayers;
+            internal int ExcludeLayers;
+            internal bool Registered;
+            internal bool Destroyed;
+        }
+
+        struct LocalTransformSnapshot
+        {
+            internal Transform Node;
+            internal Transform ExpectedParent;
+            internal Vector3 Pos;
+            internal Quaternion Rot;
+            internal Vector3 Scale;
         }
 
         internal static long s_ConfigureCallCount;
+        internal static long s_PrepareDefRebuildCount;
+        internal static long s_InputBatchCallCount;
+        internal static long s_StateBatchCallCount;
         internal static long s_FindRigidbodyFullWalks;
 
         sealed class SpaceBodyCache
@@ -84,6 +124,15 @@ namespace Unbound.Runtime
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        struct WheelInput
+        {
+            internal float MotorTorque;
+            internal float BrakeTorque;
+            internal float Steer;
+            internal int Enabled;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         struct WheelState
         {
             internal int Grounded;
@@ -96,13 +145,16 @@ namespace Unbound.Runtime
             internal float RawOmega;
         }
 
+        static WheelInput[] s_WheelInputScratch = Array.Empty<WheelInput>();
+        static WheelState[] s_WheelStateScratch = Array.Empty<WheelState>();
+
         const string Library = "unbound_physx";
         [LibraryImport(Library)] private static partial ulong ua3_vehicle_create(ulong body, int wheels);
         [LibraryImport(Library)] private static partial void ua3_vehicle_destroy(ulong vehicle);
         [LibraryImport(Library)] private static unsafe partial void ua3_vehicle_configure(ulong vehicle, WheelDef* wheels, int count, float threshold, int below, int above, int expansionLimited);
-        [LibraryImport(Library)] private static partial void ua3_vehicle_inputs(ulong vehicle, int index, float motorTorque, float brakeTorque, float steer);
+        [LibraryImport(Library)] private static unsafe partial void ua3_vehicle_set_all_inputs(ulong vehicle, WheelInput* inputs, int count);
         [LibraryImport(Library)] private static partial void ua3_vehicle_set_wheel_speed(ulong vehicle, int index, float omega);
-        [LibraryImport(Library)] private static partial int ua3_vehicle_state(ulong vehicle, int index, out WheelState state);
+        [LibraryImport(Library)] private static unsafe partial int ua3_vehicle_get_all_states(ulong vehicle, WheelState* states, int count);
         [LibraryImport(Library)] private static unsafe partial void ua3_sprung_masses(int count, Vector3* positions, Vector3 centre, float mass, float* masses);
 
         // ------------------------------------------------------------------ set-up
@@ -373,6 +425,8 @@ namespace Unbound.Runtime
             }
             v.Native = 0;
             v.Configured = false;
+            v.HasConfigCache = false;
+            v.CachedChainCount = 0;
         }
 
         /// <summary>Clears cached native vehicle state when its owning body is torn down
@@ -387,6 +441,8 @@ namespace Unbound.Runtime
             v.WheelsVersion = -1;
             v.RigidbodiesVersion = -1;
             v.Configured = false;
+            v.HasConfigCache = false;
+            v.CachedChainCount = 0;
         }
 
         /// <summary>Updates the owning body's vehicle when a wheel becomes active: re-enabling a
@@ -537,6 +593,7 @@ namespace Unbound.Runtime
             // a stale sprung mass computed for an older body mass or center of mass.
             if (s_Vehicles.TryGetValue(rb, out var v))
             {
+                v.HasConfigCache = false;
                 var all = v.Wheels;
                 for (int i = 0; i < all.Length; i++)
                 {
@@ -666,8 +723,248 @@ namespace Unbound.Runtime
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool ExactFloat(float a, float b) =>
+            BitConverter.SingleToInt32Bits(a) == BitConverter.SingleToInt32Bits(b);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool ExactVec3(Vector3 a, Vector3 b) =>
+            BitConverter.SingleToInt32Bits(a.x) == BitConverter.SingleToInt32Bits(b.x)
+            && BitConverter.SingleToInt32Bits(a.y) == BitConverter.SingleToInt32Bits(b.y)
+            && BitConverter.SingleToInt32Bits(a.z) == BitConverter.SingleToInt32Bits(b.z);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool ExactQuat(Quaternion a, Quaternion b) =>
+            BitConverter.SingleToInt32Bits(a.x) == BitConverter.SingleToInt32Bits(b.x)
+            && BitConverter.SingleToInt32Bits(a.y) == BitConverter.SingleToInt32Bits(b.y)
+            && BitConverter.SingleToInt32Bits(a.z) == BitConverter.SingleToInt32Bits(b.z)
+            && BitConverter.SingleToInt32Bits(a.w) == BitConverter.SingleToInt32Bits(b.w);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool ExactFriction(in WheelFrictionCurve a, in WheelFrictionCurve b) =>
+            ExactFloat(a.extremumSlip, b.extremumSlip)
+            && ExactFloat(a.extremumValue, b.extremumValue)
+            && ExactFloat(a.asymptoteSlip, b.asymptoteSlip)
+            && ExactFloat(a.asymptoteValue, b.asymptoteValue)
+            && ExactFloat(a.stiffness, b.stiffness);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool ExactSpring(in JointSpring a, in JointSpring b) =>
+            ExactFloat(a.spring, b.spring)
+            && ExactFloat(a.damper, b.damper)
+            && ExactFloat(a.targetPosition, b.targetPosition);
+
+        static bool IsConfigCacheCurrent(Vehicle v, Rigidbody rb, WheelCollider[] wheels, uint baseMask, int bodyInclude, int bodyExclude)
+        {
+            int n = wheels.Length;
+            if (!v.Configured || !v.HasConfigCache || v.CachedWheels.Length != n) return false;
+            if (!ExactFloat(v.LastThreshold, v.Threshold) || v.LastBelow != v.Below || v.LastAbove != v.Above) return false;
+            if (baseMask != v.CachedBaseMask || bodyInclude != v.CachedBodyInclude || bodyExclude != v.CachedBodyExclude) return false;
+            var rbTransform = rb.transform;
+            if (rbTransform.m_Parent != null) return false;
+            if (!ExactVec3(rbTransform.m_LocalScale, v.CachedRbLocalScale)) return false;
+            if (!ExactFloat(rb.mass, v.Mass) || !ExactVec3(rb.centerOfMass, v.Center)) return false;
+
+            var cachedWheels = v.CachedWheels;
+            for (int i = 0; i < n; i++)
+            {
+                var c = wheels[i];
+                ref readonly var snap = ref cachedWheels[i];
+                bool destroyed = c == null || c.m_Destroyed;
+                if (destroyed != snap.Destroyed) return false;
+                if (destroyed) continue;
+                if (c.m_Registered != snap.Registered
+                    || c.m_IncludeLayers != snap.IncludeLayers
+                    || c.m_ExcludeLayers != snap.ExcludeLayers
+                    || c.m_SuspensionExpansionLimited != snap.SuspensionExpansionLimited
+                    || !ExactVec3(c.m_Center, snap.Center)
+                    || !ExactFloat(c.m_Radius, snap.Radius)
+                    || !ExactFloat(c.m_SuspensionDistance, snap.SuspensionDistance)
+                    || !ExactSpring(in c.m_SuspensionSpring, in snap.SuspensionSpring)
+                    || !ExactFloat(c.m_ForceAppPointDistance, snap.ForceAppPointDistance)
+                    || !ExactFloat(c.m_Mass, snap.Mass)
+                    || !ExactFloat(c.m_WheelDampingRate, snap.WheelDampingRate)
+                    || !ExactFriction(in c.m_ForwardFriction, in snap.ForwardFriction)
+                    || !ExactFriction(in c.m_SidewaysFriction, in snap.SidewaysFriction)
+                    || !ExactFloat(c.m_SprungMass, snap.SprungMass))
+                    return false;
+                if (c.m_Registered && c.m_SprungMass < 0f) return false;
+            }
+
+            var chain = v.CachedChain;
+            int chainCount = v.CachedChainCount;
+            for (int i = 0; i < chainCount; i++)
+            {
+                ref readonly var entry = ref chain[i];
+                var node = entry.Node;
+                if (!ReferenceEquals(node.m_Parent, entry.ExpectedParent)) return false;
+                if (!ExactVec3(node.GetLocalPosition(), entry.Pos)
+                    || !ExactQuat(node.m_LocalRotation, entry.Rot)
+                    || !ExactVec3(node.m_LocalScale, entry.Scale))
+                    return false;
+            }
+            return true;
+        }
+
+        static bool TryCaptureConfigCache(Vehicle v, Rigidbody rb, WheelCollider[] wheels, uint baseMask, int bodyInclude, int bodyExclude)
+        {
+            var rbTransform = rb.transform;
+            if (!v.Configured || rbTransform.m_Parent != null)
+            {
+                v.HasConfigCache = false;
+                v.CachedChainCount = 0;
+                return false;
+            }
+            int n = wheels.Length;
+            if (v.CachedWheels.Length != n)
+                v.CachedWheels = n > 0 ? new WheelSnapshot[n] : Array.Empty<WheelSnapshot>();
+            int chainCount = 0;
+            for (int i = 0; i < n; i++)
+            {
+                var c = wheels[i];
+                bool destroyed = c == null || c.m_Destroyed;
+                if (destroyed)
+                {
+                    v.CachedWheels[i] = new WheelSnapshot { Destroyed = true };
+                    continue;
+                }
+                v.CachedWheels[i] = new WheelSnapshot
+                {
+                    Center = c.m_Center,
+                    Radius = c.m_Radius,
+                    SuspensionDistance = c.m_SuspensionDistance,
+                    SuspensionSpring = c.m_SuspensionSpring,
+                    SuspensionExpansionLimited = c.m_SuspensionExpansionLimited,
+                    ForceAppPointDistance = c.m_ForceAppPointDistance,
+                    Mass = c.m_Mass,
+                    WheelDampingRate = c.m_WheelDampingRate,
+                    ForwardFriction = c.m_ForwardFriction,
+                    SidewaysFriction = c.m_SidewaysFriction,
+                    SprungMass = c.m_SprungMass,
+                    IncludeLayers = c.m_IncludeLayers,
+                    ExcludeLayers = c.m_ExcludeLayers,
+                    Registered = c.m_Registered,
+                    Destroyed = false,
+                };
+                var cur = c.transform;
+                int depth = 0;
+                while (cur != null && !ReferenceEquals(cur, rbTransform))
+                {
+                    if (++depth > 32)
+                    {
+                        v.HasConfigCache = false;
+                        v.CachedChainCount = 0;
+                        return false;
+                    }
+                    bool seen = false;
+                    for (int k = 0; k < chainCount; k++)
+                    {
+                        if (ReferenceEquals(v.CachedChain[k].Node, cur))
+                        {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen)
+                    {
+                        if (chainCount == v.CachedChain.Length)
+                        {
+                            int newCap = Math.Max(4, v.CachedChain.Length * 2);
+                            Array.Resize(ref v.CachedChain, newCap);
+                        }
+                        v.CachedChain[chainCount++] = new LocalTransformSnapshot
+                        {
+                            Node = cur,
+                            ExpectedParent = cur.m_Parent,
+                            Pos = cur.GetLocalPosition(),
+                            Rot = cur.m_LocalRotation,
+                            Scale = cur.m_LocalScale,
+                        };
+                    }
+                    cur = cur.m_Parent;
+                }
+                if (!ReferenceEquals(cur, rbTransform))
+                {
+                    v.HasConfigCache = false;
+                    v.CachedChainCount = 0;
+                    return false;
+                }
+            }
+            v.CachedRbLocalScale = rbTransform.m_LocalScale;
+            v.CachedBaseMask = baseMask;
+            v.CachedBodyInclude = bodyInclude;
+            v.CachedBodyExclude = bodyExclude;
+            v.CachedChainCount = chainCount;
+            v.HasConfigCache = true;
+            return true;
+        }
+
+        static unsafe void SendAllInputs(Vehicle v, WheelCollider[] wheels)
+        {
+            int n = wheels.Length;
+            if (n == 0) return;
+            if (n <= 32)
+            {
+                var inputs = stackalloc WheelInput[n];
+                bool anyEnabled = false;
+                for (int i = 0; i < n; i++)
+                {
+                    var c = wheels[i];
+                    if (c != null && !c.m_Destroyed && c.m_Registered)
+                    {
+                        inputs[i] = new WheelInput
+                        {
+                            MotorTorque = c.m_MotorTorque,
+                            BrakeTorque = c.m_BrakeTorque,
+                            Steer = c.m_SteerAngle * Mathf.Deg2Rad,
+                            Enabled = 1,
+                        };
+                        anyEnabled = true;
+                    }
+                    else
+                    {
+                        inputs[i] = default;
+                    }
+                }
+                if (anyEnabled)
+                {
+                    ua3_vehicle_set_all_inputs(v.Native, inputs, n);
+                    s_InputBatchCallCount++;
+                }
+                return;
+            }
+            if (s_WheelInputScratch.Length < n) s_WheelInputScratch = new WheelInput[n];
+            bool any = false;
+            for (int i = 0; i < n; i++)
+            {
+                var c = wheels[i];
+                if (c != null && !c.m_Destroyed && c.m_Registered)
+                {
+                    s_WheelInputScratch[i] = new WheelInput
+                    {
+                        MotorTorque = c.m_MotorTorque,
+                        BrakeTorque = c.m_BrakeTorque,
+                        Steer = c.m_SteerAngle * Mathf.Deg2Rad,
+                        Enabled = 1,
+                    };
+                    any = true;
+                }
+                else
+                {
+                    s_WheelInputScratch[i] = default;
+                }
+            }
+            if (any)
+            {
+                fixed (WheelInput* p = s_WheelInputScratch)
+                    ua3_vehicle_set_all_inputs(v.Native, p, n);
+                s_InputBatchCallCount++;
+            }
+        }
+
         static unsafe void Prepare(Rigidbody rb)
         {
+            Transform.SyncJobs();
             var v = VehicleOf(rb);
             if (v.PendingVelocityReset)
             {
@@ -732,6 +1029,17 @@ namespace Unbound.Runtime
             }
 
             int n = wheels.Length;
+            uint baseMask = unchecked((uint)Physics.s_LayerCollisionMatrix[rb.gameObject.layer & 31]);
+            int bodyIncludeRaw = rb.m_IncludeLayers;
+            int bodyExcludeRaw = rb.m_ExcludeLayers;
+
+            if (IsConfigCacheCurrent(v, rb, wheels, baseMask, bodyIncludeRaw, bodyExcludeRaw))
+            {
+                SendAllInputs(v, wheels);
+                return;
+            }
+
+            s_PrepareDefRebuildCount++;
             WheelCollider registered = null;
             bool needMasses = false;
             foreach (var w in wheels)
@@ -744,9 +1052,8 @@ namespace Unbound.Runtime
                 EnsureSprungMasses(rb, registered, force: needMasses, flush: false);
 
             var cm = rb.centerOfMass;
-            uint baseMask = unchecked((uint)Physics.s_LayerCollisionMatrix[rb.gameObject.layer & 31]);
-            uint bodyInclude = unchecked((uint)rb.m_IncludeLayers);
-            uint bodyExclude = unchecked((uint)rb.m_ExcludeLayers);
+            uint bodyInclude = unchecked((uint)bodyIncludeRaw);
+            uint bodyExclude = unchecked((uint)bodyExcludeRaw);
             var defs = stackalloc WheelDef[n];
             bool expansionLimited = false;
             for (int i = 0; i < n; i++)
@@ -809,12 +1116,8 @@ namespace Unbound.Runtime
                 v.LastAbove = v.Above;
                 v.LastExpansionLimited = expansionLimited;
             }
-            for (int i = 0; i < n; i++)
-            {
-                var c = wheels[i];
-                if (c != null && !c.m_Destroyed && c.m_Registered)
-                    ua3_vehicle_inputs(v.Native, i, c.m_MotorTorque, c.m_BrakeTorque, c.m_SteerAngle * Mathf.Deg2Rad);
-            }
+            TryCaptureConfigCache(v, rb, wheels, baseMask, bodyIncludeRaw, bodyExcludeRaw);
+            SendAllInputs(v, wheels);
         }
 
         static unsafe void Curve(float* into, WheelFrictionCurve f)
@@ -826,39 +1129,64 @@ namespace Unbound.Runtime
             into[4] = f.stiffness;
         }
 
+        static unsafe void ApplyStates(WheelCollider[] wheels, WheelState* states, int count, int simulatedCount)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var c = wheels[i];
+                if (c == null || c.m_Destroyed || !c.m_Registered) continue;
+                ref readonly var s = ref states[i];
+                c.m_CorrectedOmega = s.Omega;
+                c.m_Omega = s.RawOmega;
+                c.m_RotationAngle = s.RotationAngle;
+                if (i >= simulatedCount) continue;
+                c.m_Simulated = true;
+                c.m_Jounce = s.Jounce;
+                c.m_PoseSteer = s.Steer;
+                c.m_InAir = s.Grounded == 0;
+                c.m_Hit = new WheelHit
+                {
+                    collider = s.Shape != 0 ? W.ColliderOf(s.Shape) : null,
+                    point = s.Point,
+                    normal = s.Normal,
+                    force = s.Force,
+                    forwardDir = s.ForwardDir,
+                    sidewaysDir = s.SidewaysDir,
+                    forwardSlip = s.ForwardSlip,
+                    sidewaysSlip = s.SidewaysSlip,
+                };
+            }
+        }
+
         /// <summary>After the world's step: the wheels' state.</summary>
-        internal static void AfterStep()
+        internal static unsafe void AfterStep()
         {
             try
             {
                 DrainPendingDestroy();
-                foreach (var rb in s_Bodies)
+                var stackStates = stackalloc WheelState[32];
+                for (int b = 0; b < s_Bodies.Count; b++)
                 {
+                    var rb = s_Bodies[b];
                     if (rb == null || !s_Vehicles.TryGetValue(rb, out var v) || v.Native == 0) continue;
-                    for (int i = 0; i < v.Wheels.Length; i++)
+                    var wheels = v.Wheels;
+                    int n = wheels.Length;
+                    if (n == 0) continue;
+                    if (n <= 32)
                     {
-                        var c = v.Wheels[i];
-                        if (c == null || c.m_Destroyed || !c.m_Registered) continue;
-                        bool simulated = ua3_vehicle_state(v.Native, i, out var s) != 0;
-                        c.m_CorrectedOmega = s.Omega;
-                        c.m_Omega = s.RawOmega;
-                        c.m_RotationAngle = s.RotationAngle;
-                        if (!simulated) continue;
-                        c.m_Simulated = true;
-                        c.m_Jounce = s.Jounce;
-                        c.m_PoseSteer = s.Steer;
-                        c.m_InAir = s.Grounded == 0;
-                        c.m_Hit = new WheelHit
+                        int simulatedCount = ua3_vehicle_get_all_states(v.Native, stackStates, n);
+                        s_StateBatchCallCount++;
+                        ApplyStates(wheels, stackStates, n, simulatedCount);
+                    }
+                    else
+                    {
+                        if (s_WheelStateScratch.Length < n) s_WheelStateScratch = new WheelState[n];
+                        fixed (WheelState* p = s_WheelStateScratch)
                         {
-                            collider = s.Shape != 0 ? W.ColliderOf(s.Shape) : null,
-                            point = s.Point,
-                            normal = s.Normal,
-                            force = s.Force,
-                            forwardDir = s.ForwardDir,
-                            sidewaysDir = s.SidewaysDir,
-                            forwardSlip = s.ForwardSlip,
-                            sidewaysSlip = s.SidewaysSlip,
-                        };
+                            int simulatedCount = ua3_vehicle_get_all_states(v.Native, p, n);
+                            s_StateBatchCallCount++;
+                            ApplyStates(wheels, p, n, simulatedCount);
+                        }
                     }
                 }
             }
@@ -874,6 +1202,8 @@ namespace Unbound.Runtime
             s_LiveVehicles.Clear();
             s_ActiveScratch.Clear();
             s_BodySetScratch.Clear();
+            s_WheelInputScratch = Array.Empty<WheelInput>();
+            s_WheelStateScratch = Array.Empty<WheelState>();
             s_SpaceCaches.Clear();
             s_LastCacheSpace = null;
             s_LastSpaceCache = null;
@@ -895,6 +1225,10 @@ namespace Unbound.Runtime
                 v.WheelsVersion = -1;
                 v.RigidbodiesVersion = -1;
                 v.Configured = false;
+                v.HasConfigCache = false;
+                v.CachedChainCount = 0;
+                v.CachedWheels = Array.Empty<WheelSnapshot>();
+                v.CachedChain = Array.Empty<LocalTransformSnapshot>();
                 v.LastDefs = Array.Empty<WheelDef>();
             }
             s_Vehicles.Clear();

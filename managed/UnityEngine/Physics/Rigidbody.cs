@@ -65,6 +65,12 @@ namespace UnityEngine
         internal Quaternion m_SyncRotation = Quaternion.identity;
         internal Vector3 m_PreviousPosition, m_CurrentPosition;
         internal Quaternion m_PreviousRotation = Quaternion.identity, m_CurrentRotation = Quaternion.identity;
+        // Cached native pose/velocity from the last step so untouched bodies skip pre-step reads.
+        internal bool m_HasCachedState;
+        internal bool m_StateDirty = true;
+        internal Vector3 m_CachedPosition;
+        internal Quaternion m_CachedRotation = Quaternion.identity;
+        internal Vector3 m_CachedLinearVelocity;
         internal bool m_InterpolationDisabled = true;
         /// <summary>The body's mass properties as applied: center (body frame) and inertia about it.</summary>
         internal static int s_LiveCount;
@@ -212,6 +218,7 @@ namespace UnityEngine
             }
             B3.ua3_body_set_mass(body, mass, center, inertia);
             B3.ua3_body_freeze_inertia(body, Locks);
+            m_StateDirty = true;
         }
 
         /// <summary>Shifts an inertia tensor from its center of mass by <paramref name="offset"/>
@@ -313,6 +320,7 @@ namespace UnityEngine
             m_HasMove = true;
             m_MovePosition = position;
             m_MoveRotation = rotation;
+            m_StateDirty = true;
         }
 
         void SetMoveTarget(Vector3 position, Quaternion rotation)
@@ -320,6 +328,7 @@ namespace UnityEngine
             m_HasMove = true;
             m_MovePosition = position;
             m_MoveRotation = rotation;
+            m_StateDirty = true;
             B3.ua3_body_set_target_transform(m_Body, position, rotation, Time.fixedDeltaTime);
         }
 
@@ -333,6 +342,7 @@ namespace UnityEngine
         /// <summary>A Transform teleport replaces the whole target, including any pending move.</summary>
         internal void Teleport(Vector3 position, Quaternion rotation)
         {
+            m_StateDirty = true;
             B3.ua3_body_set_transform(m_Body, position, rotation);
             if (m_IsKinematic) SetMoveTarget(position, rotation);
         }
@@ -342,7 +352,12 @@ namespace UnityEngine
             m_AccumulatedForce = Vector3.zero;
             m_AccumulatedTorque = Vector3.zero;
             if (linearVelocity.sqrMagnitude > m_MaxLinearVelocity * m_MaxLinearVelocity)
-                B3.ua3_body_set_linear_velocity(m_Body, linearVelocity.normalized * m_MaxLinearVelocity);
+            {
+                var clamped = linearVelocity.normalized * m_MaxLinearVelocity;
+                B3.ua3_body_set_linear_velocity(m_Body, clamped);
+                m_CachedLinearVelocity = clamped;
+                m_StateDirty = true;
+            }
         }
 
         /// <summary>Zeroes a dynamic body's velocities when its vehicle is created or rebuilt
@@ -354,6 +369,7 @@ namespace UnityEngine
             m_PendingAngularVelocity = Vector3.zero;
             if (m_Body != 0)
             {
+                m_StateDirty = true;
                 B3.ua3_body_set_linear_velocity(m_Body, Vector3.zero);
                 B3.ua3_body_set_angular_velocity(m_Body, Vector3.zero);
             }
@@ -373,7 +389,11 @@ namespace UnityEngine
                 var body = Body;
                 if (m_IsKinematic) return;
                 if (Compat.ConstrainedBodyStateMeasured) value = MaskVelocityAxes(value, (int)m_Constraints >> 1);
-                if (body != 0) B3.ua3_body_set_linear_velocity(body, value);
+                if (body != 0)
+                {
+                    m_StateDirty = true;
+                    B3.ua3_body_set_linear_velocity(body, value);
+                }
                 else m_PendingVelocity = value;
             }
         }
@@ -396,7 +416,11 @@ namespace UnityEngine
                     var axes = m_ImplicitTensor ? m_AppliedAxes : m_InertiaRotation;
                     value = axes * MaskVelocityAxes(Quaternion.Inverse(axes) * value, angularAxes);
                 }
-                if (body != 0) B3.ua3_body_set_angular_velocity(body, value);
+                if (body != 0)
+                {
+                    m_StateDirty = true;
+                    B3.ua3_body_set_angular_velocity(body, value);
+                }
                 else m_PendingAngularVelocity = value;
             }
         }
@@ -468,6 +492,7 @@ namespace UnityEngine
                 if (m_IsKinematic == value) return;
                 m_IsKinematic = value;
                 m_BodyTypeDirty = true;
+                m_StateDirty = true;
                 Changed();
                 EditorHooks.Current.MarkObjectDirty(this);
                 // Existing bodies apply both native sleep/wake transitions even for a
@@ -496,7 +521,11 @@ namespace UnityEngine
                 Changed();
                 if (!Compat.ConstrainedBodyStateMeasured || m_IsKinematic || value == RigidbodyConstraints.None) return;
                 EnsureMass();
-                if (m_Body != 0) B3.ua3_body_publish_constraints(m_Body, Locks);
+                if (m_Body != 0)
+                {
+                    m_StateDirty = true;
+                    B3.ua3_body_publish_constraints(m_Body, Locks);
+                }
                 else
                 {
                     m_PendingVelocity = MaskVelocityAxes(m_PendingVelocity, Locks);
@@ -672,6 +701,7 @@ namespace UnityEngine
                     return;
                 }
                 B3.ua3_body_get_transform(body, out _, out var q);
+                m_StateDirty = true;
                 B3.ua3_body_set_transform(body, value, q);
                 if (m_IsKinematic) SetMoveTarget(value, m_HasMove ? m_MoveRotation : q);
                 m_PreviousPosition = m_CurrentPosition = value;
@@ -698,6 +728,7 @@ namespace UnityEngine
                 }
                 B3.ua3_body_get_transform(body, out var p, out _);
                 var q = QuaternionMath.Normalize(value);
+                m_StateDirty = true;
                 B3.ua3_body_set_transform(body, p, q);
                 if (m_IsKinematic) SetMoveTarget(m_HasMove ? m_MovePosition : p, q);
                 m_PreviousRotation = m_CurrentRotation = q;
@@ -717,6 +748,7 @@ namespace UnityEngine
             if (m_IsKinematic) SetMoveTarget(position, rotation);
             else
             {
+                m_StateDirty = true;
                 B3.ua3_body_set_transform(m_Body, position, rotation);
                 m_PreviousPosition = m_CurrentPosition = position;
                 m_PreviousRotation = m_CurrentRotation = rotation;
@@ -738,7 +770,10 @@ namespace UnityEngine
             // Position locks also publish the actor pose, preserving the next
             // contact step's mass-frame transform, physicsccdhinge 6000.0.71f1.
             if (m_Constraints != RigidbodyConstraints.None)
+            {
+                m_StateDirty = true;
                 B3.ua3_body_publish_constraints(m_Body, Locks);
+            }
         }
 
         /// <summary>The solver settings PhysX keeps per body.</summary>
@@ -796,7 +831,11 @@ namespace UnityEngine
         public void Sleep()
         {
             var body = Body;
-            if (body != 0) B3.ua3_body_set_awake(body, 0);
+            if (body != 0)
+            {
+                m_StateDirty = true;
+                B3.ua3_body_set_awake(body, 0);
+            }
         }
 
         public bool IsSleeping()
@@ -809,7 +848,11 @@ namespace UnityEngine
         public void WakeUp()
         {
             var body = Body;
-            if (body != 0) B3.ua3_body_set_awake(body, 1);
+            if (body != 0)
+            {
+                m_StateDirty = true;
+                B3.ua3_body_set_awake(body, 1);
+            }
         }
 
         public Vector3 GetPointVelocity(Vector3 worldPoint)
@@ -840,6 +883,7 @@ namespace UnityEngine
             EnsureMass();
             var body = Body;
             if (body == 0 || m_IsKinematic || !IsFinite(force)) return;
+            m_StateDirty = true;
             switch (mode)
             {
                 case ForceMode.Force:
@@ -878,6 +922,7 @@ namespace UnityEngine
             EnsureMass();
             var body = Body;
             if (body == 0 || m_IsKinematic || !IsFinite(torque)) return;
+            m_StateDirty = true;
             switch (mode)
             {
                 case ForceMode.Force:
@@ -917,6 +962,7 @@ namespace UnityEngine
             EnsureMass();
             var body = Body;
             if (body == 0 || m_IsKinematic || !IsFinite(force)) return;
+            m_StateDirty = true;
             switch (mode)
             {
                 case ForceMode.Force:

@@ -50,7 +50,7 @@ using namespace physx;
 #endif
 
 // The version of this API; the managed side checks it.
-#define UA3_VERSION 28
+#define UA3_VERSION 29
 
 struct ua3_scene_def
 {
@@ -3709,17 +3709,20 @@ UA3_API void ua3_body_publish_constraints( uint64_t id, int locks )
 	body->setGlobalPose( pose, false );
 }
 
-// A body's pose and linear velocity, as ua3_bodies_state reads them.
+// A body's pose, linear velocity, and state flags, as ua3_bodies_state reads them.
+static constexpr uint32_t UA3_BODY_STATE_AWAKE = 1u << 0;
+
 struct ua3_body_state
 {
 	ua3_vec3 position;
 	ua3_quat rotation;
 	ua3_vec3 linear_velocity;
+	uint32_t flags;
 };
-static_assert( sizeof( ua3_body_state ) == 40, "ua3_body_state is 40 bytes" );
+static_assert( sizeof( ua3_body_state ) == 44, "ua3_body_state is 44 bytes" );
 
-// The pose and linear velocity of many bodies in one call (around a step); an id that names no
-// body reads as the identity pose at rest.
+// The pose, linear velocity, and awake flag of many bodies in one call (around a step); an id
+// that names no body reads as the identity pose at rest and asleep.
 UA3_API void ua3_bodies_state( const uint64_t* ids, int count, ua3_body_state* output )
 {
 	if ( ids == nullptr || output == nullptr || count <= 0 ) return;
@@ -3728,21 +3731,31 @@ UA3_API void ua3_bodies_state( const uint64_t* ids, int count, ua3_body_state* o
 	for ( int i = 0; i < count; i++ )
 	{
 		PxRigidActor* actor = body_of( ids[i] );
-		if ( actor != nullptr )
+		PxScene* scene = actor != nullptr ? actor->getScene() : nullptr;
+		if ( scene != lockedScene )
 		{
-			PxScene* scene = actor->getScene();
-			if ( scene != lockedScene )
-			{
-				if ( lockedScene != nullptr ) lockedScene->unlockRead();
-				lockedScene = scene;
-				if ( lockedScene != nullptr ) lockedScene->lockRead();
-			}
+			if ( lockedScene != nullptr ) lockedScene->unlockRead();
+			lockedScene = scene;
+			if ( lockedScene != nullptr ) lockedScene->lockRead();
 		}
 		PxTransform pose = actor != nullptr ? actor->getGlobalPose() : PxTransform( PxIdentity );
 		PxRigidDynamic* dynamic = actor != nullptr ? actor->is<PxRigidDynamic>() : nullptr;
+		uint32_t flags = 0;
+		if ( scene != nullptr )
+		{
+			if ( dynamic != nullptr )
+			{
+				if ( !dynamic->isSleeping() ) flags |= UA3_BODY_STATE_AWAKE;
+			}
+			else if ( auto* link = actor->is<PxArticulationLink>() )
+			{
+				if ( !link->getArticulation().isSleeping() ) flags |= UA3_BODY_STATE_AWAKE;
+			}
+		}
 		output[i].position = pose.p;
 		output[i].rotation = { pose.q.x, pose.q.y, pose.q.z, pose.q.w };
 		output[i].linear_velocity = dynamic != nullptr ? dynamic->getLinearVelocity() : PxVec3( 0.0f );
+		output[i].flags = flags;
 	}
 	if ( lockedScene != nullptr ) lockedScene->unlockRead();
 }
@@ -5644,22 +5657,39 @@ UA3_API void ua3_vehicle_configure( uint64_t id, const ua3_wheel_def* wheels, in
 	data.setFlags( flags );
 }
 
-UA3_API void ua3_vehicle_inputs( uint64_t id, int index, float motorTorque, float brakeTorque, float steer )
+struct ua3_wheel_input
 {
+	float motorTorque;
+	float brakeTorque;
+	float steer;
+	int enabled;
+};
+static_assert( sizeof( ua3_wheel_input ) == 16, "ua3_wheel_input is 16 bytes" );
+
+UA3_API void ua3_vehicle_set_all_inputs( uint64_t id, const ua3_wheel_input* inputs, int count )
+{
+	if ( inputs == nullptr || count <= 0 )
+	{
+		return;
+	}
 	StateSharedGuard stateLock;
 	Vehicle* v = vehicle_of( id );
-	if ( v == nullptr || index < 0 || static_cast<PxU32>( index ) >= v->wheels )
+	if ( v == nullptr )
 	{
 		return;
 	}
 	SceneWriteGuard sceneLock( v->world != nullptr ? v->world->scene : nullptr );
-	if ( v->drive->mWheelsSimData.getIsWheelDisabled( static_cast<PxU32>( index ) ) )
+	PxU32 n = PxMin( static_cast<PxU32>( count ), v->wheels );
+	for ( PxU32 i = 0; i < n; ++i )
 	{
-		return;
+		if ( !inputs[i].enabled || v->drive->mWheelsSimData.getIsWheelDisabled( i ) )
+		{
+			continue;
+		}
+		v->drive->setDriveTorque( i, inputs[i].motorTorque );
+		v->drive->setBrakeTorque( i, inputs[i].brakeTorque );
+		v->drive->setSteerAngle( i, inputs[i].steer );
 	}
-	v->drive->setDriveTorque( static_cast<PxU32>( index ), motorTorque );
-	v->drive->setBrakeTorque( static_cast<PxU32>( index ), brakeTorque );
-	v->drive->setSteerAngle( static_cast<PxU32>( index ), steer );
 }
 
 UA3_API void ua3_vehicle_set_wheel_speed( uint64_t id, int index, float omega )
@@ -5673,38 +5703,49 @@ UA3_API void ua3_vehicle_set_wheel_speed( uint64_t id, int index, float omega )
 	}
 }
 
-// A wheel's state after the last step; 0 before the vehicle ever stepped.
-UA3_API int ua3_vehicle_state( uint64_t id, int index, ua3_wheel_state* state )
+// All wheels' states after the last step in one call; returns the number of simulated wheel
+// results (0 before the vehicle ever stepped).
+UA3_API int ua3_vehicle_get_all_states( uint64_t id, ua3_wheel_state* states, int count )
 {
-	std::memset( state, 0, sizeof( *state ) );
+	if ( states == nullptr || count <= 0 )
+	{
+		return 0;
+	}
+	std::memset( states, 0, sizeof( ua3_wheel_state ) * static_cast<size_t>( count ) );
 	StateSharedGuard stateLock;
 	Vehicle* v = vehicle_of( id );
-	if ( v == nullptr || index < 0 || static_cast<PxU32>( index ) >= v->wheels )
+	if ( v == nullptr )
 	{
 		return 0;
 	}
 	SceneReadGuard sceneLock( v->world != nullptr ? v->world->scene : nullptr );
-	PxU32 i = static_cast<PxU32>( index );
-	state->omega = v->drive->mWheelsDynData.getWheelRotationSpeed( i );
-	state->rawOmega = v->drive->mWheelsDynData.getWheel4DynData()[i >> 2].mWheelSpeeds[i & 3];
-	state->rotationAngle = v->drive->mWheelsDynData.getWheelRotationAngle( i );
-	if ( !v->simulated || i >= v->results.size() )
+	PxU32 n = PxMin( static_cast<PxU32>( count ), v->wheels );
+	const auto* dyn4 = v->drive->mWheelsDynData.getWheel4DynData();
+	PxU32 simulatedCount = v->simulated ? static_cast<PxU32>( v->results.size() ) : 0;
+	for ( PxU32 i = 0; i < n; ++i )
 	{
-		return 0;
+		ua3_wheel_state& s = states[i];
+		s.omega = v->drive->mWheelsDynData.getWheelRotationSpeed( i );
+		s.rawOmega = dyn4[i >> 2].mWheelSpeeds[i & 3];
+		s.rotationAngle = v->drive->mWheelsDynData.getWheelRotationAngle( i );
+		if ( i >= simulatedCount )
+		{
+			continue;
+		}
+		const PxWheelQueryResult& r = v->results[i];
+		s.grounded = r.isInAir ? 0 : 1;
+		s.jounce = r.suspJounce;
+		s.steer = r.steerAngle;
+		s.shape = pack( r.tireContactShape );
+		s.point = ua3_vec3( r.tireContactPoint );
+		s.normal = ua3_vec3( r.tireContactNormal );
+		s.force = r.suspSpringForce;
+		s.forwardDir = ua3_vec3( r.tireLongitudinalDir );
+		s.sidewaysDir = ua3_vec3( r.tireLateralDir );
+		s.forwardSlip = r.longitudinalSlip;
+		s.sidewaysSlip = r.lateralSlip;
 	}
-	const PxWheelQueryResult& r = v->results[i];
-	state->grounded = r.isInAir ? 0 : 1;
-	state->jounce = r.suspJounce;
-	state->steer = r.steerAngle;
-	state->shape = pack( r.tireContactShape );
-	state->point = ua3_vec3( r.tireContactPoint );
-	state->normal = ua3_vec3( r.tireContactNormal );
-	state->force = r.suspSpringForce;
-	state->forwardDir = ua3_vec3( r.tireLongitudinalDir );
-	state->sidewaysDir = ua3_vec3( r.tireLateralDir );
-	state->forwardSlip = r.longitudinalSlip;
-	state->sidewaysSlip = r.lateralSlip;
-	return 1;
+	return static_cast<int>( simulatedCount );
 }
 
 // PhysX's sprung masses of wheels (positions relative to anything, the center of mass in the same
