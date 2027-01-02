@@ -228,7 +228,11 @@ pub(super) fn name_deep_expressions(module: &mut Module) {
                 _ => {}
             }
             let d = max_child.map_or(0, |m| m + 1);
-            if d >= EVERY && !expression.needs_pre_emit() {
+            let is_access = matches!(
+                expression,
+                Expression::Access { .. } | Expression::AccessIndex { .. }
+            );
+            if d >= EVERY && !expression.needs_pre_emit() && !is_access {
                 function
                     .named_expressions
                     .insert(handle, format!("deep{}", handle.index()));

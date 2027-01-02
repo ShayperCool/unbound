@@ -920,3 +920,654 @@ float4 frag() : SV_Target {
         );
     }
 }
+
+#[test]
+fn prune_unread_uniform_members_strips_stage_unused_fields_and_preserves_offsets_and_reflection() {
+    let hlsl = r#"
+        #pragma vertex vert
+        #pragma fragment frag
+        cbuffer Params {
+            float _UsedInVsOnly0;
+            float4 _UsedInBoth;
+            float _UnusedInterior[64];
+            float4 _UsedInFsOnly;
+            float _VsOnlyLargeArray[300];
+            float4 _TrailingUnread[32];
+        };
+        struct V2F { float4 pos : SV_POSITION; float v : TEXCOORD0; };
+        V2F vert(float4 p : POSITION) {
+            V2F o;
+            int idx = clamp(int(p.x), 0, 299);
+            o.pos = p + _UsedInBoth + float4(_UsedInVsOnly0, _VsOnlyLargeArray[idx], 0.0, 0.0);
+            o.v = _VsOnlyLargeArray[idx];
+            return o;
+        }
+        float4 frag(V2F i) : SV_Target {
+            return _UsedInBoth + _UsedInFsOnly + float4(i.v, 0.0, 0.0, 0.0);
+        }
+    "#;
+    let mut compiler = crate::ShaderCompiler::new(crate::Settings::default()).unwrap();
+    let program = crate::Program {
+        file: std::path::PathBuf::new(),
+        source: hlsl.into(),
+        cg: false,
+        light_mode: None,
+    };
+    let compiled = compiler.compile(&program, &[], false).unwrap();
+
+    // Cross-stage reflection must stay intact for every uniform at its exact original offset.
+    let find_u = |name: &str| {
+        compiled
+            .uniforms
+            .iter()
+            .find(|u| u.name == name)
+            .unwrap_or_else(|| panic!("missing uniform `{name}` in {:?}", compiled.uniforms))
+    };
+    let u_both = find_u("_UsedInBoth");
+    let u_fs = find_u("_UsedInFsOnly");
+    let u_vs_arr = find_u("_VsOnlyLargeArray");
+    assert_eq!(
+        (u_vs_arr.scalar, u_vs_arr.rows, u_vs_arr.columns),
+        (crate::Scalar::Float, 1, 1)
+    );
+    assert_eq!((u_vs_arr.count, u_vs_arr.stride), (300, 16));
+    assert!(compiled.uniform_size >= u_vs_arr.offset + 300 * 16);
+
+    // Fragment stage must drop VS-only large array and trailing unread array completely.
+    assert!(
+        !compiled.fragment.contains("_VsOnlyLargeArray"),
+        "fragment WGSL must prune VS-only large array:\n{}",
+        compiled.fragment
+    );
+    assert!(
+        !compiled.fragment.contains("_TrailingUnread"),
+        "fragment WGSL must prune trailing unread array:\n{}",
+        compiled.fragment
+    );
+    assert!(
+        !compiled.vertex.contains("_TrailingUnread"),
+        "vertex WGSL must prune trailing unread array:\n{}",
+        compiled.vertex
+    );
+    assert!(
+        !compiled.vertex.contains("_UsedInFsOnly"),
+        "vertex WGSL must prune FS-only field:\n{}",
+        compiled.vertex
+    );
+
+    // Verify exact byte offsets of every kept member in both emitted WGSL modules.
+    let check_offsets = |wgsl: &str, expected: &[(&str, u32)]| {
+        let parsed = naga::front::wgsl::parse_str(wgsl).expect("pruned WGSL must parse");
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(parsed.to_ctx()).unwrap();
+        let (_, ubo_g) = parsed
+            .global_variables
+            .iter()
+            .find(|(_, g)| {
+                g.space == AddressSpace::Uniform
+                    && g.binding
+                        == Some(naga::ResourceBinding {
+                            group: 0,
+                            binding: 0,
+                        })
+            })
+            .expect("binding 0 UBO");
+        let TypeInner::Struct { members, span } = &parsed.types[ubo_g.ty].inner else {
+            panic!("UBO must be a struct");
+        };
+        assert!(
+            *span <= compiled.uniform_size,
+            "pruned UBO span ({span}) must never exceed compiled.uniform_size ({})",
+            compiled.uniform_size
+        );
+        for &(name, offset) in expected {
+            let m = members
+                .iter()
+                .find(|m| m.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("kept member `{name}` missing from {members:?}"));
+            assert_eq!(m.offset, offset, "offset mismatch for `{name}`");
+        }
+    };
+    check_offsets(
+        &compiled.fragment,
+        &[
+            ("_UsedInBoth", u_both.offset),
+            ("_UsedInFsOnly", u_fs.offset),
+        ],
+    );
+    check_offsets(
+        &compiled.vertex,
+        &[
+            ("_UsedInBoth", u_both.offset),
+            ("_VsOnlyLargeArray", u_vs_arr.offset),
+        ],
+    );
+
+    // GLSL ES 3.00 pre-translation must succeed and also omit pruned fields.
+    let gles = crate::gles_pretranslate::pretranslate_compiled_gles(&compiled)
+        .expect("GLSL ES pre-translation must succeed");
+    assert!(!gles.fragment.glsl.contains("_VsOnlyLargeArray"));
+    assert!(!gles.fragment.glsl.contains("_TrailingUnread"));
+    assert!(!gles.vertex.glsl.contains("_TrailingUnread"));
+
+    // Control: small non-16-aligned single-cbuffer struct (6 floats = 24 bytes) where only `_F4`
+    // is read must prune trailing `_F5` (24 -> 20 bytes) and must NOT inflate its struct span
+    // above `compiled.uniform_size` (24 bytes) via a 16-byte-aligned `vec4` pad (which would
+    // round span up to 32 bytes).
+    let small_hlsl = r#"
+        #pragma vertex vert
+        #pragma fragment frag
+        cbuffer Small {
+            float _F0; float _F1; float _F2; float _F3; float _KeepLast; float _F5;
+        };
+        float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+        float4 frag() : SV_Target { return float4(_KeepLast, _KeepLast, _KeepLast, 1.0); }
+    "#;
+    let small_compiled = compiler
+        .compile(
+            &crate::Program {
+                file: std::path::PathBuf::new(),
+                source: small_hlsl.into(),
+                cg: false,
+                light_mode: None,
+            },
+            &[],
+            false,
+        )
+        .unwrap();
+    assert!(
+        !small_compiled.fragment.contains("_F5"),
+        "trailing unread _F5 must be pruned:\n{}",
+        small_compiled.fragment
+    );
+    let parsed_small = naga::front::wgsl::parse_str(&small_compiled.fragment).unwrap();
+    let (_, small_g) = parsed_small
+        .global_variables
+        .iter()
+        .find(|(_, g)| {
+            g.space == AddressSpace::Uniform
+                && g.binding
+                    == Some(naga::ResourceBinding {
+                        group: 0,
+                        binding: 0,
+                    })
+        })
+        .unwrap();
+    let TypeInner::Struct { members, span } = &parsed_small.types[small_g.ty].inner else {
+        panic!("small UBO must be a struct");
+    };
+    assert!(
+        *span <= small_compiled.uniform_size,
+        "small pruned UBO span ({span}) must not exceed uniform_size ({})",
+        small_compiled.uniform_size
+    );
+    let keep_offset = small_compiled
+        .uniforms
+        .iter()
+        .find(|u| u.name == "_KeepLast")
+        .unwrap()
+        .offset;
+    assert_eq!(
+        members
+            .iter()
+            .find(|m| m.name.as_deref() == Some("_KeepLast"))
+            .unwrap_or_else(|| panic!("_KeepLast missing in:\n{}", small_compiled.fragment))
+            .offset,
+        keep_offset
+    );
+
+    // Control: a uniform block whose pointer escapes (whole-block load) must stay unpruned.
+    let mut escaping = naga::front::wgsl::parse_str(
+        "struct U { a: vec4<f32>, b: vec4<f32>, c: vec4<f32> }
+         @group(0) @binding(0) var<uniform> u: U;
+         @fragment fn main() -> @location(0) vec4<f32> {
+             let whole = u;
+             return whole.a;
+         }",
+    )
+    .unwrap();
+    prune_unread_uniform_members(&mut escaping).unwrap();
+    let (_, esc_g) = escaping.global_variables.iter().next().unwrap();
+    let TypeInner::Struct { members, .. } = &escaping.types[esc_g.ty].inner else {
+        panic!();
+    };
+    assert_eq!(
+        members.len(),
+        3,
+        "escaping whole-block uniform load must not prune any members"
+    );
+
+    // Control: a kept nested-struct member with span % 16 != 0 (size 8) followed by a gap and a
+    // kept vec4 at offset 32 must NOT emit scalar f32 padding inside WGSL/std140's mandatory
+    // roundUp(16, SizeOf(Inner)) = 16 tail before the next member.
+    let mut nested = naga::front::wgsl::parse_str(
+        "struct Inner { a: f32, b: f32 }
+         struct Outer { inner: Inner, gap: vec4<f32>, kept: vec4<f32>, tail: vec4<f32> }
+         @group(0) @binding(0) var<uniform> u: Outer;
+         @fragment fn main() -> @location(0) vec4<f32> {
+             return vec4<f32>(u.inner.a, u.inner.b, u.kept.x, u.kept.y);
+         }",
+    )
+    .unwrap();
+    prune_unread_uniform_members(&mut nested).unwrap();
+    let (nested_wgsl, _) =
+        to_wgsl_checked(&nested).expect("pruned nested-struct UBO must pass Naga validation");
+    let (_, nested_g) = nested.global_variables.iter().next().unwrap();
+    let TypeInner::Struct { members, .. } = &nested.types[nested_g.ty].inner else {
+        panic!();
+    };
+    let kept_member = members
+        .iter()
+        .find(|m| m.name.as_deref() == Some("kept"))
+        .unwrap_or_else(|| panic!("kept member missing in:\n{nested_wgsl}"));
+    assert_eq!(
+        kept_member.offset, 32,
+        "kept member after nested struct + pruned gap must stay at offset 32:\n{nested_wgsl}"
+    );
+    assert!(
+        !nested_wgsl.contains("tail"),
+        "trailing unread member after nested struct must be pruned:\n{nested_wgsl}"
+    );
+}
+
+#[test]
+fn unwrap_padded_uniform_arrays_replaces_scalar_wrapper_structs_with_vec4_and_preserves_reflection()
+{
+    let hlsl = r#"
+        #pragma vertex vert
+        #pragma fragment frag
+        cbuffer Props {
+            float _Radii[300];
+            int _Flags[16];
+            uint _Masks[16];
+            float4 _Tint;
+        };
+        struct V2F { float4 pos : SV_POSITION; float r : TEXCOORD0; };
+        V2F vert(float4 p : POSITION) {
+            V2F o;
+            int i = clamp(int(p.x), 0, 299);
+            int j = clamp(int(p.y), 0, 15);
+            float r = _Radii[i] + float(_Flags[j]) + float(_Masks[j]);
+            o.pos = p + float4(r, 0.0, 0.0, 0.0);
+            o.r = r;
+            return o;
+        }
+        float4 frag(V2F i) : SV_Target {
+            return _Tint * i.r;
+        }
+    "#;
+    let mut compiler = crate::ShaderCompiler::new(crate::Settings::default()).unwrap();
+    let compiled = compiler
+        .compile(
+            &crate::Program {
+                file: std::path::PathBuf::new(),
+                source: hlsl.into(),
+                cg: false,
+                light_mode: None,
+            },
+            &[],
+            false,
+        )
+        .unwrap();
+
+    // Reflection must keep exact scalar types and 16-byte stride for SetFloatArray/int/uint arrays.
+    for (name, expected_scalar, expected_count) in [
+        ("_Radii", crate::Scalar::Float, 300u32),
+        ("_Flags", crate::Scalar::Int, 16u32),
+        ("_Masks", crate::Scalar::Uint, 16u32),
+    ] {
+        let u = compiled
+            .uniforms
+            .iter()
+            .find(|u| u.name == name)
+            .unwrap_or_else(|| panic!("missing uniform `{name}`"));
+        assert_eq!(u.scalar, expected_scalar, "{name}");
+        assert_eq!(
+            (u.rows, u.columns, u.count, u.stride),
+            (1, 1, expected_count, 16),
+            "{name}"
+        );
+    }
+
+    // Vertex WGSL must use direct vec4 arrays (`array<vec4<f32>, 300>`, `vec4<i32>`, `vec4<u32>`)
+    // with ZERO synthetic 4-field wrapper structs.
+    assert!(
+        compiled.vertex.contains("array<vec4<f32>, 300>"),
+        "expected vec4<f32> array in VS WGSL:\n{}",
+        compiled.vertex
+    );
+    assert!(
+        compiled.vertex.contains("array<vec4<i32>, 16>"),
+        "expected vec4<i32> array in VS WGSL:\n{}",
+        compiled.vertex
+    );
+    assert!(
+        compiled.vertex.contains("array<vec4<u32>, 16>"),
+        "expected vec4<u32> array in VS WGSL:\n{}",
+        compiled.vertex
+    );
+    assert!(
+        !compiled.vertex.contains("struct type_"),
+        "no synthetic padded wrapper struct should remain in VS WGSL:\n{}",
+        compiled.vertex
+    );
+
+    // GLSL ES 3.00 pre-translation must emit `vec4 _Radii[300];`, `ivec4 _Flags[16];`,
+    // `uvec4 _Masks[16];` with zero wrapper structs, and completely drop them in FS.
+    let gles = crate::gles_pretranslate::pretranslate_compiled_gles(&compiled)
+        .expect("GLSL ES pre-translation must succeed");
+    assert!(
+        gles.vertex.glsl.contains("vec4 _Radii[300];"),
+        "expected vec4 _Radii[300] in VS GLSL:\n{}",
+        gles.vertex.glsl
+    );
+    assert!(
+        !gles.vertex.glsl.contains("struct type_"),
+        "no synthetic padded wrapper struct should remain in VS GLSL:\n{}",
+        gles.vertex.glsl
+    );
+    assert!(
+        !gles.fragment.glsl.contains("_Radii")
+            && !gles.fragment.glsl.contains("_Flags")
+            && !gles.fragment.glsl.contains("_Masks"),
+        "FS GLSL must prune all VS-only arrays:\n{}",
+        gles.fragment.glsl
+    );
+
+    // Control: deeply nested index expression (depth >= 16 triggers `name_deep_expressions`)
+    // indexing a stride-16 scalar uniform array must NOT bind a uniform pointer to `let` and must
+    // still unwrap cleanly to `array<vec4<f32>, 300>` with valid WGSL and GLSL ES.
+    let deep_hlsl = r#"
+        #pragma vertex vert
+        #pragma fragment frag
+        cbuffer Props {
+            float _Radii[300];
+            float4 _Tint;
+        };
+        struct V2F { float4 pos : SV_POSITION; float r : TEXCOORD0; };
+        V2F vert(float4 p : POSITION) {
+            V2F o;
+            int idx = clamp(
+                int(p.x) + (int(p.y) + (int(p.z) + (int(p.w)
+                + (int(p.x * 2.0) + (int(p.y * 2.0) + (int(p.z * 2.0) + (int(p.w * 2.0)
+                + (int(p.x * 3.0) + (int(p.y * 3.0) + (int(p.z * 3.0) + (int(p.w * 3.0)
+                + (int(p.x * 4.0) + (int(p.y * 4.0) + (int(p.z * 4.0) + (int(p.w * 4.0)
+                + 1))))))))))))))),
+                0,
+                299
+            );
+            float r = _Radii[idx];
+            o.pos = p + float4(r, 0.0, 0.0, 0.0);
+            o.r = r;
+            return o;
+        }
+        float4 frag(V2F i) : SV_Target {
+            return _Tint * i.r;
+        }
+    "#;
+    let deep_compiled = compiler
+        .compile(
+            &crate::Program {
+                file: std::path::PathBuf::new(),
+                source: deep_hlsl.into(),
+                cg: false,
+                light_mode: None,
+            },
+            &[],
+            false,
+        )
+        .expect("deep-index padded uniform array must compile and validate");
+    assert!(
+        deep_compiled.vertex.contains("let deep"),
+        "deep-index control must actually exercise name_deep_expressions:\n{}",
+        deep_compiled.vertex
+    );
+    assert!(
+        deep_compiled.vertex.contains("array<vec4<f32>, 300>"),
+        "deep-index array should unwrap to vec4<f32>:\n{}",
+        deep_compiled.vertex
+    );
+    assert!(
+        !deep_compiled.vertex.contains("struct type_"),
+        "no synthetic wrapper struct should remain in deep-index VS WGSL:\n{}",
+        deep_compiled.vertex
+    );
+    crate::gles_pretranslate::pretranslate_compiled_gles(&deep_compiled)
+        .expect("deep-index GLSL ES pre-translation must succeed");
+
+    // Control: when a field pointer `&u.arr[i].m0` is bound to a `let` alias (appears in
+    // `named_expressions`), `unwrap_padded_uniform_arrays` must conservatively keep the wrapper
+    // struct untouched instead of changing the pointee type or leaving an invalid `let` binding.
+    let mut escaping_field = naga::front::wgsl::parse_str(
+        "struct Wrap { m0: f32, m1: f32, m2: f32, m3: f32 }
+         struct U { arr: array<Wrap, 8> }
+         @group(0) @binding(0) var<uniform> u: U;
+         @fragment fn main() -> @location(0) vec4<f32> {
+             let p = &u.arr[2].m0;
+             return vec4<f32>(*p, 0.0, 0.0, 1.0);
+         }",
+    )
+    .unwrap();
+    unwrap_padded_uniform_arrays(&mut escaping_field);
+    let (esc_wgsl, _) = to_wgsl_checked(&escaping_field)
+        .expect("aliased field pointer control must remain valid WGSL");
+    assert!(
+        esc_wgsl.contains("struct Wrap"),
+        "wrapper struct must NOT be unwrapped when a field pointer is aliased/named:\n{esc_wgsl}"
+    );
+
+    // Control 1 (non-16-aligned cbuffer span): `cbuffer { float _Arr[4]; float _Tail; }` has
+    // span = 68 (align 4). Unwrapping `_Arr` to `array<vec4<f32>, 4>` would raise struct alignment
+    // to 16 and fail Naga `Disalignment::StructSpan` (or exceed `uniform_size = 68`). It must
+    // safely skip unwrapping and compile/pre-translate cleanly.
+    let tail_only_hlsl = r#"
+        #pragma vertex vert
+        #pragma fragment frag
+        cbuffer Props {
+            float _Arr[4];
+            float _Tail;
+        };
+        struct V2F { float4 pos : SV_POSITION; float v : TEXCOORD0; };
+        V2F vert(float4 p : POSITION) {
+            V2F o;
+            int idx = clamp(int(p.x), 0, 3);
+            o.pos = p;
+            o.v = _Arr[idx] + _Tail;
+            return o;
+        }
+        float4 frag(V2F i) : SV_Target {
+            return float4(i.v, _Tail, 0.0, 1.0);
+        }
+    "#;
+    let tail_only = compiler
+        .compile(
+            &crate::Program {
+                file: std::path::PathBuf::new(),
+                source: tail_only_hlsl.into(),
+                cg: false,
+                light_mode: None,
+            },
+            &[],
+            false,
+        )
+        .expect("non-16-aligned scalar array + tail cbuffer must compile cleanly");
+    assert_eq!(tail_only.uniform_size, 68);
+    let tail_parsed = naga::front::wgsl::parse_str(&tail_only.vertex).unwrap();
+    let (_, tail_g) = tail_parsed
+        .global_variables
+        .iter()
+        .find(|(_, g)| {
+            g.space == AddressSpace::Uniform
+                && g.binding
+                    == Some(naga::ResourceBinding {
+                        group: 0,
+                        binding: 0,
+                    })
+        })
+        .unwrap();
+    let TypeInner::Struct { span, .. } = tail_parsed.types[tail_g.ty].inner else {
+        panic!();
+    };
+    assert!(
+        span <= tail_only.uniform_size,
+        "VS uniform span ({span}) must not exceed uniform_size ({})",
+        tail_only.uniform_size
+    );
+    crate::gles_pretranslate::pretranslate_compiled_gles(&tail_only)
+        .expect("non-16-aligned scalar array + tail GLSL ES pre-translation must succeed");
+
+    // Control 2 (pass ordering with `prune_unread_uniform_members`): original cbuffer has
+    // `span = 96` (16-byte aligned) because of `_FsOnly: float4`. Running `unwrap` BEFORE `prune`
+    // unwraps `_Arr` to `array<vec4<f32>, 4>` first, so `prune` sees alignment 16 and shrinks VS
+    // span from 96 to 80 (`<= 96`) instead of shrinking to 68 and breaking Naga validation.
+    let pruned_tail_hlsl = r#"
+        #pragma vertex vert
+        #pragma fragment frag
+        cbuffer Props {
+            float _Arr[4];
+            float _Tail;
+            float4 _FsOnly;
+        };
+        struct V2F { float4 pos : SV_POSITION; float v : TEXCOORD0; };
+        V2F vert(float4 p : POSITION) {
+            V2F o;
+            int idx = clamp(int(p.x), 0, 3);
+            o.pos = p;
+            o.v = _Arr[idx] + _Tail;
+            return o;
+        }
+        float4 frag(V2F i) : SV_Target {
+            return _FsOnly * i.v;
+        }
+    "#;
+    let pruned_tail = compiler
+        .compile(
+            &crate::Program {
+                file: std::path::PathBuf::new(),
+                source: pruned_tail_hlsl.into(),
+                cg: false,
+                light_mode: None,
+            },
+            &[],
+            false,
+        )
+        .expect("scalar array + tail + FS-only float4 cbuffer must compile cleanly");
+    assert_eq!(pruned_tail.uniform_size, 96);
+    assert!(
+        pruned_tail.vertex.contains("array<vec4<f32>, 4>"),
+        "VS must still unwrap _Arr to array<vec4<f32>, 4> when original span is 16-aligned:\n{}",
+        pruned_tail.vertex
+    );
+    assert!(
+        !pruned_tail.vertex.contains("_FsOnly"),
+        "VS must still prune unread trailing _FsOnly:\n{}",
+        pruned_tail.vertex
+    );
+    let pt_parsed = naga::front::wgsl::parse_str(&pruned_tail.vertex).unwrap();
+    let (_, pt_g) = pt_parsed
+        .global_variables
+        .iter()
+        .find(|(_, g)| {
+            g.space == AddressSpace::Uniform
+                && g.binding
+                    == Some(naga::ResourceBinding {
+                        group: 0,
+                        binding: 0,
+                    })
+        })
+        .unwrap();
+    let TypeInner::Struct { span: pt_span, .. } = pt_parsed.types[pt_g.ty].inner else {
+        panic!();
+    };
+    assert_eq!(
+        pt_span, 80,
+        "VS pruned struct span should be roundUp(16, 68) = 80 <= 96"
+    );
+    crate::gles_pretranslate::pretranslate_compiled_gles(&pruned_tail)
+        .expect("pruned scalar array + tail GLSL ES pre-translation must succeed");
+}
+
+#[test]
+fn promote_readonly_const_locals_handles_repeated_identical_stores_and_rejects_differing_ones() {
+    // Unrolled multi-tap post-processing kernel pattern (e.g. 16-tap disk filter) where the
+    // compiler emits repeated identical `OpStore`s of the same `static const` array into one local.
+    let hlsl = r#"
+        static const float2 kDisk[16] = {
+            float2(0.0, 0.0), float2(0.5, 0.0), float2(0.4, 0.3), float2(0.3, 0.4),
+            float2(0.0, 0.5), float2(-0.3, 0.4), float2(-0.4, 0.3), float2(-0.5, 0.0),
+            float2(-0.4, -0.3), float2(-0.3, -0.4), float2(0.0, -0.5), float2(0.3, -0.4),
+            float2(0.4, -0.3), float2(0.25, 0.25), float2(-0.25, 0.25), float2(0.25, -0.25)
+        };
+        int _Offset;
+        float4 frag() : SV_Target {
+            float2 acc = float2(0.0, 0.0);
+            [unroll]
+            for (int i = 0; i < 16; ++i) {
+                acc += kDisk[(i + _Offset) & 15];
+            }
+            return float4(acc, 0.0, 1.0);
+        }
+    "#;
+    let spv = fragment_spirv(hlsl);
+    let mut module = parse(&spv, ClipSpace::Renderer).unwrap();
+    promote_readonly_const_locals(&mut module);
+    let (wgsl, _) = to_wgsl_checked(&module).expect("promoted repeated-store WGSL must validate");
+    assert_eq!(
+        wgsl.matches("array<vec2<f32>, 16>(").count(),
+        1,
+        "all repeated identical stores of kDisk must collapse to one module const:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("var local"),
+        "no local array variable should remain after promoting repeated identical stores:\n{wgsl}"
+    );
+
+    // Controls that must NOT be promoted:
+    // 1. A local array reassigned with TWO DIFFERENT constant arrays.
+    // 2. A local array stored only inside an `if` branch and read outside (non-dominating store).
+    // 3. A local array read BEFORE its store inside a loop (store does not dominate the read).
+    let control_hlsl = r#"
+        static const float2 kA[4] = { float2(1,0), float2(0,1), float2(-1,0), float2(0,-1) };
+        static const float2 kB[4] = { float2(2,0), float2(0,2), float2(-2,0), float2(0,-2) };
+        int _Idx;
+        int _Pick;
+        float4 frag() : SV_Target {
+            float2 diff_arr[4] = kA;
+            float2 r0 = diff_arr[_Idx & 3];
+            diff_arr = kB;
+            float2 r1 = diff_arr[(_Idx + 1) & 3];
+
+            float2 cond_arr[4];
+            if (_Pick != 0) {
+                cond_arr = kA;
+            }
+            float2 r2 = cond_arr[_Idx & 3];
+
+            float2 loop_arr[4];
+            float2 r3 = float2(0.0, 0.0);
+            [loop]
+            for (int i = 0; i < _Pick; ++i) {
+                r3 += loop_arr[(_Idx + i) & 3];
+                loop_arr = kA;
+            }
+            return float4(r0 + r2, r1 + r3);
+        }
+    "#;
+    let ctrl_spv = fragment_spirv(control_hlsl);
+    let mut ctrl_mod = parse(&ctrl_spv, ClipSpace::Renderer).unwrap();
+    promote_readonly_const_locals(&mut ctrl_mod);
+    let remaining = ctrl_mod
+        .functions
+        .iter()
+        .map(|(_, f)| f)
+        .chain(ctrl_mod.entry_points.iter().map(|ep| &ep.function))
+        .flat_map(|f| f.local_variables.iter())
+        .filter(|(_, lv)| matches!(ctrl_mod.types[lv.ty].inner, TypeInner::Array { .. }))
+        .count();
+    assert!(
+        remaining >= 3,
+        "all 3 control local arrays (differing stores, conditional-only store, read-before-store loop) must remain local variables; got {remaining}"
+    );
+    to_wgsl_checked(&ctrl_mod)
+        .expect("control module with non-promotable constant stores must validate");
+}

@@ -47,7 +47,10 @@ use stages::{fit_vertex, flat_integer_varyings, fragment_targets, pad_fragment_o
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(test)]
 use uniform_layout::{BlockLayout, MAX_SPLIT_BINDINGS, binding_layout, is_per_draw_block};
-use uniform_layout::{block_layout, block_name, read_uniform_names};
+use uniform_layout::{
+    block_layout, block_name, prune_unread_uniform_members, read_uniform_names,
+    unwrap_padded_uniform_arrays,
+};
 #[cfg(test)]
 use wgsl::{extract_wgsl_entry_name, to_wgsl, to_wgsl_checked};
 use wgsl::{name_deep_expressions, to_wgsl_with_entry};
@@ -450,18 +453,6 @@ pub(crate) fn fit(
         &storage_textures,
     )?;
     let textures: Vec<String> = keys.into_iter().map(|(property, _)| property).collect();
-    fit_vertex(&mut vertex, &vertex_scan.input_semantics, clip)?;
-    let extra_vertex_inputs = vertex.entry_points.iter().any(|e| {
-        e.function.arguments.iter().any(|a| {
-            matches!(a.binding, Some(Binding::Location { location, .. }) if location >= FIRST_EXTRA_LOCATION)
-        })
-    });
-    let vertex_inputs = vertex.entry_points.iter().any(|e| {
-        e.function
-            .arguments
-            .iter()
-            .any(|a| matches!(a.binding, Some(Binding::Location { .. })))
-    });
 
     let mut uniforms = vertex_uniforms.clone();
     for u in &fragment_uniforms {
@@ -502,15 +493,33 @@ pub(crate) fn fit(
     };
 
     let (v_out, f_out) = rayon::join(
-        || -> Result<(String, String)> {
+        || -> Result<(String, String, bool, bool)> {
+            unwrap_padded_uniform_arrays(&mut vertex);
+            prune_unread_uniform_members(&mut vertex)?;
+            fit_vertex(&mut vertex, &vertex_scan.input_semantics, clip)?;
+            let extra_vertex_inputs = vertex.entry_points.iter().any(|e| {
+                e.function.arguments.iter().any(|a| {
+                    matches!(a.binding, Some(Binding::Location { location, .. }) if location >= FIRST_EXTRA_LOCATION)
+                })
+            });
+            let vertex_inputs = vertex.entry_points.iter().any(|e| {
+                e.function
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a.binding, Some(Binding::Location { .. })))
+            });
             promote_readonly_const_locals(&mut vertex);
             lower_nonfloat_vector_selects(&mut vertex);
             spill_loop_continuing_results(&mut vertex);
             name_deep_expressions(&mut vertex);
             order_types(&mut vertex);
-            to_wgsl_with_entry(&vertex, naga::ShaderStage::Vertex).context("vertex program")
+            let (wgsl, entry) =
+                to_wgsl_with_entry(&vertex, naga::ShaderStage::Vertex).context("vertex program")?;
+            Ok((wgsl, entry, extra_vertex_inputs, vertex_inputs))
         },
         || -> Result<(String, String)> {
+            unwrap_padded_uniform_arrays(&mut fragment);
+            prune_unread_uniform_members(&mut fragment)?;
             promote_readonly_const_locals(&mut fragment);
             lower_nonfloat_vector_selects(&mut fragment);
             spill_loop_continuing_results(&mut fragment);
@@ -519,7 +528,7 @@ pub(crate) fn fit(
             to_wgsl_with_entry(&fragment, naga::ShaderStage::Fragment).context("fragment program")
         },
     );
-    let (vertex_wgsl, vertex_entry) = v_out?;
+    let (vertex_wgsl, vertex_entry, extra_vertex_inputs, vertex_inputs) = v_out?;
     let (fragment_wgsl, fragment_entry) = f_out?;
     let fragment_without_depth = if fragment_wgsl.contains("frag_depth") {
         without_depth_output(&fragment_wgsl).ok().flatten()

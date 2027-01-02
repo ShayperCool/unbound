@@ -1,18 +1,97 @@
 use naga::{Expression, Handle, Literal, Module, Statement, Type, TypeInner};
 use std::collections::{HashMap, HashSet};
 
+fn literal_bits_eq(a: Literal, b: Literal) -> bool {
+    match (a, b) {
+        (Literal::F64(x), Literal::F64(y)) => x.to_bits() == y.to_bits(),
+        (Literal::F32(x), Literal::F32(y)) => x.to_bits() == y.to_bits(),
+        (Literal::F16(x), Literal::F16(y)) => x.to_bits() == y.to_bits(),
+        (Literal::U32(x), Literal::U32(y)) => x == y,
+        (Literal::I32(x), Literal::I32(y)) => x == y,
+        (Literal::U64(x), Literal::U64(y)) => x == y,
+        (Literal::I64(x), Literal::I64(y)) => x == y,
+        (Literal::Bool(x), Literal::Bool(y)) => x == y,
+        (Literal::AbstractInt(x), Literal::AbstractInt(y)) => x == y,
+        (Literal::AbstractFloat(x), Literal::AbstractFloat(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
+    }
+}
+
+fn const_expr_eq(
+    constants: &naga::Arena<naga::Constant>,
+    global_expressions: &naga::Arena<Expression>,
+    a: Handle<Expression>,
+    b: Handle<Expression>,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    match (&global_expressions[a], &global_expressions[b]) {
+        (Expression::Literal(la), Expression::Literal(lb)) => literal_bits_eq(*la, *lb),
+        (Expression::ZeroValue(ta), Expression::ZeroValue(tb)) => ta == tb,
+        (Expression::Constant(ca), Expression::Constant(cb)) => {
+            same_constant(constants, global_expressions, *ca, *cb)
+        }
+        (
+            Expression::Splat {
+                size: sa,
+                value: va,
+            },
+            Expression::Splat {
+                size: sb,
+                value: vb,
+            },
+        ) => sa == sb && const_expr_eq(constants, global_expressions, *va, *vb),
+        (
+            Expression::Compose {
+                ty: ta,
+                components: ca,
+            },
+            Expression::Compose {
+                ty: tb,
+                components: cb,
+            },
+        ) => {
+            ta == tb
+                && ca.len() == cb.len()
+                && ca
+                    .iter()
+                    .zip(cb)
+                    .all(|(&x, &y)| const_expr_eq(constants, global_expressions, x, y))
+        }
+        _ => false,
+    }
+}
+
+fn same_constant(
+    constants: &naga::Arena<naga::Constant>,
+    global_expressions: &naga::Arena<Expression>,
+    a: Handle<naga::Constant>,
+    b: Handle<naga::Constant>,
+) -> bool {
+    a == b
+        || (constants[a].ty == constants[b].ty
+            && const_expr_eq(
+                constants,
+                global_expressions,
+                constants[a].init,
+                constants[b].init,
+            ))
+}
+
 /// Promotes read-only constant-array local variables into deduplicated named module constants.
 ///
 /// Unoptimized HLSL-to-SPIR-V emits a separate function-scope `OpVariable` and `OpStore` of the
 /// entire `OpConstantComposite` for every inlined lookup of a `static const` array (for example
-/// URP's `DebugMipmapStreaming.hlsl` 30x32 legend table in `FinalPost (DEBUG_DISPLAY)`). Leaving
-/// those copies as local `var`s causes Metal's MSL backend to allocate dozens of multi-kilobyte
-/// `thread` stack arrays inside one fragment function, exceeding Apple Silicon AGX stack space.
-/// Named module `const` arrays lower to Metal's read-only `constant` address space with zero
-/// stack footprint.
+/// URP's `DebugMipmapStreaming.hlsl` 30x32 legend table in `FinalPost (DEBUG_DISPLAY)` or unrolled
+/// multi-tap post-processing kernels). Leaving those copies as local `var`s causes Metal's MSL
+/// backend to allocate dozens of multi-kilobyte `thread` stack arrays and inflates GLSL ES with
+/// repeated full-array initializers. Named module `const` arrays lower to read-only constants with
+/// zero stack footprint and a single initializer.
 pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
     let mut const_by_key: HashMap<(Handle<Type>, Handle<Expression>), Handle<naga::Constant>> =
         HashMap::new();
+    let mut named_by_ty: HashMap<Handle<Type>, Vec<Handle<naga::Constant>>> = HashMap::new();
     let mut existing_names: HashSet<String> = HashSet::new();
     for (handle, constant) in module.constants.iter() {
         if let Some(name) = &constant.name {
@@ -20,13 +99,15 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
             const_by_key
                 .entry((constant.ty, constant.init))
                 .or_insert(handle);
+            named_by_ty.entry(constant.ty).or_default().push(handle);
         }
     }
     let mut next_const_id: usize = 0;
 
     let mut promote_fn = |function: &mut naga::Function,
                           types: &naga::UniqueArena<Type>,
-                          constants: &mut naga::Arena<naga::Constant>| {
+                          constants: &mut naga::Arena<naga::Constant>,
+                          global_expressions: &naga::Arena<Expression>| {
         // Step 1: Identify candidate constant-sized array local variables.
         let mut eligible: HashSet<Handle<naga::LocalVariable>> = HashSet::new();
         for (lv_handle, lv) in function.local_variables.iter() {
@@ -191,8 +272,10 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
             }
         }
 
-        // Step 3: Walk structured statements to find each candidate's single whole-variable
-        // constant store (or `init`) and record every read-site AST ancestor stack.
+        // Step 3: Walk structured statements to find each candidate's whole-variable constant
+        // store(s) (or `init`) — allowing repeated stores of the exact same constant value, as
+        // emitted by unrolled HLSL loops indexing a `static const` array — and record every
+        // read-site AST ancestor stack.
         #[derive(Clone, Copy)]
         struct StoreInfo {
             block_id: usize,
@@ -201,7 +284,7 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
         }
         struct ScanState {
             next_block_id: usize,
-            stores: HashMap<Handle<naga::LocalVariable>, StoreInfo>,
+            stores: HashMap<Handle<naga::LocalVariable>, Vec<StoreInfo>>,
             reads: HashMap<Handle<naga::LocalVariable>, Vec<Vec<(usize, usize)>>>,
             disqualified: HashSet<Handle<naga::LocalVariable>>,
         }
@@ -231,6 +314,7 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
             ancestors: &mut Vec<(usize, usize)>,
             function: &naga::Function,
             constants: &naga::Arena<naga::Constant>,
+            global_expressions: &naga::Arena<Expression>,
             ptr_root: &[Option<Handle<naga::LocalVariable>>],
             init_consts: &HashMap<Handle<naga::LocalVariable>, Handle<naga::Constant>>,
             scan: &mut ScanState,
@@ -265,6 +349,7 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
                             ancestors,
                             function,
                             constants,
+                            global_expressions,
                             ptr_root,
                             init_consts,
                             scan,
@@ -281,6 +366,7 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
                             ancestors,
                             function,
                             constants,
+                            global_expressions,
                             ptr_root,
                             init_consts,
                             scan,
@@ -290,6 +376,7 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
                             ancestors,
                             function,
                             constants,
+                            global_expressions,
                             ptr_root,
                             init_consts,
                             scan,
@@ -303,6 +390,7 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
                                 ancestors,
                                 function,
                                 constants,
+                                global_expressions,
                                 ptr_root,
                                 init_consts,
                                 scan,
@@ -319,6 +407,7 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
                             ancestors,
                             function,
                             constants,
+                            global_expressions,
                             ptr_root,
                             init_consts,
                             scan,
@@ -328,6 +417,7 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
                             ancestors,
                             function,
                             constants,
+                            global_expressions,
                             ptr_root,
                             init_consts,
                             scan,
@@ -348,20 +438,30 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
                                 }
                                 _ => None,
                             };
-                            if !whole_var
-                                || init_consts.contains_key(&lv)
-                                || scan.stores.contains_key(&lv)
-                            {
+                            if !whole_var {
                                 scan.disqualified.insert(lv);
                             } else if let Some(const_handle) = const_val {
-                                scan.stores.insert(
-                                    lv,
-                                    StoreInfo {
+                                let existing = init_consts.get(&lv).copied().or_else(|| {
+                                    scan.stores
+                                        .get(&lv)
+                                        .and_then(|v| v.first().map(|s| s.const_handle))
+                                });
+                                if existing.is_some_and(|prev| {
+                                    !same_constant(
+                                        constants,
+                                        global_expressions,
+                                        prev,
+                                        const_handle,
+                                    )
+                                }) {
+                                    scan.disqualified.insert(lv);
+                                } else {
+                                    scan.stores.entry(lv).or_default().push(StoreInfo {
                                         block_id,
                                         stmt_idx,
                                         const_handle,
-                                    },
-                                );
+                                    });
+                                }
                             } else {
                                 scan.disqualified.insert(lv);
                             }
@@ -449,6 +549,7 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
             &mut ancestors,
             function,
             constants,
+            global_expressions,
             &ptr_root,
             &init_consts,
             &mut scan,
@@ -464,23 +565,40 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
             }
             let const_handle = if let Some(&c) = init_consts.get(&lv) {
                 c
-            } else if let Some(store) = scan.stores.get(&lv) {
+            } else if let Some(store_list) = scan.stores.get(&lv)
+                && !store_list.is_empty()
+            {
                 let dominated = scan.reads.get(&lv).is_none_or(|stacks| {
                     stacks.iter().all(|stack| {
-                        stack
-                            .iter()
-                            .any(|&(b, idx)| b == store.block_id && idx > store.stmt_idx)
+                        store_list.iter().any(|store| {
+                            stack
+                                .iter()
+                                .any(|&(b, idx)| b == store.block_id && idx > store.stmt_idx)
+                        })
                     })
                 });
                 if !dominated {
                     continue;
                 }
-                store.const_handle
+                store_list[0].const_handle
             } else {
                 continue;
             };
             let key = (constants[const_handle].ty, constants[const_handle].init);
-            let named = *const_by_key.entry(key).or_insert_with(|| {
+            let named = if let Some(&existing) = const_by_key.get(&key) {
+                existing
+            } else if let Some(&existing) =
+                named_by_ty
+                    .get(&constants[const_handle].ty)
+                    .and_then(|list| {
+                        list.iter().find(|&&c| {
+                            same_constant(constants, global_expressions, c, const_handle)
+                        })
+                    })
+            {
+                const_by_key.insert(key, existing);
+                existing
+            } else {
                 if constants[const_handle].name.is_none() {
                     loop {
                         let candidate = format!("unbound_const_{next_const_id}_");
@@ -491,8 +609,13 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
                         }
                     }
                 }
+                const_by_key.insert(key, const_handle);
+                named_by_ty
+                    .entry(constants[const_handle].ty)
+                    .or_default()
+                    .push(const_handle);
                 const_handle
-            });
+            };
             promoted.insert(lv, named);
         }
         if promoted.is_empty() {
@@ -885,9 +1008,19 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
     };
 
     for (_, function) in module.functions.iter_mut() {
-        promote_fn(function, &module.types, &mut module.constants);
+        promote_fn(
+            function,
+            &module.types,
+            &mut module.constants,
+            &module.global_expressions,
+        );
     }
     for entry in &mut module.entry_points {
-        promote_fn(&mut entry.function, &module.types, &mut module.constants);
+        promote_fn(
+            &mut entry.function,
+            &module.types,
+            &mut module.constants,
+            &module.global_expressions,
+        );
     }
 }
