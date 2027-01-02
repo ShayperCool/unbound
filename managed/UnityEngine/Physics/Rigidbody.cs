@@ -250,48 +250,54 @@ namespace UnityEngine
         /// <summary>The principal moments and axes of a symmetric 3x3 matrix (Jacobi rotations).</summary>
         static void Principal(B3.Matrix3 m, out Vector3 moments, out Quaternion axes)
         {
-            var a = new double[3, 3]
-            {
-                { m.X.x, m.Y.x, m.Z.x },
-                { m.X.y, m.Y.y, m.Z.y },
-                { m.X.z, m.Y.z, m.Z.z },
-            };
-            var v = new double[3, 3] { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+            Span<double> a = stackalloc double[9];
+            a[0] = m.X.x; a[1] = m.Y.x; a[2] = m.Z.x;
+            a[3] = m.X.y; a[4] = m.Y.y; a[5] = m.Z.y;
+            a[6] = m.X.z; a[7] = m.Y.z; a[8] = m.Z.z;
+
+            Span<double> v = stackalloc double[9];
+            v.Clear();
+            v[0] = 1; v[4] = 1; v[8] = 1;
+
             for (int sweep = 0; sweep < 32; sweep++)
             {
-                double off = Math.Abs(a[0, 1]) + Math.Abs(a[0, 2]) + Math.Abs(a[1, 2]);
+                double off = Math.Abs(a[1]) + Math.Abs(a[2]) + Math.Abs(a[5]);
                 if (off < 1e-12) break;
                 for (int p = 0; p < 2; p++)
                 for (int q = p + 1; q < 3; q++)
                 {
-                    if (Math.Abs(a[p, q]) < 1e-15) continue;
-                    double theta = (a[q, q] - a[p, p]) / (2 * a[p, q]);
+                    double apq = a[p * 3 + q];
+                    if (Math.Abs(apq) < 1e-15) continue;
+                    double theta = (a[q * 3 + q] - a[p * 3 + p]) / (2 * apq);
                     double t = Math.Sign(theta) / (Math.Abs(theta) + Math.Sqrt(theta * theta + 1));
                     if (theta == 0) t = 1;
                     double c = 1 / Math.Sqrt(t * t + 1), s = t * c;
                     for (int k = 0; k < 3; k++)
                     {
-                        double akp = a[k, p], akq = a[k, q];
-                        a[k, p] = c * akp - s * akq;
-                        a[k, q] = s * akp + c * akq;
+                        int kp = k * 3 + p, kq = k * 3 + q;
+                        double akp = a[kp], akq = a[kq];
+                        a[kp] = c * akp - s * akq;
+                        a[kq] = s * akp + c * akq;
                     }
                     for (int k = 0; k < 3; k++)
                     {
-                        double apk = a[p, k], aqk = a[q, k];
-                        a[p, k] = c * apk - s * aqk;
-                        a[q, k] = s * apk + c * aqk;
+                        int pk = p * 3 + k, qk = q * 3 + k;
+                        double apk = a[pk], aqk = a[qk];
+                        a[pk] = c * apk - s * aqk;
+                        a[qk] = s * apk + c * aqk;
                     }
                     for (int k = 0; k < 3; k++)
                     {
-                        double vkp = v[k, p], vkq = v[k, q];
-                        v[k, p] = c * vkp - s * vkq;
-                        v[k, q] = s * vkp + c * vkq;
+                        int kp = k * 3 + p, kq = k * 3 + q;
+                        double vkp = v[kp], vkq = v[kq];
+                        v[kp] = c * vkp - s * vkq;
+                        v[kq] = s * vkp + c * vkq;
                     }
                 }
             }
-            moments = new Vector3((float)a[0, 0], (float)a[1, 1], (float)a[2, 2]);
-            var x = new Vector3((float)v[0, 0], (float)v[1, 0], (float)v[2, 0]);
-            var y = new Vector3((float)v[0, 1], (float)v[1, 1], (float)v[2, 1]);
+            moments = new Vector3((float)a[0], (float)a[4], (float)a[8]);
+            var x = new Vector3((float)v[0], (float)v[3], (float)v[6]);
+            var y = new Vector3((float)v[1], (float)v[4], (float)v[7]);
             var z = Vector3.Cross(x, y);
             axes = QuaternionMath.LookRotation(z, y);
         }

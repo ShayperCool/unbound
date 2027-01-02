@@ -326,6 +326,7 @@ namespace UnityEngine.Tests
                 const int WarmupFrames = 360;
                 const int MeasureFrames = 200;
                 const int MaxMeasureWindows = 4;
+                const int MaxRecordedAllocSamples = 12;
 
                 int frameCursor = 0;
                 for (int f = 0; f < WarmupFrames; f++)
@@ -339,6 +340,8 @@ namespace UnityEngine.Tests
                 int gc0 = 0, gc1 = 0, gc2 = 0;
                 int windowUsed = 0;
                 int lastAllocatingFrames = 0;
+                var allocSamples = new (int Frame, long Bytes)[MaxRecordedAllocSamples];
+                int lastAllocSampleCount = 0;
 
                 for (int window = 0; window < MaxMeasureWindows; window++)
                 {
@@ -355,13 +358,20 @@ namespace UnityEngine.Tests
                     long t0 = Stopwatch.GetTimestamp();
 
                     int allocatingFrames = 0;
+                    int sampleCount = 0;
                     for (int f = 0; f < MeasureFrames; f++)
                     {
+                        int simFrame = frameCursor++;
                         long frameBefore = GC.GetAllocatedBytesForCurrentThread();
-                        MoveAgitator(scene, frameCursor++);
+                        MoveAgitator(scene, simFrame);
                         Physics.Simulate(Dt);
-                        if (GC.GetAllocatedBytesForCurrentThread() != frameBefore)
+                        long frameDelta = GC.GetAllocatedBytesForCurrentThread() - frameBefore;
+                        if (frameDelta != 0)
+                        {
                             allocatingFrames++;
+                            if (sampleCount < MaxRecordedAllocSamples)
+                                allocSamples[sampleCount++] = (simFrame, frameDelta);
+                        }
                     }
 
                     elapsedTicks = Stopwatch.GetTimestamp() - t0;
@@ -370,6 +380,7 @@ namespace UnityEngine.Tests
                     gc1 = GC.CollectionCount(1) - gc1Before;
                     gc2 = GC.CollectionCount(2) - gc2Before;
                     lastAllocatingFrames = allocatingFrames;
+                    lastAllocSampleCount = sampleCount;
 
                     if (allocDelta == 0 && gc0 + gc1 + gc2 == 0) break;
                     if (allocatingFrames > 6) break;
@@ -390,17 +401,27 @@ namespace UnityEngine.Tests
                     trigExit += l.TriggerExitCount;
                 }
 
-                m_Output.WriteLine(
+                string sampleSummary = "";
+                if (lastAllocSampleCount > 0)
+                {
+                    var parts = new string[lastAllocSampleCount];
+                    for (int i = 0; i < lastAllocSampleCount; i++)
+                        parts[i] = $"({allocSamples[i].Frame},{allocSamples[i].Bytes})";
+                    sampleSummary = $", samples=[{string.Join(", ", parts)}]";
+                }
+
+                string diag =
                     $"[bodies={bodyCount} ragdolls={ragdolls} contactEvent={subscribeContactEvent} win={windowUsed} allocFrames={lastAllocatingFrames}] " +
                     $"alloc={allocDelta} B ({bytesPerFrame:F2} B/f), time={msPerFrame:F3} ms/f, GC={gc0}/{gc1}/{gc2}, " +
-                    $"Col(E/S/X)={colEnter}/{colStay}/{colExit}, Trig(E/S/X)={trigEnter}/{trigStay}/{trigExit}, ContactHeaders={contactEventHeaders}");
+                    $"Col(E/S/X)={colEnter}/{colStay}/{colExit}, Trig(E/S/X)={trigEnter}/{trigStay}/{trigExit}, ContactHeaders={contactEventHeaders}{sampleSummary}";
+                m_Output.WriteLine(diag);
 
                 Assert.True(colStay > 0, "Expected collision stay callbacks during storm");
                 Assert.True(colEnter > 0 && colExit > 0, "Expected collision enter and exit churn during storm");
                 Assert.True(trigStay > 0, "Expected trigger stay callbacks during storm");
                 Assert.True(trigEnter > 0 && trigExit > 0, "Expected trigger enter and exit churn during storm");
                 if (subscribeContactEvent) Assert.True(contactEventHeaders > 0, "Expected ContactEvent headers");
-                Assert.Equal(0, allocDelta);
+                Assert.True(allocDelta == 0, $"Expected 0 B steady-state allocation, got {allocDelta} B: {diag}");
                 Assert.Equal(0, gc0);
                 Assert.Equal(0, gc1);
                 Assert.Equal(0, gc2);
@@ -1268,6 +1289,232 @@ namespace UnityEngine.Tests
                 SceneManager.SetActiveScene(prevActive);
                 SceneOperations.UnloadIfLoaded(localScene);
             }
+        }
+
+        // ------------------------------------------------------------------ child collider far-from-origin & ApplyMass zero-alloc
+
+        [Fact]
+        public void ChildCollider_FarFromOriginMovingDynamicBody_NeverSpuriouslyRebuildsOrAllocates()
+        {
+            PhysicsWorld.ClearDomainCaches();
+            Physics.reuseCollisionCallbacks = true;
+
+            // Root dynamic body with direct child and grandchild colliders far from world origin.
+            var rootBody = Make("FarRootBody", new Vector3(250f, -400f, -180f));
+            rootBody.transform.localScale = new Vector3(1.25f, 1.0f, 0.8f);
+            var rootRb = rootBody.AddComponent<Rigidbody>();
+            rootRb.sleepThreshold = 0f;
+            rootRb.angularVelocity = new Vector3(1.7f, -2.3f, 1.1f);
+
+            var child = Make("FarChildCollider", Vector3.zero);
+            child.transform.SetParent(rootBody.transform, false);
+            child.transform.localPosition = new Vector3(0.25f, -0.1f, 0.15f);
+            child.transform.localRotation = Quaternion.Euler(15f, -25f, 10f);
+            var childCol = child.AddComponent<BoxCollider>();
+            childCol.size = new Vector3(0.55f, 0.55f, 0.55f);
+
+            var grandChild = Make("FarGrandChildCollider", Vector3.zero);
+            grandChild.transform.SetParent(child.transform, false);
+            grandChild.transform.localPosition = new Vector3(0f, 0.4f, -0.2f);
+            var grandCol = grandChild.AddComponent<SphereCollider>();
+            grandCol.radius = 0.25f;
+
+            // Parented dynamic body under a far, rotated, scaled container.
+            var container = Make("FarContainer", new Vector3(-500f, 300f, 420f));
+            container.transform.rotation = Quaternion.Euler(20f, 45f, -15f);
+            var parentedBody = Make("FarParentedBody", Vector3.zero);
+            parentedBody.transform.SetParent(container.transform, false);
+            var parentedRb = parentedBody.AddComponent<Rigidbody>();
+            parentedRb.sleepThreshold = 0f;
+            parentedRb.angularVelocity = new Vector3(-1.3f, 1.9f, -0.8f);
+
+            var parentedChild = Make("FarParentedChild", Vector3.zero);
+            parentedChild.transform.SetParent(parentedBody.transform, false);
+            parentedChild.transform.localPosition = new Vector3(-0.3f, 0.2f, 0.1f);
+            var parentedChildCol = parentedChild.AddComponent<BoxCollider>();
+            parentedChildCol.size = new Vector3(0.5f, 0.5f, 0.5f);
+
+            // Warm up initial flush & sync.
+            for (int i = 0; i < 10; i++) Physics.Simulate(Dt);
+
+            ulong childShapeBefore = childCol.m_Shape;
+            ulong grandShapeBefore = grandCol.m_Shape;
+            ulong parentedChildShapeBefore = parentedChildCol.m_Shape;
+            Assert.NotEqual(0UL, childShapeBefore);
+            Assert.NotEqual(0UL, grandShapeBefore);
+            Assert.NotEqual(0UL, parentedChildShapeBefore);
+
+            long pushesBefore = PhysicsWorld.s_SyncNativeTransformPushes;
+            long rebuildsBefore = PhysicsWorld.s_ShapeRebuilds;
+            EmptyAllocationContext();
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+
+            for (int f = 0; f < 200; f++)
+                Physics.Simulate(Dt);
+
+            long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            long pushesDelta = PhysicsWorld.s_SyncNativeTransformPushes - pushesBefore;
+            long rebuildsDelta = PhysicsWorld.s_ShapeRebuilds - rebuildsBefore;
+
+            Assert.Equal(0, allocDelta);
+            Assert.Equal(0, pushesDelta);
+            Assert.Equal(0, rebuildsDelta);
+            Assert.Equal(childShapeBefore, childCol.m_Shape);
+            Assert.Equal(grandShapeBefore, grandCol.m_Shape);
+            Assert.Equal(parentedChildShapeBefore, parentedChildCol.m_Shape);
+
+            // Verify body actually fell far from its starting coordinates during the measured window.
+            Assert.True(rootBody.transform.position.y < -450f, $"Expected far body to keep falling, got y={rootBody.transform.position.y}");
+
+            // Control: explicitly moving child.localPosition MUST still sync and move the PhysX shape.
+            rootRb.isKinematic = true;
+            rootRb.position = new Vector3(1000f, -1000f, 1000f);
+            rootRb.rotation = Quaternion.identity;
+            rootBody.transform.position = new Vector3(1000f, -1000f, 1000f);
+            rootBody.transform.rotation = Quaternion.identity;
+            rootBody.transform.localScale = Vector3.one;
+            child.transform.localPosition = Vector3.zero;
+            child.transform.localRotation = Quaternion.identity;
+            Physics.SyncTransforms();
+
+            Assert.True(Physics.CheckSphere(new Vector3(1000f, -1000f, 1000f), 0.15f));
+            Assert.False(Physics.CheckSphere(new Vector3(1005f, -1000f, 1000f), 0.15f));
+
+            child.transform.localPosition = new Vector3(5f, 0f, 0f);
+            Physics.SyncTransforms();
+
+            Assert.False(Physics.CheckSphere(new Vector3(1000f, -1000f, 1000f), 0.15f));
+            Assert.True(Physics.CheckSphere(new Vector3(1005f, -1000f, 1000f), 0.15f));
+        }
+
+        [Fact]
+        public void ParentedStaticCollider_FarFromOriginMovingParent_NeverSpuriouslyRebuildsOrAllocates()
+        {
+            PhysicsWorld.ClearDomainCaches();
+
+            // Parented static collider far from world origin where Transform.position and
+            // localToWorldMatrix.m03..m23 can differ by 1 ULP in float32.
+            var parent = Make("FarStaticParent", new Vector3(1000f, 1000f, 1000f));
+            parent.transform.rotation = Quaternion.Euler(20f, 45f, -15f);
+
+            var child = Make("FarStaticChild", Vector3.zero);
+            child.transform.SetParent(parent.transform, false);
+            child.transform.localPosition = new Vector3(300.1f, -200.3f, 150.7f);
+            var childCol = child.AddComponent<BoxCollider>();
+            childCol.size = Vector3.one;
+
+            Physics.Simulate(Dt);
+
+            Assert.NotEqual(0UL, childCol.m_Shape);
+            Assert.Equal(0f, childCol.m_ShapeMatrix.m03);
+            Assert.Equal(0f, childCol.m_ShapeMatrix.m13);
+            Assert.Equal(0f, childCol.m_ShapeMatrix.m23);
+            Assert.True(PhysicsWorld.SameShapeMatrix(PhysicsWorld.ToBodyMatrix(child.transform, child.transform), childCol.m_ShapeMatrix));
+
+            long rebuildsBefore = PhysicsWorld.s_ShapeRebuilds;
+            EmptyAllocationContext();
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+
+            for (int f = 0; f < 32; f++)
+            {
+                parent.transform.position = new Vector3(1000f + f * 3.5f, 1000f - f * 1.25f, 1000f + f * 2.75f);
+                Physics.Simulate(Dt);
+            }
+
+            long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            long rebuildsDelta = PhysicsWorld.s_ShapeRebuilds - rebuildsBefore;
+
+            Assert.Equal(0, allocDelta);
+            Assert.Equal(0, rebuildsDelta);
+
+            Vector3 movedCenter = child.transform.position;
+            Assert.True(Physics.CheckSphere(movedCenter, 0.25f));
+            Assert.False(Physics.CheckSphere(movedCenter + new Vector3(4f, 0f, 0f), 0.25f));
+
+            // Control: changing child scale MUST trigger a shape rebuild.
+            child.transform.localScale = new Vector3(2f, 1f, 1f);
+            Physics.SyncTransforms();
+            Assert.True(PhysicsWorld.s_ShapeRebuilds > rebuildsBefore, "Expected scale change to rebuild static collider shape");
+        }
+
+        [Fact]
+        public void ApplyMass_ImplicitCompoundInertiaTensor_AllocatesStrictlyZeroBytesAndDiagonalizesAccurately()
+        {
+            var root = Make("AsymmetricBody", Vector3.zero);
+            var rb = root.AddComponent<Rigidbody>();
+            rb.mass = 4f;
+            rb.useGravity = false;
+
+            // Two off-axis child colliders produce a non-diagonal 3x3 inertia tensor so Jacobi sweeps execute.
+            var c1 = Make("OffsetBoxA", Vector3.zero);
+            c1.transform.SetParent(root.transform, false);
+            c1.transform.localPosition = new Vector3(0.6f, 0.3f, -0.2f);
+            c1.transform.localRotation = Quaternion.Euler(25f, 40f, -15f);
+            c1.AddComponent<BoxCollider>().size = new Vector3(1.2f, 0.4f, 0.6f);
+
+            var c2 = Make("OffsetBoxB", Vector3.zero);
+            c2.transform.SetParent(root.transform, false);
+            c2.transform.localPosition = new Vector3(-0.4f, -0.5f, 0.7f);
+            c2.AddComponent<BoxCollider>().size = new Vector3(0.5f, 0.9f, 0.4f);
+
+            Physics.Simulate(Dt);
+            rb.ApplyMass();
+
+            Vector3 moments = rb.inertiaTensor;
+            Quaternion axes = rb.inertiaTensorRotation;
+            Assert.True(moments.x > 0f && moments.y > 0f && moments.z > 0f);
+            Assert.InRange(Mathf.Sqrt(axes.x * axes.x + axes.y * axes.y + axes.z * axes.z + axes.w * axes.w), 0.999f, 1.001f);
+            // Non-diagonal compound shape should produce non-trivial principal axes rotation.
+            Assert.True(Quaternion.Angle(Quaternion.identity, axes) > 5f, "Expected off-axis compound tensor to rotate principal axes");
+
+            // Verify R * diag(moments) * R^T reconstructs the symmetric applied inertia tensor.
+            Vector3 ax = axes * Vector3.right;
+            Vector3 ay = axes * Vector3.up;
+            Vector3 az = axes * Vector3.forward;
+            var appliedField = typeof(Rigidbody).GetField("m_AppliedInertia", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(appliedField);
+            var applied = (Unbound.Box3D.B3.Matrix3)appliedField.GetValue(rb);
+            Vector3 reconX = ax * (moments.x * ax.x) + ay * (moments.y * ay.x) + az * (moments.z * az.x);
+            Vector3 reconY = ax * (moments.x * ax.y) + ay * (moments.y * ay.y) + az * (moments.z * az.y);
+            Vector3 reconZ = ax * (moments.x * ax.z) + ay * (moments.y * ay.z) + az * (moments.z * az.z);
+            Assert.True((reconX - applied.X).magnitude < 1e-3f, $"X mismatch: {reconX} vs {applied.X}");
+            Assert.True((reconY - applied.Y).magnitude < 1e-3f, $"Y mismatch: {reconY} vs {applied.Y}");
+            Assert.True((reconZ - applied.Z).magnitude < 1e-3f, $"Z mismatch: {reconZ} vs {applied.Z}");
+
+            // Control: repeated ApplyMass calls must allocate 0 B and produce identical tensor/axes.
+            EmptyAllocationContext();
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 64; i++)
+                rb.ApplyMass();
+            long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+
+            Assert.Equal(0, allocDelta);
+            Assert.Equal(moments, rb.inertiaTensor);
+            Assert.Equal(axes, rb.inertiaTensorRotation);
+        }
+
+        [Fact]
+        public void CollisionGetContactsList_GrowsWithDoublingHeadroom()
+        {
+            var collision = new Collision();
+            collision.EnsureContactCapacity(8);
+            collision.m_ContactCount = 5;
+            var list = new List<ContactPoint>(4);
+            Assert.Equal(5, collision.GetContacts(list));
+            Assert.Equal(5, list.Count);
+            Assert.True(list.Capacity >= 8, $"Expected doubling headroom >= 8, got {list.Capacity}");
+
+            // Growing from 5 to 6..8 contacts should reuse the headroom with 0 B allocated.
+            collision.m_ContactCount = 6;
+            EmptyAllocationContext();
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            int n6 = collision.GetContacts(list);
+            collision.m_ContactCount = 8;
+            int n8 = collision.GetContacts(list);
+            long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            Assert.Equal(6, n6);
+            Assert.Equal(8, n8);
+            Assert.Equal(0, allocDelta);
         }
     }
 }

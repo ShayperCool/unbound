@@ -179,6 +179,7 @@ namespace Unbound.Runtime
         internal static long s_SyncSkippedRuns;
         internal static long s_SyncPropagateAllCalls;
         internal static long s_SyncNativeTransformPushes;
+        internal static long s_ShapeRebuilds;
         internal static long WheelTopologyVersion => s_WheelTopologyVersion;
         internal static void NotifyContactTopologyChanged() => s_ContactTopologyVersion++;
         internal static void NotifyWheelTopologyChanged() => s_WheelTopologyVersion++;
@@ -650,6 +651,59 @@ namespace Unbound.Runtime
         /// <summary>Maps points of a collider's transform space into the frame of the body at the given pose.</summary>
         internal static Matrix4x4 ToBodyMatrix(Transform collider, Vector3 bodyPosition, Quaternion bodyRotation) =>
             PoseMatrix(bodyPosition, bodyRotation).inverseDoublePrecision * collider.localToWorldMatrix;
+
+        static bool TryBodyLinearFrame(Transform bodyTransform, out Matrix4x4 frame)
+        {
+            var bodyWorld = bodyTransform.LocalToWorldFast;
+            if (float.IsFinite(bodyWorld.m03) && float.IsFinite(bodyWorld.m13) && float.IsFinite(bodyWorld.m23))
+            {
+                bodyWorld.m03 = 0f;
+                bodyWorld.m13 = 0f;
+                bodyWorld.m23 = 0f;
+                frame = PoseMatrix(Vector3.zero, bodyTransform.rotation).inverseDoublePrecision * bodyWorld;
+                return true;
+            }
+            frame = default;
+            return false;
+        }
+
+        /// <summary>Maps points of a collider's transform space into the unscaled frame of
+        /// <paramref name="bodyTransform"/> from the local hierarchy chain so large world positions
+        /// never introduce float32 cancellation drift into <c>m_ShapeMatrix</c>.</summary>
+        internal static Matrix4x4 ToBodyMatrix(Transform collider, Transform bodyTransform)
+        {
+            if (ReferenceEquals(collider, bodyTransform))
+            {
+                if (bodyTransform.m_Parent == null)
+                    return Matrix4x4.Scale(bodyTransform.m_LocalScale);
+                if (TryBodyLinearFrame(bodyTransform, out var selfFrame))
+                    return selfFrame;
+                return ToBodyMatrix(collider, bodyTransform.position, bodyTransform.rotation);
+            }
+
+            bool measured = Compat.TransformLocalPoseMatrixMeasured;
+            var relative = Matrix4x4.identity;
+            bool isDescendant = false;
+            for (var cur = collider; cur != null; cur = cur.m_Parent)
+            {
+                if (ReferenceEquals(cur, bodyTransform))
+                {
+                    isDescendant = true;
+                    break;
+                }
+                var local = Matrix4x4.TRS(cur.GetLocalPosition(), cur.m_LocalRotation, cur.m_LocalScale, measured);
+                relative = local * relative;
+            }
+            if (!isDescendant)
+                return ToBodyMatrix(collider, bodyTransform.position, bodyTransform.rotation);
+
+            if (bodyTransform.m_Parent == null)
+                return Matrix4x4.Scale(bodyTransform.m_LocalScale) * relative;
+
+            if (TryBodyLinearFrame(bodyTransform, out var bodyFrame))
+                return bodyFrame * relative;
+            return ToBodyMatrix(collider, bodyTransform.position, bodyTransform.rotation);
+        }
 
         internal static bool SameShapeMatrix(in Matrix4x4 a, in Matrix4x4 b)
         {
@@ -1277,6 +1331,9 @@ namespace Unbound.Runtime
             ulong body;
             Vector3 framePosition;
             Quaternion frameRotation;
+            Vector3 baseFramePosition = Vector3.zero;
+            Quaternion baseFrameRotation = Quaternion.identity;
+            Transform bodyTransform = null;
             if (rb != null || art != null)
             {
                 if (c.m_StaticBody != 0)
@@ -1291,7 +1348,7 @@ namespace Unbound.Runtime
                     if (previousStaticBody != 0) B3.ua3_body_destroy(previousStaticBody);
                     return;
                 }
-                var bodyTransform = rb != null ? rb.m_GameObject.m_Transform : art.m_GameObject.m_Transform;
+                bodyTransform = rb != null ? rb.m_GameObject.m_Transform : art.m_GameObject.m_Transform;
                 framePosition = bodyTransform.position;
                 frameRotation = bodyTransform.rotation;
             }
@@ -1306,6 +1363,8 @@ namespace Unbound.Runtime
                     world = c.m_AddedMatrix;
                     c.m_TransformVersion = c.m_AddedVersion;
                 }
+                baseFramePosition = framePosition;
+                baseFrameRotation = frameRotation;
                 c.StaticFrame(ref framePosition, ref frameRotation);
                 if (c.m_StaticBody == 0)
                 {
@@ -1326,12 +1385,49 @@ namespace Unbound.Runtime
                 body = c.m_StaticBody;
             }
 
-            var matrix = keepPose ? c.m_ShapeMatrix : PoseMatrix(framePosition, frameRotation).inverseDoublePrecision * world;
+            bool staticPosUnchanged = bodyTransform == null
+                && framePosition.x == baseFramePosition.x
+                && framePosition.y == baseFramePosition.y
+                && framePosition.z == baseFramePosition.z
+                && float.IsFinite(framePosition.x) && float.IsFinite(framePosition.y) && float.IsFinite(framePosition.z);
+            bool staticRotUnchanged = staticPosUnchanged
+                && frameRotation.x == baseFrameRotation.x
+                && frameRotation.y == baseFrameRotation.y
+                && frameRotation.z == baseFrameRotation.z
+                && frameRotation.w == baseFrameRotation.w;
+
+            Matrix4x4 matrix;
+            if (keepPose)
+            {
+                matrix = c.m_ShapeMatrix;
+            }
+            else if (bodyTransform != null)
+            {
+                matrix = ToBodyMatrix(transform, bodyTransform);
+            }
+            else if (!addedPose && staticRotUnchanged)
+            {
+                matrix = ToBodyMatrix(transform, transform);
+            }
+            else if (staticPosUnchanged
+                && float.IsFinite(world.m03) && float.IsFinite(world.m13) && float.IsFinite(world.m23))
+            {
+                var linear = world;
+                linear.m03 = 0f;
+                linear.m13 = 0f;
+                linear.m23 = 0f;
+                matrix = PoseMatrix(Vector3.zero, frameRotation).inverseDoublePrecision * linear;
+            }
+            else
+            {
+                matrix = PoseMatrix(framePosition, frameRotation).inverseDoublePrecision * world;
+            }
             c.m_ShapeMatrix = matrix;
             if (!keepPose)
                 c.m_ShapeRotation = Quaternion.Inverse(frameRotation) * (rb == null && art == null && addedPose ? c.m_AddedRotation : transform.rotation);
             var shapeDef = ShapeDefOf(c, rb, art);
             shapeDef.ExistingShape = Compat.ColliderLifetimeMeasured ? previousShape : 0;
+            s_ShapeRebuilds++;
             try
             {
                 c.m_Shape = c.CreateShape(body, shapeDef, matrix, rb);
@@ -1751,8 +1847,8 @@ namespace Unbound.Runtime
                 }
                 if (art != null)
                 {
-                    var frame = art.transform;
-                    if (art.m_Link != 0 && !SameShapeMatrix(ToBodyMatrix(t, frame.position, frame.rotation), c.m_ShapeMatrix))
+                    var frame = art.m_GameObject.m_Transform;
+                    if (art.m_Link != 0 && !SameShapeMatrix(ToBodyMatrix(t, frame), c.m_ShapeMatrix))
                     {
                         FlushSoaSyncBatch(batchCount);
                         batchCount = 0;
@@ -1788,9 +1884,7 @@ namespace Unbound.Runtime
                             continue;
                         }
                     }
-                    var position = t.position;
-                    var rotation = t.rotation;
-                    if (!SameShapeMatrix(ToBodyMatrix(t, position, rotation), c.m_ShapeMatrix))
+                    if (!SameShapeMatrix(ToBodyMatrix(t, t), c.m_ShapeMatrix))
                     {
                         FlushSoaSyncBatch(batchCount);
                         batchCount = 0;
@@ -1804,7 +1898,7 @@ namespace Unbound.Runtime
                     if (h != null)
                         EnqueueSoaSync(ref batchCount, c.m_StaticBody, h, t.m_Slot, flags: 1);
                     else
-                        B3.ua3_body_set_transform(c.m_StaticBody, position, rotation);
+                        B3.ua3_body_set_transform(c.m_StaticBody, t.position, t.rotation);
                 }
                 else if (rb.m_Body != 0)
                 {
@@ -1812,7 +1906,7 @@ namespace Unbound.Runtime
                     if (ReferenceEquals(t, bodyTransform) && t.m_Parent == null && h != null
                         && SameScaleShapeMatrix(c.m_ShapeMatrix, h->LocalScale[t.m_Slot]))
                         continue;
-                    if (!SameShapeMatrix(ToBodyMatrix(t, bodyTransform.position, bodyTransform.rotation), c.m_ShapeMatrix))
+                    if (!SameShapeMatrix(ToBodyMatrix(t, bodyTransform), c.m_ShapeMatrix))
                     {
                         FlushSoaSyncBatch(batchCount);
                         batchCount = 0;
@@ -2012,8 +2106,11 @@ namespace Unbound.Runtime
         static List<int> CheckoutPairSnapshot()
         {
             s_Space.ActivePairSnapshots++;
-            var list = s_PairSnapshotPool.Count > 0 ? s_PairSnapshotPool.Pop() : new List<int>(s_PairOrder.Count);
+            int targetCapacity = Math.Max(s_PairOrder.Count, s_Space.PairSlots.Length);
+            var list = s_PairSnapshotPool.Count > 0 ? s_PairSnapshotPool.Pop() : new List<int>(targetCapacity);
             list.Clear();
+            if (list.Capacity < targetCapacity)
+                list.EnsureCapacity(targetCapacity);
             list.AddRange(s_PairOrder);
             return list;
         }
@@ -2053,6 +2150,10 @@ namespace Unbound.Runtime
                 {
                     int newLength = space.PairSlots.Length == 0 ? 64 : space.PairSlots.Length * 2;
                     Array.Resize(ref space.PairSlots, newLength);
+                    space.FreePairSlots.EnsureCapacity(newLength);
+                    space.RetiredPairSlots.EnsureCapacity(newLength);
+                    space.PairOrder.EnsureCapacity(newLength);
+                    space.Pairs.EnsureCapacity(newLength);
                 }
             }
             ref var pair = ref space.PairSlots[idx];
