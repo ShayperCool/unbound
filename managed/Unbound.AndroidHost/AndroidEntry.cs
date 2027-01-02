@@ -162,6 +162,30 @@ public static unsafe class AndroidEntry
     static bool s_SceneLoadedHooked;
     internal static bool s_PendingPostFirstFrameCleanup;
     internal static bool s_PendingPostSceneLoadCleanup;
+    internal static bool s_PendingAdditiveSceneLoadCleanup;
+
+    // Periodic low-overhead mobile maintenance state (zero per-frame allocations).
+    internal const int PeriodicMaintenanceFrameInterval = 600;
+    internal const double PeriodicMaintenanceMinSeconds = 10.0;
+    internal const double PeriodicFullPurgeCooldownSeconds = 20.0;
+    internal const double AdditivePurgeCooldownSeconds = 5.0;
+    internal const long PeriodicRssGrowthTriggerBytes = 32L * 1024 * 1024;
+    internal const long PeriodicManagedGrowthTriggerBytes = 32L * 1024 * 1024;
+
+    internal static int s_FramesSinceMaintenance;
+    internal static long s_LastMaintenanceTicks = long.MinValue;
+    internal static long s_LastPurgeTicks = long.MinValue;
+    internal static long s_LastPurgeRssBytes;
+    internal static long s_LastPurgeManagedBytes;
+    internal static Action<string>? OnMaintenanceLogForTest;
+
+    internal enum PeriodicMaintenanceOutcome
+    {
+        Skipped = 0,
+        HousekeepingOnly = 1,
+        NativePurgeOnly = 2,
+        FullGcAndNativePurge = 3,
+    }
     static readonly object s_LazyBclLock = new();
     static AndroidBootConfig? s_PreparedConfig;
     static int s_PreparedAssemblyCount;
@@ -951,6 +975,7 @@ public static unsafe class AndroidEntry
                 // to the first frame.
                 s_PendingPostFirstFrameCleanup = true;
             }
+            ResetPeriodicMaintenanceState(System.Diagnostics.Stopwatch.GetTimestamp());
 
             s_Initialized = true;
             LogInfo($"Unbound.AndroidHost: boot stages {s_PrepareTimingSummary} gpuJni={msGpuJni}ms pipelines={msPipelines - msGpuJni}ms playerLoopBoot={msBoot - msPipelines}ms startTotal={msBoot}ms");
@@ -1022,6 +1047,7 @@ public static unsafe class AndroidEntry
             }
 
             RunPendingPostLoadCleanup();
+            MaybeRunPeriodicMaintenance();
 
             SyncTargetFrameRate(Application.targetFrameRate);
             return PlayerLoopDriver.QuitRequested ? 1 : 0;
@@ -1303,22 +1329,231 @@ public static unsafe class AndroidEntry
         }
     }
 
+    static void LogMaintenanceInfo(string msg)
+    {
+        OnMaintenanceLogForTest?.Invoke(msg);
+        if (!s_Initialized)
+            return;
+        try
+        {
+            LogInfo(msg);
+        }
+        catch
+        {
+            // Ignore when running outside the Android native host binary.
+        }
+    }
+
+    internal static void ResetPeriodicMaintenanceState(long nowTicks)
+    {
+        s_FramesSinceMaintenance = 0;
+        s_LastMaintenanceTicks = nowTicks;
+        s_LastPurgeTicks = long.MinValue;
+        s_LastPurgeRssBytes = 0;
+        s_LastPurgeManagedBytes = 0;
+    }
+
+    static bool HasElapsedSeconds(long lastTicks, long nowTicks, double minSeconds)
+    {
+        if (lastTicks == long.MinValue)
+            return true;
+        long delta = nowTicks - lastTicks;
+        if (delta <= 0)
+            return false;
+        return (double)delta / System.Diagnostics.Stopwatch.Frequency >= minSeconds;
+    }
+
     internal static bool RunPendingPostLoadCleanup()
     {
-        if (!s_PendingPostFirstFrameCleanup && !s_PendingPostSceneLoadCleanup)
+        if (!s_PendingPostFirstFrameCleanup
+            && !s_PendingPostSceneLoadCleanup
+            && !s_PendingAdditiveSceneLoadCleanup)
+        {
             return false;
+        }
+        bool isPostBoot = s_PendingPostFirstFrameCleanup;
+        bool isSingleScene = s_PendingPostSceneLoadCleanup;
+        bool isAdditive = s_PendingAdditiveSceneLoadCleanup;
         s_PendingPostFirstFrameCleanup = false;
         s_PendingPostSceneLoadCleanup = false;
+        s_PendingAdditiveSceneLoadCleanup = false;
         if (PlayerLoopDriver.QuitRequested)
             return false;
-        return StandaloneHostRuntime.RunPostLoadCleanup(trimNativeCaches: true, mobileThresholds: true);
+
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (isPostBoot || isSingleScene)
+        {
+            Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
+            long rssBefore = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
+            long managedBefore = GC.GetTotalMemory(false);
+            bool cleaned = StandaloneHostRuntime.RunPostLoadCleanup(
+                trimNativeCaches: true,
+                mobileThresholds: true,
+                isPostBoot: isPostBoot);
+            if (cleaned)
+            {
+                long rssAfter = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
+                long gpuAfter = Unbound.Runtime.Profiling.ProfilerCore.SampleTrackedGpuBytes();
+                long managedAfter = GC.GetTotalMemory(false);
+                s_LastPurgeTicks = nowTicks;
+                s_LastPurgeRssBytes = rssAfter;
+                s_LastPurgeManagedBytes = managedAfter;
+                string kind = isPostBoot ? "post-boot" : "post-load";
+                LogMaintenanceInfo(
+                    $"Unbound.AndroidHost: {kind} memory cleanup rss={rssBefore >> 20}->{rssAfter >> 20}MB gpu={gpuAfter >> 20}MB managed={managedBefore >> 20}->{managedAfter >> 20}MB");
+            }
+            return cleaned;
+        }
+
+        if (isAdditive)
+        {
+            Resources.RunLightweightCacheHousekeeping();
+            if (Resources.IsMobileUnloadUnderMemoryPressure())
+            {
+                Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
+                long rssBefore = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
+                long managedBefore = GC.GetTotalMemory(false);
+                bool cleaned = StandaloneHostRuntime.RunPostLoadCleanup(
+                    trimNativeCaches: true,
+                    mobileThresholds: true,
+                    isPostBoot: false);
+                if (cleaned)
+                {
+                    long rssAfter = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
+                    long gpuAfter = Unbound.Runtime.Profiling.ProfilerCore.SampleTrackedGpuBytes();
+                    long managedAfter = GC.GetTotalMemory(false);
+                    s_LastPurgeTicks = nowTicks;
+                    s_LastPurgeRssBytes = rssAfter;
+                    s_LastPurgeManagedBytes = managedAfter;
+                    LogMaintenanceInfo(
+                        $"Unbound.AndroidHost: additive-load memory cleanup rss={rssBefore >> 20}->{rssAfter >> 20}MB gpu={gpuAfter >> 20}MB managed={managedBefore >> 20}->{managedAfter >> 20}MB");
+                }
+                return cleaned;
+            }
+
+            if (HasElapsedSeconds(s_LastPurgeTicks, nowTicks, AdditivePurgeCooldownSeconds))
+            {
+                Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
+                long rssBefore = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
+                long managedBefore = GC.GetTotalMemory(false);
+                BundleFiles.TrimNativeCaches(force: true);
+                Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
+                long rssAfter = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
+                long gpuAfter = Unbound.Runtime.Profiling.ProfilerCore.SampleTrackedGpuBytes();
+                long managedAfter = GC.GetTotalMemory(false);
+                s_LastPurgeTicks = nowTicks;
+                s_LastPurgeRssBytes = rssAfter;
+                s_LastPurgeManagedBytes = managedAfter;
+                LogMaintenanceInfo(
+                    $"Unbound.AndroidHost: additive-load native trim rss={rssBefore >> 20}->{rssAfter >> 20}MB gpu={gpuAfter >> 20}MB managed={managedBefore >> 20}->{managedAfter >> 20}MB");
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Zero-allocation per-frame gate for periodic mobile memory maintenance.
+    /// Runs at most once every <see cref="PeriodicMaintenanceFrameInterval"/> frames AND at least
+    /// <see cref="PeriodicMaintenanceMinSeconds"/> seconds of wall time.</summary>
+    static void MaybeRunPeriodicMaintenance()
+    {
+        if (++s_FramesSinceMaintenance < PeriodicMaintenanceFrameInterval)
+            return;
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (!HasElapsedSeconds(s_LastMaintenanceTicks, nowTicks, PeriodicMaintenanceMinSeconds))
+            return;
+        s_FramesSinceMaintenance = 0;
+        s_LastMaintenanceTicks = nowTicks;
+        RunPeriodicMobileMaintenance(nowTicks);
+    }
+
+    internal static PeriodicMaintenanceOutcome RunPeriodicMobileMaintenance(long nowTicks)
+    {
+        if (PlayerLoopDriver.QuitRequested)
+            return PeriodicMaintenanceOutcome.Skipped;
+
+        Resources.RunLightweightCacheHousekeeping(objectRegistryMinRegistrations: 2048);
+
+        if (!HasElapsedSeconds(s_LastPurgeTicks, nowTicks, PeriodicFullPurgeCooldownSeconds))
+        {
+            StandaloneHostRuntime.TryEvictNativeFontCache();
+            return PeriodicMaintenanceOutcome.HousekeepingOnly;
+        }
+
+        Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
+        long rssBefore = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
+        long gpuBefore = Unbound.Runtime.Profiling.ProfilerCore.SampleTrackedGpuBytes();
+        long managedBefore = GC.GetTotalMemory(false);
+        var gcInfo = GC.GetGCMemoryInfo();
+        long totalDeviceMemoryBytes = ProjectInfo.IsAndroidPlayer && MachineIdentity.AndroidSystemMemoryMb > 0
+            ? (long)MachineIdentity.AndroidSystemMemoryMb * 1024L * 1024L
+            : 0L;
+
+        bool underPressure = Resources.MobileUnloadPressureOverride != null
+            ? Resources.MobileUnloadPressureOverride()
+            : Resources.IsMobileUnloadUnderMemoryPressure(
+                managedBefore,
+                Math.Max(gcInfo.HeapSizeBytes, gcInfo.TotalCommittedBytes),
+                gcInfo.TotalAvailableMemoryBytes,
+                rssBefore,
+                totalDeviceMemoryBytes,
+                gpuBefore);
+
+        long prevRss = s_LastPurgeRssBytes;
+        long prevManaged = s_LastPurgeManagedBytes;
+        if (prevRss <= 0) s_LastPurgeRssBytes = rssBefore;
+        if (prevManaged <= 0) s_LastPurgeManagedBytes = managedBefore;
+
+        bool rssGrew = prevRss > 0 && (rssBefore - prevRss) >= PeriodicRssGrowthTriggerBytes;
+        bool managedGrew = prevManaged > 0 && (managedBefore - prevManaged) >= PeriodicManagedGrowthTriggerBytes;
+
+        if (!underPressure && !rssGrew && !managedGrew)
+        {
+            StandaloneHostRuntime.TryEvictNativeFontCache();
+            return PeriodicMaintenanceOutcome.HousekeepingOnly;
+        }
+
+        bool ranGc = false;
+        if (underPressure || managedGrew)
+        {
+            StandaloneHostRuntime.CompactManagedHeap();
+            System.Threading.Volatile.Write(ref Resources.s_MobileSingleUnloadSinceGc, 0);
+            StandaloneHostRuntime.DrainFinalizedGpuLeasesIfReady();
+            ranGc = true;
+        }
+        else if (Native.IsReady)
+        {
+            GpuHandleLease.DrainPendingReleases(flushStream: true);
+        }
+
+        BundleFiles.TrimNativeCaches(force: true);
+        Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
+        long rssAfter = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
+        long gpuAfter = Unbound.Runtime.Profiling.ProfilerCore.SampleTrackedGpuBytes();
+        long managedAfter = GC.GetTotalMemory(false);
+        s_LastPurgeTicks = nowTicks;
+        s_LastPurgeRssBytes = rssAfter;
+        s_LastPurgeManagedBytes = managedAfter;
+
+        long rssDeltaMb = prevRss > 0 ? (rssBefore - prevRss) >> 20 : 0;
+        long managedDeltaMb = prevManaged > 0 ? (managedBefore - prevManaged) >> 20 : 0;
+        LogMaintenanceInfo(
+            $"Unbound.AndroidHost: periodic memory purge (pressure={underPressure}, rssDelta={rssDeltaMb}MB, managedDelta={managedDeltaMb}MB, gc={ranGc}) rss={rssBefore >> 20}->{rssAfter >> 20}MB gpu={gpuAfter >> 20}MB managed={managedBefore >> 20}->{managedAfter >> 20}MB");
+
+        return ranGc
+            ? PeriodicMaintenanceOutcome.FullGcAndNativePurge
+            : PeriodicMaintenanceOutcome.NativePurgeOnly;
     }
 
     static void OnSceneLoaded(
         UnityEngine.SceneManagement.Scene scene,
         UnityEngine.SceneManagement.LoadSceneMode mode)
     {
-        s_PendingPostSceneLoadCleanup = true;
+        if (mode == UnityEngine.SceneManagement.LoadSceneMode.Additive)
+            s_PendingAdditiveSceneLoadCleanup = true;
+        else
+            s_PendingPostSceneLoadCleanup = true;
     }
 
     [UnmanagedCallersOnly]
@@ -1332,6 +1567,8 @@ public static unsafe class AndroidEntry
         }
         s_PendingPostFirstFrameCleanup = false;
         s_PendingPostSceneLoadCleanup = false;
+        s_PendingAdditiveSceneLoadCleanup = false;
+        ResetPeriodicMaintenanceState(long.MinValue);
         GameDomain.ConfigureAndroidGameAssemblyLoader(null);
         Application.TargetFrameRateChanged = null;
         Application.InternetReachabilityProvider = null;

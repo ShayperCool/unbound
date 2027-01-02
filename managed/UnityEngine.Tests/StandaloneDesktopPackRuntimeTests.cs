@@ -351,7 +351,15 @@ namespace UnityEngine.Tests
                     Assert.False(Unbound.AndroidHost.AndroidEntry.s_PendingPostSceneLoadCleanup);
                     Assert.Equal(0, nativeTrimCalls);
 
+                    // Low-pressure pending post-first-frame cleanup ALWAYS trims cold-boot native
+                    // decode caches and purges Scudo pages even below RSS pressure thresholds.
+                    Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup = true;
+                    Assert.True(Unbound.AndroidHost.AndroidEntry.RunPendingPostLoadCleanup());
+                    Assert.False(Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup);
+                    Assert.Equal(1, nativeTrimCalls);
+
                     // Pressured pending post-first-frame cleanup compacts and trims native caches.
+                    nativeTrimCalls = 0;
                     Resources.MobileUnloadPressureOverride = () => true;
                     Unbound.AndroidHost.AndroidEntry.s_PendingPostFirstFrameCleanup = true;
                     Assert.True(Unbound.AndroidHost.AndroidEntry.RunPendingPostLoadCleanup());

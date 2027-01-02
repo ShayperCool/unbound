@@ -517,15 +517,28 @@ internal static class StandaloneHostRuntime
     /// leases) right after initial scene boot before steady-state gameplay begins.</summary>
     internal static void CompletePostBootCleanup(bool trimNativeCaches)
     {
-        Lifecycle.CompactRemoved();
-        Transform.CompactPendingDirty();
-        RenderTexture.ReleaseIdleTemporaries();
-        GfxStream.TrimOversizedBuffer();
-        if (trimNativeCaches)
-            BundleFiles.TrimNativeCaches(force: true);
+        Resources.RunLightweightCacheHousekeeping(objectRegistryMinRegistrations: 0);
         CompactManagedHeap();
         DrainFinalizedGpuLeasesIfReady();
+        if (trimNativeCaches)
+            BundleFiles.TrimNativeCaches(force: true);
         Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
+    }
+
+    /// <summary>Evicts least-recently-used file-backed native font faces to the mobile byte budget
+    /// without running a full cache wipe. Safe no-op when the native host is inactive.</summary>
+    internal static void TryEvictNativeFontCache()
+    {
+        if (!Native.IsReady)
+            return;
+        try
+        {
+            Native.Call("font-evict-lru", "{}");
+        }
+        catch
+        {
+            // Non-mobile hosts do not register the mobile font-evict-lru RPC.
+        }
     }
 
     /// <summary>Reclaims transient allocations after Frame 1 or a scene load completes.
@@ -534,32 +547,39 @@ internal static class StandaloneHostRuntime
     /// fragmentation, committed slack, or buffer growth exceeds thresholds.
     /// On mobile (<paramref name="mobileThresholds"/> = <c>true</c>), always runs lightweight
     /// non-blocking housekeeping (removed lifecycle/dirty transform compaction, idle temporary RT
-    /// release, oversized GfxStream buffer trim, non-blocking GPU lease drain), while reserving
-    /// native decode-cache trims and blocking LOH-compacting Gen2 GC for genuine memory pressure
-    /// (<see cref="Resources.IsMobileUnloadUnderMemoryPressure()"/>) and skipping redundant
-    /// cleanup when <see cref="Resources.UnloadUnusedAssetsNow"/> already ran a full sweep on the
-    /// current frame.</summary>
-    internal static bool RunPostLoadCleanup(bool trimNativeCaches, bool mobileThresholds = false)
+    /// release, destroyed camera/text/texture cache pruning, oversized GfxStream buffer trim,
+    /// non-blocking GPU lease drain). On Frame 1 post-boot (<paramref name="isPostBoot"/> = <c>true</c>),
+    /// always trims transient cold-boot native decode caches and purges allocator pages even below
+    /// RSS pressure thresholds so single-scene games do not retain cold-boot Scudo/decode caches
+    /// indefinitely. Blocking LOH-compacting Gen2 GC remains reserved for genuine memory pressure
+    /// (<see cref="Resources.IsMobileUnloadUnderMemoryPressure()"/>), skipping redundant cleanup
+    /// when <see cref="Resources.UnloadUnusedAssetsNow"/> already ran a full sweep on the current
+    /// frame.</summary>
+    internal static bool RunPostLoadCleanup(
+        bool trimNativeCaches,
+        bool mobileThresholds = false,
+        bool isPostBoot = false)
     {
         if (mobileThresholds)
         {
-            Lifecycle.CompactRemoved();
-            Transform.CompactPendingDirty();
-            RenderTexture.ReleaseIdleTemporaries();
-            GfxStream.TrimOversizedBuffer();
+            Resources.RunLightweightCacheHousekeeping();
             if (Resources.DidFullUnloadOnCurrentFrame())
                 return false;
             if (!Resources.IsMobileUnloadUnderMemoryPressure())
             {
-                if (Native.IsReady)
-                    GpuHandleLease.DrainPendingReleases(flushStream: false);
+                if (isPostBoot && trimNativeCaches)
+                {
+                    BundleFiles.TrimNativeCaches(force: true);
+                    Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
+                    return true;
+                }
                 return false;
             }
-            if (trimNativeCaches)
-                BundleFiles.TrimNativeCaches(force: true);
             CompactManagedHeap();
             System.Threading.Volatile.Write(ref Resources.s_MobileSingleUnloadSinceGc, 0);
             DrainFinalizedGpuLeasesIfReady();
+            if (trimNativeCaches)
+                BundleFiles.TrimNativeCaches(force: true);
             Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
             return true;
         }
@@ -582,21 +602,18 @@ internal static class StandaloneHostRuntime
     }
 
     /// <summary>Handles OS memory pressure (Android <c>onLowMemory</c>/<c>onTrimMemory</c>, iOS
-    /// memory warnings): releases idle temporary render targets, trims oversized GfxStream
-    /// buffers, optionally evicts native caches, compacts the managed heap, and drains finalized
-    /// GPU leases.</summary>
+    /// memory warnings): releases idle temporary render targets, prunes destroyed caches, trims
+    /// oversized GfxStream buffers, compacts the managed heap, drains finalized GPU leases, and
+    /// optionally evicts native caches + purges Scudo allocator pages.</summary>
     internal static void HandleLowMemoryPressure(bool invokeLowMemoryCallback, bool trimNativeCaches = false)
     {
         if (invokeLowMemoryCallback)
             Application.Internal_LowMemory();
-        Lifecycle.CompactRemoved();
-        Transform.CompactPendingDirty();
-        RenderTexture.ReleaseIdleTemporaries();
-        GfxStream.TrimOversizedBuffer();
-        if (trimNativeCaches)
-            BundleFiles.TrimNativeCaches(force: true);
+        Resources.RunLightweightCacheHousekeeping(objectRegistryMinRegistrations: 0);
         CompactManagedHeap();
         DrainFinalizedGpuLeasesIfReady();
+        if (trimNativeCaches)
+            BundleFiles.TrimNativeCaches(force: true);
         Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
     }
 

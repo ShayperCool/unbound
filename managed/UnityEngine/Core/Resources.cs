@@ -330,14 +330,30 @@ namespace UnityEngine
                 committedHeapBytes,
                 totalAvailableMemoryBytes,
                 processWorkingSetBytes: 0,
-                totalDeviceMemoryBytes: 0);
+                totalDeviceMemoryBytes: 0,
+                trackedGpuBytes: 0);
 
         internal static bool IsMobileUnloadUnderMemoryPressure(
             long managedHeapBytes,
             long committedHeapBytes,
             long totalAvailableMemoryBytes,
             long processWorkingSetBytes,
-            long totalDeviceMemoryBytes)
+            long totalDeviceMemoryBytes) =>
+            IsMobileUnloadUnderMemoryPressure(
+                managedHeapBytes,
+                committedHeapBytes,
+                totalAvailableMemoryBytes,
+                processWorkingSetBytes,
+                totalDeviceMemoryBytes,
+                trackedGpuBytes: 0);
+
+        internal static bool IsMobileUnloadUnderMemoryPressure(
+            long managedHeapBytes,
+            long committedHeapBytes,
+            long totalAvailableMemoryBytes,
+            long processWorkingSetBytes,
+            long totalDeviceMemoryBytes,
+            long trackedGpuBytes)
         {
             long currentHeap = Math.Max(managedHeapBytes, committedHeapBytes);
             long heapThreshold = MobileUnloadForceGcHeapBytes;
@@ -350,7 +366,12 @@ namespace UnityEngine
             if (currentHeap >= heapThreshold)
                 return true;
 
-            if (processWorkingSetBytes > 0)
+            long clampedRss = Math.Max(0L, processWorkingSetBytes);
+            long clampedGpu = Math.Max(0L, trackedGpuBytes);
+            long effectiveProcessBytes = long.MaxValue - clampedRss < clampedGpu
+                ? long.MaxValue
+                : clampedRss + clampedGpu;
+            if (effectiveProcessBytes > 0)
             {
                 long rssThreshold = MobileUnloadForceGcRssBytes;
                 if (totalDeviceMemoryBytes > 0)
@@ -359,7 +380,7 @@ namespace UnityEngine
                     if (proportional < rssThreshold)
                         rssThreshold = Math.Max(MobileUnloadMinRssThresholdBytes, proportional);
                 }
-                if (processWorkingSetBytes >= rssThreshold)
+                if (effectiveProcessBytes >= rssThreshold)
                     return true;
             }
             return false;
@@ -375,6 +396,7 @@ namespace UnityEngine
             // next frame after cleanup already reclaimed memory.
             Unbound.Runtime.Profiling.ProfilerCore.InvalidateOsMemoryCache();
             long workingSetBytes = Unbound.Runtime.Profiling.ProfilerCore.SampleWorkingSetBytes();
+            long trackedGpuBytes = Unbound.Runtime.Profiling.ProfilerCore.SampleTrackedGpuBytes();
             long totalDeviceMemoryBytes = ProjectInfo.IsAndroidPlayer && MachineIdentity.AndroidSystemMemoryMb > 0
                 ? (long)MachineIdentity.AndroidSystemMemoryMb * 1024L * 1024L
                 : 0L;
@@ -383,7 +405,8 @@ namespace UnityEngine
                 Math.Max(info.HeapSizeBytes, info.TotalCommittedBytes),
                 info.TotalAvailableMemoryBytes,
                 workingSetBytes,
-                totalDeviceMemoryBytes);
+                totalDeviceMemoryBytes,
+                trackedGpuBytes);
         }
 
         /// <summary>Directly trims native decode and document caches on the host (independent of
@@ -405,6 +428,7 @@ namespace UnityEngine
             bool mobileSingleLoad = false)
         {
             UnloadUnusedAssetsInternal();
+            bool mobileCadenceSweep = false;
             if (mobileSingleLoad && !forceGc)
             {
                 int sinceGc = System.Threading.Interlocked.Increment(ref s_MobileSingleUnloadSinceGc);
@@ -421,15 +445,17 @@ namespace UnityEngine
                     return;
                 }
                 System.Threading.Volatile.Write(ref s_MobileSingleUnloadSinceGc, 0);
+                mobileCadenceSweep = true;
             }
 
             DetachAllUnusedCandidates(out var detachedAssets, out var detachedBundleAssets);
             bool hasDetached = (detachedAssets != null && detachedAssets.Count > 0)
                 || (detachedBundleAssets != null && detachedBundleAssets.Count > 0);
-            bool runGc = forceGc || hasDetached;
-            bool trimNative = trimNativeWhenNoUnloads || forceGc || (mobileSingleLoad && hasDetached);
+            bool runGc = forceGc || mobileCadenceSweep || hasDetached;
+            bool compact = compactGc || mobileCadenceSweep;
+            bool trimNative = trimNativeWhenNoUnloads || forceGc || mobileCadenceSweep || (mobileSingleLoad && hasDetached);
             if (runGc)
-                RunUnloadGcCollect(compact: compactGc);
+                RunUnloadGcCollect(compact: compact);
             int assetUnloaded = detachedAssets != null
                 ? AssetDatabaseRuntime.FinalizeDetached(detachedAssets, compactRegistry: false)
                 : 0;
@@ -437,7 +463,7 @@ namespace UnityEngine
                 ? BundleFiles.FinalizeDetached(detachedBundleAssets, compactRegistry: false)
                 : 0;
             bool didUnload = assetUnloaded > 0 || bundleUnloaded > 0;
-            if (forceGc || didUnload)
+            if (forceGc || mobileCadenceSweep || didUnload)
             {
                 BundleFiles.TrimCaches();
                 ObjectRegistry.Compact();
@@ -522,12 +548,32 @@ namespace UnityEngine
                 Unbound.Runtime.Trace.Scenes($"unused assets unloaded after a Single load in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms");
         }
 
+        /// <summary>Cheap, non-blocking cache housekeeping suitable for periodic mobile
+        /// maintenance during long single-scene runs as well as post-load cleanup.</summary>
+        internal static void RunLightweightCacheHousekeeping(int objectRegistryMinRegistrations = 2048)
+        {
+            Unbound.Runtime.Lifecycle.CompactRemoved();
+            Transform.CompactPendingDirty();
+            RenderTexture.ReleaseIdleTemporaries();
+            Unbound.Runtime.FrameBuilder.PurgeDestroyedCaches();
+            Texture.PruneDeadWeakReferences();
+            UnityEngine.TextCore.Text.MaterialManager.PruneDestroyedFallbackMaterials();
+            UnityEngine.TextCore.Text.TextGenerator.PruneDestroyedSpriteMaterials();
+            CookedMeshCache.PurgeDeadEntries();
+            ObjectRegistry.CompactIfNeeded(objectRegistryMinRegistrations);
+            Unbound.Runtime.GfxStream.TrimOversizedBuffer();
+            if (Unbound.Runtime.Native.IsReady)
+                Unbound.Runtime.GpuHandleLease.DrainPendingReleases(flushStream: false);
+        }
+
         internal static void UnloadUnusedAssetsInternal()
         {
             Unbound.Runtime.Lifecycle.CompactRemoved();
             Transform.CompactPendingDirty();
             RenderTexture.ReleaseIdleTemporaries();
             Texture.PruneDeadWeakReferences();
+            UnityEngine.TextCore.Text.MaterialManager.PruneDestroyedFallbackMaterials();
+            UnityEngine.TextCore.Text.TextGenerator.PruneDestroyedSpriteMaterials();
             Unbound.Runtime.PhysicsWorld.ClearReusedCollision();
             Unbound.Runtime.FrameBuilder.ClearShadowSlotCache();
             Unbound.Runtime.FrameBuilder.PurgeDestroyedCaches();

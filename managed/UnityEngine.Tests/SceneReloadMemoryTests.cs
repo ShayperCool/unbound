@@ -1074,14 +1074,21 @@ namespace UnityEngine.Tests
                 int gcBefore = Resources.s_UnloadGcCount;
                 int walkBefore = Resources.s_ReachabilityWalkCount;
 
-                for (int step = 1; step <= Resources.MobileUnloadGcInterval; step++)
+                for (int step = 1; step < Resources.MobileUnloadGcInterval; step++)
                 {
                     Resources.UnloadAfterSingleLoad();
                     Assert.Equal(gcBefore, Resources.s_UnloadGcCount);
                     Assert.Equal(0, trimCalls);
                 }
-                // After a full cadence cycle with zero detached assets, counter wraps back to 0.
+                // On the Nth consecutive low-pressure single-scene load, the periodic cadence
+                // sweep runs compacting Gen2 GC and native cache trim even when no assets were
+                // detached so Scudo free pages and Gen2 garbage do not accumulate indefinitely.
+                Resources.UnloadAfterSingleLoad();
+                Assert.Equal(gcBefore + 1, Resources.s_UnloadGcCount);
+                Assert.Equal(1, trimCalls);
                 Assert.Equal(0, Resources.s_MobileSingleUnloadSinceGc);
+                gcBefore = Resources.s_UnloadGcCount;
+                trimCalls = 0;
 
                 // Control 1: on low-pressure mobile single-scene transitions below MobileUnloadGcInterval,
                 // skip Reachability.Walk(), blocking Gen2 GC, and native decode-cache wipes so cross-level
