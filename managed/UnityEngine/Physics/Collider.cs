@@ -858,9 +858,15 @@ namespace UnityEngine
             using var engineReads = Mesh.EngineReads();
             var mesh = m_Mesh;
             if (mesh == null) return 0;
-            mesh.EnsureModelLoaded();
-            var source = mesh.m_Vertices;
-            if (source == null || source.Length == 0) return 0;
+            // Reject empty meshes without forcing rehydration of dehydrated non-readable models.
+            if (mesh.m_DeferredModel)
+            {
+                if (mesh.vertexCount == 0) return 0;
+            }
+            else if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)
+            {
+                return 0;
+            }
             if (!m_Convex && m_AttachedArticulation != null)
             {
                 if (!m_WarnedArticulation || (Compat.ArticulationPhysicsMeasured && !ReferenceEquals(m_WarnedArticulationMesh, mesh)))
@@ -882,139 +888,193 @@ namespace UnityEngine
                 }
                 return 0;
             }
-            bool localFrame = m_Convex && Compat.ConvexColliderFrameMeasured;
-            Vector3 hullPosition = Vector3.zero;
-            Quaternion hullRotation = Quaternion.identity;
-            if (m_Convex)
+            long cookStartTicks = SceneLoadTelemetry.BeginTimestamp();
+            try
             {
-                // Convex colliders project scale onto the authored rotation, including
-                // sheared hierarchies (physicsccdhinge, frames/4, Unity 6000.0.71f1).
-                var rotation = m_ShapeRotation;
-                var scale = new Vector3(
-                    Vector3.Dot(rotation * Vector3.right, new Vector3(toBody.m00, toBody.m10, toBody.m20)),
-                    Vector3.Dot(rotation * Vector3.up, new Vector3(toBody.m01, toBody.m11, toBody.m21)),
-                    Vector3.Dot(rotation * Vector3.forward, new Vector3(toBody.m02, toBody.m12, toBody.m22)));
-                if (localFrame)
+                bool localFrame = m_Convex && Compat.ConvexColliderFrameMeasured;
+                Vector3 hullPosition = Vector3.zero;
+                Quaternion hullRotation = Quaternion.identity;
+                if (m_Convex)
                 {
-                    hullPosition = toBody.MultiplyPoint3x4(Vector3.zero);
-                    hullRotation = rotation;
-                    toBody = Matrix4x4.Scale(scale);
-                }
-                else toBody = Matrix4x4.TRS(toBody.MultiplyPoint3x4(Vector3.zero), rotation, scale);
-
-                bool hullPoseValid = float.IsFinite(hullPosition.x) && float.IsFinite(hullPosition.y) && float.IsFinite(hullPosition.z)
-                    && float.IsFinite(hullRotation.x) && float.IsFinite(hullRotation.y) && float.IsFinite(hullRotation.z) && float.IsFinite(hullRotation.w)
-                    && (hullRotation.x * hullRotation.x + hullRotation.y * hullRotation.y + hullRotation.z * hullRotation.z + hullRotation.w * hullRotation.w) > 1e-12f;
-                if (!hullPoseValid) return 0;
-
-                bool hullCacheable = localFrame
-                    ? CookedMeshCache.TryQuantizeScale(scale, out long hqx, out long hqy, out long hqz)
-                    : CookedMeshCache.TryQuantizePureScale(toBody, isOwnStaticBody: false, out hqx, out hqy, out hqz);
-                if (hullCacheable)
-                {
-                    int convexFlags = localFrame ? 1 : 0;
-                    var hullKey = new CookedMeshCache.CacheKey(mesh.GetInstanceID(), mesh.m_ContentVersion, convexFlags, hqx, hqy, hqz, isConvex: true);
-                    if (CookedMeshCache.TryGet(hullKey, out IntPtr cachedHull))
-                        return B3.ua3_shape_hull_cached(body, def, cachedHull, hullPosition, hullRotation);
-
-                    var scaledVerts = new Vector3[source.Length];
-                    float hsx = localFrame ? scale.x : toBody.m00;
-                    float hsy = localFrame ? scale.y : toBody.m11;
-                    float hsz = localFrame ? scale.z : toBody.m22;
-                    for (int i = 0; i < source.Length; i++)
+                    // Convex colliders project scale onto the authored rotation, including
+                    // sheared hierarchies (physicsccdhinge, frames/4, Unity 6000.0.71f1).
+                    var rotation = m_ShapeRotation;
+                    var scale = new Vector3(
+                        Vector3.Dot(rotation * Vector3.right, new Vector3(toBody.m00, toBody.m10, toBody.m20)),
+                        Vector3.Dot(rotation * Vector3.up, new Vector3(toBody.m01, toBody.m11, toBody.m21)),
+                        Vector3.Dot(rotation * Vector3.forward, new Vector3(toBody.m02, toBody.m12, toBody.m22)));
+                    if (localFrame)
                     {
-                        var p = source[i];
-                        scaledVerts[i] = new Vector3(p.x * hsx, p.y * hsy, p.z * hsz);
+                        hullPosition = toBody.MultiplyPoint3x4(Vector3.zero);
+                        hullRotation = rotation;
+                        toBody = Matrix4x4.Scale(scale);
                     }
-                    IntPtr cookedHull;
-                    fixed (Vector3* points = scaledVerts)
-                        cookedHull = B3.ua3_hull_create(points, scaledVerts.Length, convexFlags);
-                    if (cookedHull == IntPtr.Zero) return 0;
-                    System.Threading.Interlocked.Increment(ref CookedMeshCache.s_CookCount);
-                    if (CookedMeshCache.TryPut(hullKey, mesh, cookedHull, out IntPtr storedHull))
-                        return B3.ua3_shape_hull_cached(body, def, storedHull, hullPosition, hullRotation);
-                    ulong hullShape = B3.ua3_shape_hull_cached(body, def, cookedHull, hullPosition, hullRotation);
-                    B3.ua3_hull_destroy(cookedHull);
-                    return hullShape;
+                    else toBody = Matrix4x4.TRS(toBody.MultiplyPoint3x4(Vector3.zero), rotation, scale);
+
+                    bool hullPoseValid = float.IsFinite(hullPosition.x) && float.IsFinite(hullPosition.y) && float.IsFinite(hullPosition.z)
+                        && float.IsFinite(hullRotation.x) && float.IsFinite(hullRotation.y) && float.IsFinite(hullRotation.z) && float.IsFinite(hullRotation.w)
+                        && (hullRotation.x * hullRotation.x + hullRotation.y * hullRotation.y + hullRotation.z * hullRotation.z + hullRotation.w * hullRotation.w) > 1e-12f;
+                    if (!hullPoseValid) return 0;
+
+                    bool hullCacheable = localFrame
+                        ? CookedMeshCache.TryQuantizeScale(scale, out long hqx, out long hqy, out long hqz)
+                        : CookedMeshCache.TryQuantizePureScale(toBody, isOwnStaticBody: false, out hqx, out hqy, out hqz);
+                    int convexFlags = localFrame ? 1 : 0;
+                    if (hullCacheable)
+                    {
+                        var preKey = new CookedMeshCache.CacheKey(mesh.GetInstanceID(), mesh.m_ContentVersion, convexFlags, hqx, hqy, hqz, isConvex: true);
+                        if (CookedMeshCache.TryGet(preKey, out IntPtr cachedHull))
+                            return B3.ua3_shape_hull_cached(body, def, cachedHull, hullPosition, hullRotation);
+                    }
+
+                    mesh.EnsureModelLoaded();
+                    var source = mesh.m_Vertices;
+                    if (source == null || source.Length == 0) return 0;
+
+                    if (hullCacheable)
+                    {
+                        var hullKey = new CookedMeshCache.CacheKey(mesh.GetInstanceID(), mesh.m_ContentVersion, convexFlags, hqx, hqy, hqz, isConvex: true);
+                        if (CookedMeshCache.TryGet(hullKey, out IntPtr cachedHull))
+                            return B3.ua3_shape_hull_cached(body, def, cachedHull, hullPosition, hullRotation);
+
+                        float hsx = localFrame ? scale.x : toBody.m00;
+                        float hsy = localFrame ? scale.y : toBody.m11;
+                        float hsz = localFrame ? scale.z : toBody.m22;
+                        Vector3[] scaledVerts;
+                        if (hsx == 1f && hsy == 1f && hsz == 1f)
+                        {
+                            scaledVerts = source;
+                        }
+                        else
+                        {
+                            scaledVerts = new Vector3[source.Length];
+                            for (int i = 0; i < source.Length; i++)
+                            {
+                                var p = source[i];
+                                scaledVerts[i] = new Vector3(p.x * hsx, p.y * hsy, p.z * hsz);
+                            }
+                        }
+                        IntPtr cookedHull;
+                        fixed (Vector3* points = scaledVerts)
+                            cookedHull = B3.ua3_hull_create(points, scaledVerts.Length, convexFlags);
+                        if (cookedHull == IntPtr.Zero) return 0;
+                        System.Threading.Interlocked.Increment(ref CookedMeshCache.s_CookCount);
+                        if (CookedMeshCache.TryPut(hullKey, mesh, cookedHull, out IntPtr storedHull))
+                            return B3.ua3_shape_hull_cached(body, def, storedHull, hullPosition, hullRotation);
+                        ulong hullShape = B3.ua3_shape_hull_cached(body, def, cookedHull, hullPosition, hullRotation);
+                        B3.ua3_hull_destroy(cookedHull);
+                        return hullShape;
+                    }
+
+                    var vertices = new Vector3[source.Length];
+                    for (int i = 0; i < source.Length; i++) vertices[i] = toBody.MultiplyPoint3x4(source[i]);
+                    fixed (Vector3* points = vertices)
+                        return B3.ua3_shape_hull(body, def, points, vertices.Length, hullPosition, hullRotation, localFrame ? 1 : 0);
                 }
 
-                var vertices = new Vector3[source.Length];
-                for (int i = 0; i < source.Length; i++) vertices[i] = toBody.MultiplyPoint3x4(source[i]);
-                fixed (Vector3* points = vertices)
-                    return B3.ua3_shape_hull(body, def, points, vertices.Length, hullPosition, hullRotation, localFrame ? 1 : 0);
-            }
-            if (mesh.subMeshCount == 0) return 0;
-            int flags = CookingFlags();
-            bool isOwnStaticBody = rigidbody == null && m_AttachedArticulation == null;
-            bool cacheable = CookedMeshCache.TryDecomposeRigidScale(
-                toBody, isOwnStaticBody,
-                out Vector3 meshLocalPos, out Quaternion meshLocalRot, out Vector3 meshScale,
-                out long qx, out long qy, out long qz, out bool isIdentityPose);
-            CookedMeshCache.CacheKey cacheKey = default;
-            if (cacheable)
-            {
-                cacheKey = new CookedMeshCache.CacheKey(mesh.GetInstanceID(), mesh.m_ContentVersion, flags, qx, qy, qz, isConvex: false);
-                if (CookedMeshCache.TryGet(cacheKey, out IntPtr cachedMesh))
-                    return isIdentityPose
-                        ? B3.ua3_shape_mesh(body, def, cachedMesh, Vector3.one)
-                        : B3.ua3_shape_mesh_posed(body, def, cachedMesh, Vector3.one, meshLocalPos, meshLocalRot);
-            }
-            var meshVertices = new Vector3[source.Length];
-            if (cacheable)
-            {
-                float sx = meshScale.x, sy = meshScale.y, sz = meshScale.z;
-                for (int i = 0; i < source.Length; i++)
+                if (mesh.subMeshCount == 0) return 0;
+                int flags = CookingFlags();
+                bool isOwnStaticBody = rigidbody == null && m_AttachedArticulation == null;
+                bool cacheable = CookedMeshCache.TryDecomposeRigidScale(
+                    toBody, isOwnStaticBody,
+                    out Vector3 meshLocalPos, out Quaternion meshLocalRot, out Vector3 meshScale,
+                    out long qx, out long qy, out long qz, out bool isIdentityPose);
+                // Share a single unit-scale PxTriangleMesh across all valid rigid scales (positive,
+                // non-uniform, and mirrored) via PhysX PxMeshScale, avoiding per-scale re-cooking
+                // and vertex array allocations while preserving exact scale/winding semantics.
+                bool useUnitScale = cacheable && CookedMeshCache.IsUnitScaleShareable(meshScale);
+                Vector3 attachScale = useUnitScale ? meshScale : Vector3.one;
+                long keyQx = useUnitScale ? CookedMeshCache.UnitScaleQuantized : qx;
+                long keyQy = useUnitScale ? CookedMeshCache.UnitScaleQuantized : qy;
+                long keyQz = useUnitScale ? CookedMeshCache.UnitScaleQuantized : qz;
+
+                CookedMeshCache.CacheKey cacheKey = default;
+                int preVersion = mesh.m_ContentVersion;
+                if (cacheable)
                 {
-                    var p = source[i];
-                    meshVertices[i] = new Vector3(p.x * sx, p.y * sy, p.z * sz);
+                    cacheKey = new CookedMeshCache.CacheKey(mesh.GetInstanceID(), preVersion, flags, keyQx, keyQy, keyQz, isConvex: false);
+                    if (CookedMeshCache.TryGet(cacheKey, out IntPtr cachedMesh))
+                        return isIdentityPose
+                            ? B3.ua3_shape_mesh(body, def, cachedMesh, attachScale)
+                            : B3.ua3_shape_mesh_posed(body, def, cachedMesh, attachScale, meshLocalPos, meshLocalRot);
                 }
-            }
-            else
-            {
-                for (int i = 0; i < source.Length; i++) meshVertices[i] = toBody.MultiplyPoint3x4(source[i]);
-            }
-            var indices = new List<int>();
-            for (int s = 0; s < mesh.subMeshCount; s++)
-            {
-                if (mesh.GetTopology(s) != MeshTopology.Triangles) continue;
-                indices.AddRange(mesh.GetTriangles(s));
-            }
-            if (indices.Count < 3) return 0;
-            var triangles = indices.ToArray();
-            int triangleCount = triangles.Length / 3;
-            if (triangleCount > MaxCookedTriangles)
-            {
-                Debug.LogError($"Unbound: the MeshCollider on '{name}' has {triangleCount} triangles; at most {MaxCookedTriangles} are cooked, so it has no collision.", this);
-                return 0;
-            }
-            if ((flags & 2) != 0)
-            {
-                // Without cleaning the cooking reads the indices as they are (Unity: "it's the user's
-                // responsibility to provide valid data, otherwise the behaviour might be undefined");
-                // one outside the vertices is reported instead of read (Unbound's choice).
-                foreach (int index in triangles)
+
+                mesh.EnsureModelLoaded();
+                var meshSource = mesh.m_Vertices;
+                if (meshSource == null || meshSource.Length == 0 || mesh.subMeshCount == 0) return 0;
+
+                if (cacheable && mesh.m_ContentVersion != preVersion)
                 {
-                    if ((uint)index < (uint)meshVertices.Length) continue;
-                    Debug.LogError($"Unbound: the MeshCollider on '{name}' has a triangle index {index} outside its {meshVertices.Length} vertices, with EnableMeshCleaning off; it has no collision.", this);
+                    cacheKey = new CookedMeshCache.CacheKey(mesh.GetInstanceID(), mesh.m_ContentVersion, flags, keyQx, keyQy, keyQz, isConvex: false);
+                    if (CookedMeshCache.TryGet(cacheKey, out IntPtr cachedMesh))
+                        return isIdentityPose
+                            ? B3.ua3_shape_mesh(body, def, cachedMesh, attachScale)
+                            : B3.ua3_shape_mesh_posed(body, def, cachedMesh, attachScale, meshLocalPos, meshLocalRot);
+                }
+
+                Vector3[] meshVertices;
+                if (useUnitScale)
+                {
+                    meshVertices = meshSource;
+                }
+                else if (cacheable)
+                {
+                    float sx = meshScale.x, sy = meshScale.y, sz = meshScale.z;
+                    meshVertices = new Vector3[meshSource.Length];
+                    for (int i = 0; i < meshSource.Length; i++)
+                    {
+                        var p = meshSource[i];
+                        meshVertices[i] = new Vector3(p.x * sx, p.y * sy, p.z * sz);
+                    }
+                }
+                else
+                {
+                    meshVertices = new Vector3[meshSource.Length];
+                    for (int i = 0; i < meshSource.Length; i++) meshVertices[i] = toBody.MultiplyPoint3x4(meshSource[i]);
+                }
+
+                var triangles = mesh.GetFlatTriangleIndices();
+                if (triangles.Length < 3) return 0;
+                int triangleCount = triangles.Length / 3;
+                if (triangleCount > MaxCookedTriangles)
+                {
+                    Debug.LogError($"Unbound: the MeshCollider on '{name}' has {triangleCount} triangles; at most {MaxCookedTriangles} are cooked, so it has no collision.", this);
                     return 0;
                 }
+                if ((flags & 2) != 0)
+                {
+                    // Without cleaning the cooking reads the indices as they are (Unity: "it's the user's
+                    // responsibility to provide valid data, otherwise the behaviour might be undefined");
+                    // one outside the vertices is reported instead of read (Unbound's choice).
+                    foreach (int index in triangles)
+                    {
+                        if ((uint)index < (uint)meshVertices.Length) continue;
+                        Debug.LogError($"Unbound: the MeshCollider on '{name}' has a triangle index {index} outside its {meshVertices.Length} vertices, with EnableMeshCleaning off; it has no collision.", this);
+                        return 0;
+                    }
+                }
+                // Welding without cleaning: done here, as the native cooking welds only while it cleans.
+                if ((flags & 2) != 0 && (flags & 4) == 0) (meshVertices, triangles) = Welded(meshVertices, triangles);
+                IntPtr cooked;
+                fixed (Vector3* v = meshVertices)
+                fixed (int* t = triangles)
+                    cooked = B3.ua3_mesh_create(v, meshVertices.Length, t, triangleCount | (flags << 27));
+                if (cooked == IntPtr.Zero) return 0;
+                System.Threading.Interlocked.Increment(ref CookedMeshCache.s_CookCount);
+                if (cacheable && CookedMeshCache.TryPut(cacheKey, mesh, cooked, out IntPtr cached))
+                    return isIdentityPose
+                        ? B3.ua3_shape_mesh(body, def, cached, attachScale)
+                        : B3.ua3_shape_mesh_posed(body, def, cached, attachScale, meshLocalPos, meshLocalRot);
+                m_MeshData = cooked;
+                return cacheable && !isIdentityPose
+                    ? B3.ua3_shape_mesh_posed(body, def, m_MeshData, attachScale, meshLocalPos, meshLocalRot)
+                    : B3.ua3_shape_mesh(body, def, m_MeshData, attachScale);
             }
-            // Welding without cleaning: done here, as the native cooking welds only while it cleans.
-            if ((flags & 2) != 0 && (flags & 4) == 0) (meshVertices, triangles) = Welded(meshVertices, triangles);
-            IntPtr cooked;
-            fixed (Vector3* v = meshVertices)
-            fixed (int* t = triangles)
-                cooked = B3.ua3_mesh_create(v, meshVertices.Length, t, triangleCount | (flags << 27));
-            if (cooked == IntPtr.Zero) return 0;
-            System.Threading.Interlocked.Increment(ref CookedMeshCache.s_CookCount);
-            if (cacheable && CookedMeshCache.TryPut(cacheKey, mesh, cooked, out IntPtr cached))
-                return isIdentityPose
-                    ? B3.ua3_shape_mesh(body, def, cached, Vector3.one)
-                    : B3.ua3_shape_mesh_posed(body, def, cached, Vector3.one, meshLocalPos, meshLocalRot);
-            m_MeshData = cooked;
-            return cacheable && !isIdentityPose
-                ? B3.ua3_shape_mesh_posed(body, def, m_MeshData, Vector3.one, meshLocalPos, meshLocalRot)
-                : B3.ua3_shape_mesh(body, def, m_MeshData, Vector3.one);
+            finally
+            {
+                if (cookStartTicks != 0L)
+                    SceneLoadTelemetry.AddPhysicsCookTicks(System.Diagnostics.Stopwatch.GetTimestamp() - cookStartTicks);
+            }
         }
 
         string ConcaveUnsupportedMessage(Mesh mesh, string prefix)

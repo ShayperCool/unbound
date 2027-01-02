@@ -212,29 +212,33 @@ namespace UnityEngine.Tests
             AttachMeshCollider(goPos, mesh);
             Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
 
-            // Non-uniform scale (2, 1, 1): distinct cache entry.
+            // Non-uniform scale (2, 1, 1): shares the unit-scale PxTriangleMesh via PxMeshScale.
             var pNonUni = Origin + new Vector3(120f, 0f, 0f);
             var goNonUni = MakeGo("NonUniformScale", pNonUni, Quaternion.identity, new Vector3(2f, 1f, 1f));
             AttachMeshCollider(goNonUni, mesh);
-            Assert.Equal(2, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(1, CookedMeshCache.s_HitCount - hits0);
 
-            // Negative scale (-1, 1, 1): distinct cache entry (mirrored + flipped winding).
+            // Negative scale (-1, 1, 1): also shares the unit-scale PxTriangleMesh via PxMeshScale.
             var pNeg = Origin + new Vector3(160f, 0f, 0f);
             var goNeg = MakeGo("NegativeScale", pNeg, Quaternion.identity, new Vector3(-1f, 1f, 1f));
             AttachMeshCollider(goNeg, mesh);
-            Assert.Equal(3, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(2, CookedMeshCache.s_HitCount - hits0);
 
-            // Repeating (-1, 1, 1) must HIT the cached mirrored entry.
+            // Repeating (-1, 1, 1) hits the same cached unit-scale entry.
             var pNeg2 = Origin + new Vector3(200f, 0f, 0f);
             var goNeg2 = MakeGo("NegativeScale2", pNeg2, Quaternion.identity, new Vector3(-1f, 1f, 1f));
             AttachMeshCollider(goNeg2, mesh);
-            Assert.Equal(3, CookedMeshCache.s_CookCount - cooks0);
-            Assert.Equal(1, CookedMeshCache.s_HitCount - hits0);
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(3, CookedMeshCache.s_HitCount - hits0);
 
-            // Verify geometry actually reflects mirrored X (with backfaces enabled so mirrored winding hits).
+            // Verify geometry actually reflects both non-uniform (x in [2, 6]) and mirrored X (x in [-3, -1]).
             Physics.queriesHitBackfaces = true;
             Assert.True(Physics.Raycast(pPos + new Vector3(2f, 0f, 5f), Vector3.back, out _, 10f));
             Assert.False(Physics.Raycast(pPos + new Vector3(-2f, 0f, 5f), Vector3.back, out _, 10f));
+            Assert.True(Physics.Raycast(pNonUni + new Vector3(4f, 0f, 5f), Vector3.back, out _, 10f));
+            Assert.False(Physics.Raycast(pNonUni + new Vector3(1.5f, 0f, 5f), Vector3.back, out _, 10f));
             Assert.True(Physics.Raycast(pNeg + new Vector3(-2f, 0f, 5f), Vector3.back, out _, 10f));
             Assert.False(Physics.Raycast(pNeg + new Vector3(2f, 0f, 5f), Vector3.back, out _, 10f));
 
@@ -242,8 +246,8 @@ namespace UnityEngine.Tests
             var pOpt = Origin + new Vector3(240f, 0f, 0f);
             var goOpt = MakeGo("CookingOptionsNone", pOpt, Quaternion.identity, Vector3.one);
             AttachMeshCollider(goOpt, mesh, MeshColliderCookingOptions.None);
-            Assert.Equal(4, CookedMeshCache.s_CookCount - cooks0);
-            Assert.Equal(4, CookedMeshCache.Count);
+            Assert.Equal(2, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(2, CookedMeshCache.Count);
         }
 
         [Fact]
@@ -287,7 +291,7 @@ namespace UnityEngine.Tests
             Assert.Equal(2, CookedMeshCache.s_HitCount - hits0);
             Assert.True(Physics.Raycast(parentPos + new Vector3(-6f, 2f, 5f), Vector3.back, out _, 10f));
 
-            // Mirrored (negative-determinant) rotated child caches cleanly under a signed-scale key and collides accurately.
+            // Mirrored (negative-determinant) rotated child reuses the unit-scale cached mesh via PxMeshScale and collides accurately.
             var childMirrored = MakeGo("MirroredChild", Vector3.zero);
             childMirrored.transform.SetParent(parent.transform, worldPositionStays: false);
             childMirrored.transform.localPosition = new Vector3(0f, 6f, 0f);
@@ -295,12 +299,57 @@ namespace UnityEngine.Tests
             childMirrored.transform.localScale = new Vector3(-1f, 1f, 1f);
             AttachMeshCollider(childMirrored, mesh);
 
-            Assert.Equal(2, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(3, CookedMeshCache.s_HitCount - hits0);
             Physics.queriesHitBackfaces = true;
             Assert.True(Physics.Raycast(parentPos + new Vector3(0f, 6f, 5f), Vector3.back, out _, 10f));
 
             Object.DestroyImmediate(parent);
             Physics.SyncTransforms();
+        }
+
+        [Fact]
+        public void DehydratedMeshHitsCookedMeshCacheWithoutRehydrating()
+        {
+            var mesh = MakeCube(1f, "DehydratedCachedCube");
+            var p1 = Origin + new Vector3(320f, 0f, 0f);
+            var go1 = MakeGo("DehydratedFirst", p1);
+            AttachMeshCollider(go1, mesh);
+
+            int cooksBefore = CookedMeshCache.s_CookCount;
+            int hitsBefore = CookedMeshCache.s_HitCount;
+            int hydratorCalls = 0;
+
+            // Simulate post-upload dehydration (preserves m_ContentVersion and submesh metadata).
+            var prevHydrator = Mesh.DeferredMeshHydrator;
+            try
+            {
+                Mesh.DeferredMeshHydrator = m =>
+                {
+                    if (ReferenceEquals(m, mesh)) hydratorCalls++;
+                    return false;
+                };
+                mesh.m_DeferredVertexCount = mesh.m_Vertices.Length;
+                mesh.m_Vertices = Array.Empty<Vector3>();
+                mesh.m_DeferredModel = true;
+
+                // Attaching another collider at a different scale must hit CookedMeshCache directly
+                // WITHOUT calling EnsureModelLoaded / DeferredMeshHydrator!
+                var p2 = Origin + new Vector3(360f, 0f, 0f);
+                var go2 = MakeGo("DehydratedSecond", p2, Quaternion.identity, new Vector3(2f, 2f, 2f));
+                AttachMeshCollider(go2, mesh);
+
+                Assert.Equal(0, hydratorCalls);
+                Assert.True(mesh.m_DeferredModel, "cache hit must leave dehydrated mesh dehydrated");
+                Assert.Equal(0, CookedMeshCache.s_CookCount - cooksBefore);
+                Assert.Equal(1, CookedMeshCache.s_HitCount - hitsBefore);
+                Assert.True(Physics.Raycast(p2 + new Vector3(0.9f, 0f, 5f), Vector3.back, out _, 10f));
+            }
+            finally
+            {
+                Mesh.DeferredMeshHydrator = prevHydrator;
+                mesh.m_DeferredModel = false;
+            }
         }
 
         [Fact]

@@ -28,12 +28,29 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class CookedMeshCache
     {
-        internal const int DefaultMaxEntries = 256;
+        internal const int DefaultMaxEntries = 512;
         const double ScaleQuantizeFactor = 10000.0;
+        internal const long UnitScaleQuantized = 10000;
         const double MaxQuantizableScale = 1e12;
+        const float MinPxMeshScale = 1e-4f;
+        const float MaxPxMeshScale = 1e4f;
         const float TranslationEpsilon = 1e-4f;
         const float OffDiagonalEpsilon = 1e-5f;
         const float OrthoDeterminantEpsilon = 1e-4f;
+
+        /// <summary>True when <paramref name="scale"/> is safe to apply directly through PhysX
+        /// <c>PxMeshScale</c> on a unit-scale cooked <c>PxTriangleMesh</c> (all axes finite and
+        /// within <c>[1e-4, 1e4]</c>, comfortably inside PhysX's <c>[1e-6, 1e6]</c> range).</summary>
+        internal static bool IsUnitScaleShareable(Vector3 scale)
+        {
+            float ax = MathF.Abs(scale.x);
+            float ay = MathF.Abs(scale.y);
+            float az = MathF.Abs(scale.z);
+            return float.IsFinite(ax) && float.IsFinite(ay) && float.IsFinite(az)
+                && ax >= MinPxMeshScale && ax <= MaxPxMeshScale
+                && ay >= MinPxMeshScale && ay <= MaxPxMeshScale
+                && az >= MinPxMeshScale && az <= MaxPxMeshScale;
+        }
 
         internal readonly struct CacheKey : IEquatable<CacheKey>
         {
