@@ -59,11 +59,16 @@ unbound-mobile-runtime = { path = "crates/unbound-mobile-runtime" }
 unbound-plugin-api = { path = "crates/unbound-plugin-api" }
 unbound-editor-ui = { path = "crates/unbound-editor-ui" }
 
+# Keep line tables for workspace crates (file:line in RUST_BACKTRACE=1, matching release)
+# and drop DWARF debug info from third-party dependencies to cut dev/test target size and link time.
+# Inherited by [profile.test]; override with CARGO_PROFILE_DEV_DEBUG=2 for full workspace debugger inspection.
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 [profile.release]
 debug = "line-tables-only"
