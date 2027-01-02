@@ -858,8 +858,9 @@ namespace UnityEngine
             using var engineReads = Mesh.EngineReads();
             var mesh = m_Mesh;
             if (mesh == null) return 0;
-            // Reject empty meshes without forcing rehydration of dehydrated non-readable models.
-            if (mesh.m_DeferredModel)
+            // Reject empty meshes without forcing rehydration of dehydrated non-readable models
+            // or pending native-skin readbacks (whose vertexCount stays valid while m_Vertices is empty).
+            if (mesh.m_DeferredModel || mesh.m_NativeSkinReadbackPending)
             {
                 if (mesh.vertexCount == 0) return 0;
             }

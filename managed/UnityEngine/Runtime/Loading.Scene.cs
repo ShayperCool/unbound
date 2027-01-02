@@ -33,10 +33,13 @@ namespace Unbound.Runtime
             string key = scene.LoadKey ?? scene.Path;
             var reader = DocumentReader;
             var loaderOverride = Native.DocumentLoaderOverride;
+            bool fromBootPrefetch = false;
             if (BundleSceneDocumentCache.TryGet(key, reader, out var cached)
                 || BuildSceneDocumentCache.TryGet(key, reader, loaderOverride, out cached)
-                || TryTakeBootPrefetchedDocuments(key, reader, out cached))
+                || (fromBootPrefetch = TryTakeBootPrefetchedDocuments(key, reader, out cached)))
             {
+                if (fromBootPrefetch && BuildSceneDocumentCache.IsEligibleKey(key))
+                    BuildSceneDocumentCache.Store(key, reader, loaderOverride, cached);
                 long now = (tRead != 0L || tTel != 0L) ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                 if (tRead != 0L) StageProfile.AddSceneReadDocsTicks(now - tRead);
                 if (tTel != 0L) SceneLoadTelemetry.AddDocsTicks(now - tTel);

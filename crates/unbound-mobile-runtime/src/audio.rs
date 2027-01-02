@@ -1298,20 +1298,37 @@ fn try_open_mobile_compressed_source(
         ) {
             return None;
         }
-        let raw: Arc<[u8]> = std::fs::read(&path).ok()?.into();
-        let sound = unbound_bundle::fsb5::probe(&raw, 0).ok()?;
-        let out_channels = if force_to_mono && sound.channels > 1 {
+        let (sound_channels, sound_rate, backing) = if load_type == 1 {
+            let raw: Arc<[u8]> = std::fs::read(&path).ok()?.into();
+            let sound = unbound_bundle::fsb5::probe(&raw, 0).ok()?;
+            (
+                sound.channels,
+                sound.rate,
+                Fsb5Backing::Bytes {
+                    data: raw,
+                    subsound: 0,
+                },
+            )
+        } else {
+            let sound = unbound_bundle::fsb5::probe_file(&path, 0).ok()?;
+            (
+                sound.channels,
+                sound.rate,
+                Fsb5Backing::File { path, subsound: 0 },
+            )
+        };
+        let out_channels = if force_to_mono && sound_channels > 1 {
             1
         } else {
-            sound.channels
+            sound_channels
         };
         if !can_stream_params(
             force_to_mono,
             normalize,
             sample_rate_setting,
             sample_rate_override,
-            sound.channels,
-            sound.rate,
+            sound_channels,
+            sound_rate,
             is_tracker,
         ) {
             return None;
@@ -1319,17 +1336,9 @@ fn try_open_mobile_compressed_source(
         if expected_channels > 0 && out_channels != expected_channels {
             return None;
         }
-        if expected_rate > 0 && sound.rate != expected_rate {
+        if expected_rate > 0 && sound_rate != expected_rate {
             return None;
         }
-        let backing = if load_type == 1 {
-            Fsb5Backing::Bytes {
-                data: raw,
-                subsound: 0,
-            }
-        } else {
-            Fsb5Backing::File { path, subsound: 0 }
-        };
         return Some(Arc::new(Fsb5CompressedSource {
             backing,
             force_to_mono,
@@ -1625,9 +1634,23 @@ fn ensure_clip_ready_for_playback(handle: u64) -> bool {
         }
         LazyClipSource::Fsb5 { bytes, subsound } => {
             if let Some(compressed) = try_open_fsb5_compressed_bytes(Arc::clone(bytes), *subsound) {
-                let (installed, displaced) = rt.engine.set_clip_compressed(handle, compressed);
+                // Hold `prefetch_state` across compressed install and duplicate lazy-FSB5 removal
+                // (lock order `prefetch_state -> lazy_sources -> engine`) so open-bundle
+                // `UnloadAudioData` drops the sole `Arc<[u8]>` reference cleanly.
+                let (ok, displaced, removed_lazy) = {
+                    let _st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let (installed, displaced) = rt.engine.set_clip_compressed(handle, compressed);
+                    let ok = installed || rt.engine.clip_backing_if_unloaded(handle).is_none();
+                    let removed_lazy = if ok {
+                        take_matching_lazy_fsb5(rt, handle, bytes)
+                    } else {
+                        None
+                    };
+                    (ok, displaced, removed_lazy)
+                };
                 drop(displaced);
-                if installed || rt.engine.clip_backing_if_unloaded(handle).is_none() {
+                drop(removed_lazy);
+                if ok {
                     return true;
                 }
             }
@@ -1694,17 +1717,34 @@ fn ensure_clip_pcm_materialized(handle: u64) -> bool {
         .get(&handle)
         .cloned();
     let Some(source) = source else {
-        let bundle_backing = unloaded_backing.or_else(|| {
-            if is_compressed {
-                rt.bundle_meta
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&handle)
-                    .map(|m| m.key.clone())
-            } else {
-                None
+        let meta_info = if is_compressed {
+            rt.bundle_meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&handle)
+                .map(|m| (m.key.clone(), m.frames, m.channels))
+        } else {
+            None
+        };
+        if is_compressed
+            && let Some((_, frames, channels)) = meta_info.as_ref()
+            && *frames > 0
+            && *channels > 0
+            && let Some(total_samples) = (*frames as usize).checked_mul(*channels as usize)
+        {
+            // Decode directly from the resident CompressedClipSource in `rt.engine` so SetData
+            // and negative-pitch materialization still succeed even after `AssetBundle.Unload(false)`
+            // closed the backing bundle archive.
+            let mut samples = vec![0.0f32; total_samples];
+            if rt.engine.clip_data(handle, 0, &mut samples, false) {
+                let pcm = unbound_audio::mixer::prepare_clip_pcm_compact(samples);
+                let (installed, displaced) =
+                    rt.engine.replace_clip_compressed_with_pcm(handle, pcm);
+                drop(displaced);
+                return installed;
             }
-        });
+        }
+        let bundle_backing = unloaded_backing.or_else(|| meta_info.map(|(key, _, _)| key));
         if let Some(backing) = bundle_backing.as_deref()
             && backing.starts_with("bundle:")
         {
@@ -1851,12 +1891,22 @@ fn prefetch_clip_handle(handle: u64) -> bool {
                 if let Some(compressed) =
                     try_open_fsb5_compressed_bytes(Arc::clone(bytes), *subsound)
                 {
-                    let st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.generations.get(&handle).copied().unwrap_or(0) == expected_gen {
-                        let (_, displaced) = rt.engine.set_clip_compressed(handle, compressed);
-                        drop(st);
-                        drop(displaced);
-                    }
+                    let (displaced, removed_lazy) = {
+                        let st = rt.prefetch_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.generations.get(&handle).copied().unwrap_or(0) == expected_gen {
+                            let (ok, displaced) = rt.engine.set_clip_compressed(handle, compressed);
+                            let removed_lazy = if ok {
+                                take_matching_lazy_fsb5(rt, handle, bytes)
+                            } else {
+                                None
+                            };
+                            (displaced, removed_lazy)
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    drop(displaced);
+                    drop(removed_lazy);
                     return;
                 }
                 if let Ok(clip) = decode_fsb5_bytes(bytes, *subsound) {
@@ -5136,7 +5186,175 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let _ = std::fs::remove_file(&tmp);
+
+        // 4. Unsupported codec and invalid Vorbis setup CRC fail loudly via ffi_decode_clip
+        //    (never silently attached as a failing CompressedClipSource).
+        static LOGGED_ERRORS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        fn capture_err(msg: &str) {
+            LOGGED_ERRORS
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(msg.to_string());
+        }
+        LOGGED_ERRORS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let prev_err_hooks = current_hooks();
+        set_platform_hooks(AudioPlatformHooks {
+            log_error: capture_err,
+            ..prev_err_hooks
+        });
+
+        let mut bad_codec = (*fsb_vorbis).to_vec();
+        bad_codec[24..28].copy_from_slice(&17u32.to_le_bytes()); // Opus (unsupported)
+        let h_bad_codec = 99_403u64;
+        let mut bad_info = AudioClipInfo::default();
+        assert_eq!(
+            unsafe {
+                ffi_decode_clip(
+                    h_bad_codec,
+                    bad_codec.as_ptr(),
+                    bad_codec.len() as i32,
+                    0,
+                    0,
+                    &mut bad_info,
+                )
+            },
+            -1,
+            "unsupported FSB5 codec must fail loudly on ffi_decode_clip"
+        );
+        assert!(!rt.engine.is_clip_compressed(h_bad_codec));
+
+        let mut bad_crc = (*fsb_vorbis).to_vec();
+        // Overwrite the 4-byte Vorbis setup CRC in the VORBISDATA chunk (at header 0x3C + 8 mode + 4 chunk hdr).
+        bad_crc[0x3C + 12..0x3C + 16].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let h_bad_crc = 99_404u64;
+        assert_eq!(
+            unsafe {
+                ffi_decode_clip(
+                    h_bad_crc,
+                    bad_crc.as_ptr(),
+                    bad_crc.len() as i32,
+                    0,
+                    0,
+                    &mut bad_info,
+                )
+            },
+            -1,
+            "FSB5 Vorbis with unknown setup CRC must fail loudly on ffi_decode_clip"
+        );
+        assert!(!rt.engine.is_clip_compressed(h_bad_crc));
+        assert!(
+            LOGGED_ERRORS
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                >= 2,
+            "unsupported FSB5 failures must log explicit errors"
+        );
+        set_platform_hooks(prev_err_hooks);
+
+        // 5. Bundle streaming FSB5 drops duplicate LazyClipSource::Fsb5 on attach, so:
+        //    (a) closed-bundle SetData still materializes full PCM from the resident source, and
+        //    (b) open-bundle UnloadAudioData drops the sole Arc<[u8]> reference completely.
+        let h_closed = 99_405u64;
+        let closed_key = "bundle:999996/closed.resS:0:128:0";
+        let shared_fsb = Arc::clone(&fsb_vorbis);
+        rt.bundle_meta.lock().unwrap().insert(
+            h_closed,
+            BundleClipMeta {
+                key: closed_key.to_string(),
+                frames: frames as i32,
+                channels: channels as i32,
+                frequency: rate as i32,
+                ambisonic: 0,
+            },
+        );
+        rt.lazy_sources.lock().unwrap().insert(
+            h_closed,
+            LazyClipSource::Fsb5 {
+                bytes: Arc::clone(&shared_fsb),
+                subsound: 0,
+            },
+        );
+        rt.engine.add_backed_clip(
+            h_closed,
+            unbound_audio::Clip::unloaded(channels, rate, frames),
+            closed_key.to_string(),
+        );
+        assert!(ensure_clip_ready_for_playback(h_closed));
+        assert!(rt.engine.is_clip_compressed(h_closed));
+        assert!(
+            !rt.lazy_sources.lock().unwrap().contains_key(&h_closed),
+            "installing Fsb5CompressedSource must drop duplicate LazyClipSource::Fsb5"
+        );
+        // Closed bundle (bundle_id 999996 is not open): SetData must still materialize PCM from
+        // the resident Fsb5CompressedSource without failing against the closed bundle.
+        let mut closed_write = vec![0.5f32; 16];
+        assert_eq!(
+            unsafe {
+                ffi_clip_data(
+                    h_closed,
+                    32,
+                    closed_write.as_mut_ptr(),
+                    closed_write.len() as i32,
+                    1,
+                )
+            },
+            1,
+            "SetData on closed-bundle streaming FSB5 must materialize from resident source"
+        );
+        assert!(!rt.engine.is_clip_compressed(h_closed));
+        let mut closed_verify = vec![0.0f32; 16];
+        assert_eq!(
+            unsafe {
+                ffi_clip_data(
+                    h_closed,
+                    32,
+                    closed_verify.as_mut_ptr(),
+                    closed_verify.len() as i32,
+                    0,
+                )
+            },
+            1
+        );
+        assert!((closed_verify[0] - 0.5).abs() < 1e-3);
+
+        // Verify unload_clip_samples drops the sole Arc<[u8]> reference when no duplicate lazy entry remains.
+        let h_drop = 99_406u64;
+        let unique_fsb: Arc<[u8]> = Arc::from((*fsb_vorbis).to_vec());
+        let weak_fsb = Arc::downgrade(&unique_fsb);
+        rt.lazy_sources.lock().unwrap().insert(
+            h_drop,
+            LazyClipSource::Fsb5 {
+                bytes: unique_fsb,
+                subsound: 0,
+            },
+        );
+        rt.engine.add_backed_clip(
+            h_drop,
+            unbound_audio::Clip::unloaded(channels, rate, frames),
+            "bundle:999997/drop.resS:0:128:0".to_string(),
+        );
+        assert!(ensure_clip_ready_for_playback(h_drop));
+        assert!(rt.engine.is_clip_compressed(h_drop));
+        assert!(!rt.lazy_sources.lock().unwrap().contains_key(&h_drop));
+        let (unloaded, freed) = rt.engine.unload_clip_samples(h_drop);
+        drop(freed);
+        assert!(unloaded);
+        assert!(
+            weak_fsb.upgrade().is_none(),
+            "unloading streaming FSB5 clip must drop the sole encoded Arc<[u8]> with zero leak"
+        );
+
         ffi_release_clip(h_bundle);
         ffi_release_clip(h_raw);
+        ffi_release_clip(h_closed);
+        ffi_release_clip(h_drop);
     }
 }

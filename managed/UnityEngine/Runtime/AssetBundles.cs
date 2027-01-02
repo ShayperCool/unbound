@@ -631,7 +631,12 @@ namespace UnityEngine
             if (binary == null) return null;
             if (!CanLoadFromFileOffMainThread())
                 return Request(LoadFromMemory_Internal(binary, crc, async: true));
-            return EnqueueAsyncBundleLoad(LoadErrors.Memory, () => PrepareBytesLoadOffMainThread(binary, crc, fromStream: false));
+            // Snapshot caller bytes synchronously before handing off to a background worker,
+            // matching Unity's synchronous copy at the native boundary so caller buffer reuse
+            // or mutation cannot race with off-main decompression.
+            var snapshot = binary.Length == 0 ? Array.Empty<byte>() : new byte[binary.Length];
+            if (binary.Length > 0) Buffer.BlockCopy(binary, 0, snapshot, 0, binary.Length);
+            return EnqueueAsyncBundleLoad(LoadErrors.Memory, () => PrepareBytesLoadOffMainThread(snapshot, crc, fromStream: false));
         }
 
         public static AssetBundleCreateRequest LoadFromStreamAsync(Stream stream) => LoadFromStreamAsync(stream, 0, 0);
@@ -648,11 +653,12 @@ namespace UnityEngine
                 long remaining = ms.Length - pos;
                 if (pos >= 0 && pos <= ms.Length && remaining <= int.MaxValue && msSeg.Offset + pos + remaining <= msSeg.Array.Length)
                 {
-                    byte[] arr = msSeg.Array;
                     int offset = msSeg.Offset + (int)pos;
                     int count = (int)remaining;
+                    var snapshot = count == 0 ? Array.Empty<byte>() : new byte[count];
+                    if (count > 0) Buffer.BlockCopy(msSeg.Array, offset, snapshot, 0, count);
                     ms.Position = ms.Length;
-                    return EnqueueAsyncBundleLoad(LoadErrors.Stream, () => PrepareBytesLoadOffMainThread(new ReadOnlySpan<byte>(arr, offset, count), crc, fromStream: true));
+                    return EnqueueAsyncBundleLoad(LoadErrors.Stream, () => PrepareBytesLoadOffMainThread(snapshot, crc, fromStream: true));
                 }
             }
             return EnqueueAsyncBundleLoad(LoadErrors.Stream, () => PrepareStreamLoadOffMainThread(stream, crc));

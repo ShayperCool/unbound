@@ -553,6 +553,34 @@ namespace UnityEngine.Tests
                 Thread.Sleep(5);
             }
             lock (lockObj) Assert.Contains(1103UL, closed);
+
+            // 5. Mutating caller byte[] or MemoryStream immediately after starting an async load
+            //    must NOT corrupt the off-main decompression (synchronous snapshot parity).
+            var mutableMem = (byte[])validBytes.Clone();
+            var snapMemReq = AssetBundle.LoadFromMemoryAsync(mutableMem);
+            Array.Fill(mutableMem, (byte)0xFF); // overwrite caller buffer immediately
+            for (int i = 0; i < 200 && !snapMemReq.isDone; i++)
+            {
+                Thread.Sleep(5);
+                RunPending.Invoke(null, null);
+            }
+            Assert.True(snapMemReq.isDone);
+            Assert.NotNull(snapMemReq.assetBundle);
+            snapMemReq.assetBundle.Unload(true);
+
+            var mutableStreamBuf = (byte[])validBytes.Clone();
+            using var mutableMs = new MemoryStream(mutableStreamBuf, 0, mutableStreamBuf.Length, writable: true, publiclyVisible: true);
+            var snapStreamReq = AssetBundle.LoadFromStreamAsync(mutableMs);
+            Array.Fill(mutableStreamBuf, (byte)0xEE); // overwrite backing array immediately
+            mutableMs.SetLength(0);
+            for (int i = 0; i < 200 && !snapStreamReq.isDone; i++)
+            {
+                Thread.Sleep(5);
+                RunPending.Invoke(null, null);
+            }
+            Assert.True(snapStreamReq.isDone);
+            Assert.NotNull(snapStreamReq.assetBundle);
+            snapStreamReq.assetBundle.Unload(true);
         }
     }
 }

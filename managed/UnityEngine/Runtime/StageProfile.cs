@@ -646,22 +646,24 @@ namespace Unbound.Runtime
 
     /// <summary>
     /// Lightweight slow-scene-load breakdown telemetry for standalone/Android builds. Has strictly
-    /// zero per-frame cost (every hook checks a single static <see cref="IsActive"/> flag that is
-    /// only set during an active scene load) and emits one concise <c>INFO</c> line only when a
-    /// scene load exceeds <see cref="DefaultThresholdMs"/> (400 ms).
+    /// zero per-frame cost (every hook checks a single thread-local <see cref="IsActive"/> flag that
+    /// is only set during an active standalone/mobile scene load) and emits one concise <c>INFO</c>
+    /// line only when a scene load exceeds <see cref="DefaultThresholdMs"/> (400 ms). Note that
+    /// <c>upload</c>, <c>physics_cook</c>, and <c>audio</c> are nested inside <c>graph</c> and
+    /// <c>activate</c>, so sub-phase timings are not mutually exclusive.
     /// </summary>
     internal static class SceneLoadTelemetry
     {
         internal const double DefaultThresholdMs = 400.0;
         static readonly double s_TicksToMs = 1000.0 / Stopwatch.Frequency;
 
-        static int s_ActiveDepth;
-        static long s_DocsTicks;
-        static long s_GraphTicks;
-        static long s_UploadTicks;
-        static long s_ActivateTicks;
-        static long s_PhysicsCookTicks;
-        static long s_AudioTicks;
+        [ThreadStatic] static int s_ActiveDepth;
+        [ThreadStatic] static long s_DocsTicks;
+        [ThreadStatic] static long s_GraphTicks;
+        [ThreadStatic] static long s_UploadTicks;
+        [ThreadStatic] static long s_ActivateTicks;
+        [ThreadStatic] static long s_PhysicsCookTicks;
+        [ThreadStatic] static long s_AudioTicks;
 
         static double s_ThresholdMs = DefaultThresholdMs;
         static Action<string> s_TestSink;
@@ -714,6 +716,7 @@ namespace Unbound.Runtime
 
         internal readonly struct Scope
         {
+            internal readonly bool Active;
             internal readonly long StartTicks;
             internal readonly long DocsBefore;
             internal readonly long GraphBefore;
@@ -731,6 +734,7 @@ namespace Unbound.Runtime
                 long physicsCookBefore,
                 long audioBefore)
             {
+                Active = true;
                 StartTicks = startTicks;
                 DocsBefore = docsBefore;
                 GraphBefore = graphBefore;
@@ -743,6 +747,8 @@ namespace Unbound.Runtime
 
         internal static Scope Enter()
         {
+            if (!UnityEngine.ProjectInfo.IsStandalonePlayer && s_TestSink == null)
+                return default;
             s_ActiveDepth++;
             return new Scope(
                 Stopwatch.GetTimestamp(),
@@ -756,6 +762,7 @@ namespace Unbound.Runtime
 
         internal static void Exit(string sceneName, bool isBoot, in Scope scope, long extraDocsTicks = 0L)
         {
+            if (!scope.Active) return;
             if (s_ActiveDepth > 0) s_ActiveDepth--;
             if (!UnityEngine.ProjectInfo.IsStandalonePlayer && s_TestSink == null) return;
             long totalTicks = (Stopwatch.GetTimestamp() - scope.StartTicks) + Math.Max(0L, extraDocsTicks);

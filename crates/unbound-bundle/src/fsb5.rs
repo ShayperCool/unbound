@@ -109,7 +109,7 @@ pub fn parse(bytes: &[u8], index: usize) -> Result<Sound<'_>> {
     let names_size = u32_at(bytes, 16)? as usize;
     let data_size = u32_at(bytes, 20)? as usize;
     let codec = Codec::of(u32_at(bytes, 24)?);
-    let header_size = if version == 0 { 0x40 } else { 0x3C };
+    let header_size: usize = if version == 0 { 0x40 } else { 0x3C };
     if index >= count {
         bail!("the FSB5 bank has {count} sounds, not a sound {index}");
     }
@@ -168,22 +168,142 @@ pub fn parse(bytes: &[u8], index: usize) -> Result<Sound<'_>> {
     })
 }
 
+/// Lightweight metadata returned by [`probe_file`] without loading the bank's sample payload.
+#[derive(Debug, Clone, Copy)]
+pub struct ProbedSound {
+    pub codec: Codec,
+    pub channels: usize,
+    pub rate: u32,
+    pub frames: usize,
+    pub vorbis_crc: Option<u32>,
+}
+
+fn validate_sound_streamable(
+    codec: Codec,
+    channels: usize,
+    rate: u32,
+    vorbis_crc: Option<u32>,
+) -> Result<()> {
+    if channels == 0 {
+        bail!("FSB5 sound has zero channels");
+    }
+    match codec {
+        Codec::Pcm16 | Codec::ImaAdpcm => Ok(()),
+        Codec::Vorbis => {
+            let crc = vorbis_crc.context("an FSB5 Vorbis sound without its setup chunk")?;
+            find_headers(channels, rate, crc).context("a Vorbis clip (FMOD) does not decode")?;
+            Ok(())
+        }
+        other => bail!("{} audio (FMOD) is not supported", other.name()),
+    }
+}
+
 /// Parses sound `index` and verifies its codec (and Vorbis setup header, when applicable) is
 /// supported by [`decode`] without decoding any PCM samples.
 pub fn probe(bytes: &[u8], index: usize) -> Result<Sound<'_>> {
     let sound = parse(bytes, index)?;
-    match sound.codec {
-        Codec::Pcm16 | Codec::ImaAdpcm => {}
-        Codec::Vorbis => {
-            let crc = sound
-                .vorbis_crc
-                .context("an FSB5 Vorbis sound without its setup chunk")?;
-            find_headers(sound.channels, sound.rate, crc)
-                .context("a Vorbis clip (FMOD) does not decode")?;
-        }
-        other => bail!("{} audio (FMOD) is not supported", other.name()),
-    }
+    validate_sound_streamable(sound.codec, sound.channels, sound.rate, sound.vorbis_crc)?;
     Ok(sound)
+}
+
+/// Reads only the FSB5 file header and sample-header table from `path` (avoiding reading the
+/// audio payload into memory) and validates that sound `index` is streamable.
+pub fn probe_file(path: &std::path::Path, index: usize) -> Result<ProbedSound> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len() as usize;
+    let mut fixed = [0u8; 0x40];
+    if file_len < 0x3C {
+        bail!("truncated FSB5 bank");
+    }
+    file.read_exact(&mut fixed[..0x3C])?;
+    if !fixed.starts_with(b"FSB5") {
+        bail!("not an FSB5 bank");
+    }
+    let version = u32_at(&fixed, 4)?;
+    let count = u32_at(&fixed, 8)? as usize;
+    let headers_size = u32_at(&fixed, 12)? as usize;
+    let names_size = u32_at(&fixed, 16)? as usize;
+    let data_size = u32_at(&fixed, 20)? as usize;
+    let codec = Codec::of(u32_at(&fixed, 24)?);
+    let header_size: usize = if version == 0 { 0x40 } else { 0x3C };
+    if version == 0 {
+        if file_len < 0x40 {
+            bail!("truncated FSB5 bank");
+        }
+        file.read_exact(&mut fixed[0x3C..0x40])?;
+    }
+    if index >= count {
+        bail!("the FSB5 bank has {count} sounds, not a sound {index}");
+    }
+    let data_start = header_size
+        .checked_add(headers_size)
+        .and_then(|v| v.checked_add(names_size))
+        .context("truncated FSB5 bank")?;
+    let data_end = data_start
+        .checked_add(data_size)
+        .context("truncated FSB5 bank")?;
+    if data_end > file_len {
+        bail!("truncated FSB5 bank");
+    }
+    let mut sample_headers = vec![0u8; headers_size];
+    file.read_exact(&mut sample_headers)?;
+    let mut at = 0usize;
+    let mut target = None;
+    let mut next_offset = None;
+    for i in 0..count {
+        let mode = u64::from_le_bytes(
+            sample_headers
+                .get(at..at + 8)
+                .context("truncated FSB5 bank")?
+                .try_into()?,
+        );
+        at += 8;
+        let mut rate = *RATES
+            .get(((mode >> 1) & 0xF) as usize)
+            .context("an FSB5 sound has an unknown rate")?;
+        let mut channels = [1, 2, 6, 8][((mode >> 5) & 3) as usize];
+        let offset = (((mode >> 7) & 0x7FF_FFFF) << 5) as usize;
+        let frames = (mode >> 34) as usize;
+        let mut vorbis_crc = None;
+        let mut more = mode & 1 != 0;
+        while more {
+            let chunk = u32_at(&sample_headers, at)?;
+            at += 4;
+            more = chunk & 1 != 0;
+            let size = ((chunk >> 1) & 0xFF_FFFF) as usize;
+            let body = sample_headers
+                .get(at..at + size)
+                .context("truncated FSB5 bank")?;
+            match chunk >> 25 {
+                1 if size >= 1 => channels = body[0] as usize,
+                2 if size >= 4 => rate = u32_at(body, 0)?,
+                11 if size >= 4 => vorbis_crc = Some(u32_at(body, 0)?),
+                _ => {}
+            }
+            at += size;
+        }
+        if i == index {
+            target = Some((rate, channels, offset, frames, vorbis_crc));
+        } else if i == index + 1 {
+            next_offset = Some(offset);
+            break;
+        }
+    }
+    let (rate, channels, offset, frames, vorbis_crc) =
+        target.context("the FSB5 bank has fewer sounds than declared")?;
+    let end = next_offset.unwrap_or(data_size);
+    if offset > data_size || end.max(offset) > data_size {
+        bail!("an FSB5 sound lies past the bank's data");
+    }
+    validate_sound_streamable(codec, channels, rate, vorbis_crc)?;
+    Ok(ProbedSound {
+        codec,
+        channels,
+        rate,
+        frames,
+        vorbis_crc,
+    })
 }
 
 /// Decodes the sound `index` of a bank.

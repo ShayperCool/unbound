@@ -233,7 +233,25 @@ namespace UnityEngine.Tests
             Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
             Assert.Equal(3, CookedMeshCache.s_HitCount - hits0);
 
-            // Verify geometry actually reflects both non-uniform (x in [2, 6]) and mirrored X (x in [-3, -1]).
+            // Verify geometry actually reflects both non-uniform (x in [2, 6]) and mirrored X (x in [-3, -1]),
+            // including Unity's default queriesHitBackfaces = false front-face/outward-normal & backface-miss contract.
+            Physics.queriesHitBackfaces = false;
+            Assert.True(Physics.Raycast(pPos + new Vector3(2f, 0f, -5f), Vector3.forward, out var hitPos, 10f));
+            Assert.True(Vector3.Dot(hitPos.normal, Vector3.back) > 0.99f);
+            Assert.False(Physics.Raycast(pPos + new Vector3(2f, 0f, 5f), Vector3.back, out _, 10f));
+
+            Assert.True(Physics.Raycast(pNonUni + new Vector3(4f, 0f, -5f), Vector3.forward, out var hitNonUni, 10f));
+            Assert.True(Vector3.Dot(hitNonUni.normal, Vector3.back) > 0.99f);
+            Assert.False(Physics.Raycast(pNonUni + new Vector3(4f, 0f, 5f), Vector3.back, out _, 10f));
+            Assert.False(Physics.Raycast(pNonUni + new Vector3(1.5f, 0f, -5f), Vector3.forward, out _, 10f));
+
+            // PhysX PxMeshScale(-1, 1, 1) flips winding for negative determinant so the mirrored triangle
+            // keeps the same outward front-face normal (-Z) and still culls backfaces from +Z.
+            Assert.True(Physics.Raycast(pNeg + new Vector3(-2f, 0f, -5f), Vector3.forward, out var hitNeg, 10f));
+            Assert.True(Vector3.Dot(hitNeg.normal, Vector3.back) > 0.99f);
+            Assert.False(Physics.Raycast(pNeg + new Vector3(-2f, 0f, 5f), Vector3.back, out _, 10f));
+            Assert.False(Physics.Raycast(pNeg + new Vector3(2f, 0f, -5f), Vector3.forward, out _, 10f));
+
             Physics.queriesHitBackfaces = true;
             Assert.True(Physics.Raycast(pPos + new Vector3(2f, 0f, 5f), Vector3.back, out _, 10f));
             Assert.False(Physics.Raycast(pPos + new Vector3(-2f, 0f, 5f), Vector3.back, out _, 10f));
@@ -643,6 +661,48 @@ namespace UnityEngine.Tests
             {
                 Native.CallOverride = prevCall;
             }
+        }
+
+        [Fact]
+        public void NativeSkinReadbackPendingMeshColliderRehydratesAndHitsRaycast()
+        {
+            Assert.True(SkinningNative.HasRetained, "Native retained skinning must be available");
+            var root = MakeGo("SkinColliderRig", Origin + new Vector3(-320f, 0f, 0f));
+            var boneGo = MakeGo("SkinColliderBone", Origin + new Vector3(-320f, 0f, 0f));
+            boneGo.transform.SetParent(root.transform, worldPositionStays: true);
+
+            var srcMesh = MakeCube(1f, "SkinColliderSource");
+            int vc = srcMesh.m_Vertices.Length;
+            var weights = new BoneWeight[vc];
+            for (int i = 0; i < vc; i++)
+                weights[i] = new BoneWeight { boneIndex0 = 0, weight0 = 1f };
+            srcMesh.boneWeights = weights;
+            srcMesh.bindposes = new[] { Matrix4x4.identity };
+            srcMesh.SetReadableQuietly(false);
+
+            var smr = root.AddComponent<SkinnedMeshRenderer>();
+            smr.sharedMesh = srcMesh;
+            smr.bones = new[] { boneGo.transform };
+            smr.rootBone = boneGo.transform;
+
+            SkinnedMeshTests.NextSkinningFrame();
+            var deformed = smr.DrawGeometry(out _);
+            Assert.NotNull(deformed);
+            Assert.NotEqual(0UL, deformed.m_NativeSkinOutputId);
+            Assert.True(deformed.m_NativeSkinReadbackPending);
+            // Simulate post-upload ReleaseNativeSkinDeformedCpuArrays() clearing managed m_Vertices
+            // while m_NativeSkinReadbackPending and vertexCount remain active.
+            deformed.m_Vertices = Array.Empty<Vector3>();
+            Assert.Empty(deformed.m_Vertices);
+            Assert.Equal(vc, deformed.vertexCount);
+
+            var colPos = Origin + new Vector3(-340f, 0f, 0f);
+            var colGo = MakeGo("SkinColliderTarget", colPos);
+            AttachMeshCollider(colGo, deformed);
+
+            Assert.False(deformed.m_NativeSkinReadbackPending);
+            Assert.Equal(vc, deformed.m_Vertices.Length);
+            Assert.True(Physics.Raycast(colPos + new Vector3(0f, 0f, -5f), Vector3.forward, out _, 10f));
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
