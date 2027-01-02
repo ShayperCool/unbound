@@ -1,14 +1,13 @@
 name: ci
 
 on:
-  pull_request:
   push:
-    branches: [main]
+    tags: ['v*', 'hub-v*']
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -111,7 +110,7 @@ jobs:
           wait
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2 # Manual runs compare with the first parent.
+          fetch-depth: 2 # Tag and manual runs compare with the first parent.
       - name: Install system packages
         run: |
           sudo apt-get update
@@ -136,7 +135,7 @@ jobs:
           shared-key: ci-linux-x86_64
           cache-all-crates: true
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/hub-v') || github.event_name == 'workflow_dispatch' }}
       - name: Cache Unity 6000.0 API reference
         id: unity-ref-cache
         uses: actions/cache/restore@v4
@@ -204,11 +203,11 @@ jobs:
       - name: Select Tier 2 base commit
         id: perf-base
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.before }}
         run: |
-          # A push can contain multiple commits. Prefer its previous tip over HEAD^.
-          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
-            BASE_SHA="$(git rev-parse HEAD^1)"
+          # Tag pushes (before=0000...) and manual dispatches compare with the first parent.
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ || "$GITHUB_REF" == refs/tags/* ]]; then
+            BASE_SHA="$(git rev-parse HEAD~1)"
           fi
           echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
 
