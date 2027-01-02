@@ -2911,6 +2911,7 @@ pub unsafe extern "C" fn unbound_android_call(
                             req_report_crc,
                         ) {
                             Ok(reply) => {
+                                let _ = maybe_purge_after_bundle_open();
                                 unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
                                 0
                             }

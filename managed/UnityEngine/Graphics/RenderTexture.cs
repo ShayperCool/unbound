@@ -447,9 +447,13 @@ namespace UnityEngine
                 total += colorChain * sliceCount * colorMultiplier;
             }
 
-            if (depthBits > 0)
+            if (depthBits != 0)
             {
-                int depthBytesPerPixel = depthBits <= 16 ? 2 : 4;
+                // StoredDepthBits encodes D24_UNorm as negative sentinel Depth24Bits (-24) and
+                // D32_SFloat_S8_UInt as Depth32StencilBits (-32, 8 bytes/pixel on GPU).
+                int depthBytesPerPixel = depthBits == TexturePacket.Depth32StencilBits
+                    ? 8
+                    : (Math.Abs(depthBits) <= 16 ? 2 : 4);
                 total += w * h * depthBytesPerPixel * sliceCount * samples;
             }
 

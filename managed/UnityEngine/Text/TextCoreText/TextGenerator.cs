@@ -740,6 +740,7 @@ namespace UnityEngine.TextCore.Text
         }
 
         static readonly List<int> s_PruneSpriteMaterialKeys = new List<int>();
+        static readonly List<Material> s_PruneSpriteMaterialsToDestroy = new List<Material>();
 
         /// <summary>Removes destroyed default sprite materials and frees orphaned
         /// <c>HideAndDontSave</c> sprite materials whose owning <see cref="SpriteAsset"/> has been
@@ -748,6 +749,7 @@ namespace UnityEngine.TextCore.Text
         {
             if (s_DefaultSpriteMaterials.Count == 0) return 0;
             s_PruneSpriteMaterialKeys.Clear();
+            s_PruneSpriteMaterialsToDestroy.Clear();
             foreach (var pair in s_DefaultSpriteMaterials)
             {
                 var mat = pair.Value;
@@ -759,14 +761,17 @@ namespace UnityEngine.TextCore.Text
                 var owner = Unbound.Runtime.ObjectRegistry.FindById(pair.Key);
                 if (owner == null || owner.m_Destroyed)
                 {
-                    Object.DestroyImmediate(mat);
                     s_PruneSpriteMaterialKeys.Add(pair.Key);
+                    s_PruneSpriteMaterialsToDestroy.Add(mat);
                 }
             }
             int removed = s_PruneSpriteMaterialKeys.Count;
             for (int i = 0; i < removed; i++)
                 s_DefaultSpriteMaterials.Remove(s_PruneSpriteMaterialKeys[i]);
             s_PruneSpriteMaterialKeys.Clear();
+            for (int i = 0; i < s_PruneSpriteMaterialsToDestroy.Count; i++)
+                Object.DestroyImmediate(s_PruneSpriteMaterialsToDestroy[i]);
+            s_PruneSpriteMaterialsToDestroy.Clear();
             return removed;
         }
 

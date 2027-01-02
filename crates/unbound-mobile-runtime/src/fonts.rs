@@ -96,6 +96,10 @@ struct FontRegistry {
     ref_counts: HashMap<u64, usize>,
     data_cache: HashMap<(u64, u64, usize, u32), u64>,
     path_cache: HashMap<(PathBuf, u32), (u64, u128, u64)>,
+    /// Per-handle file provenance populated whenever a handle is backed by an on-disk path.
+    /// Kept independently of `path_cache` so multiple handles referring to the same file never
+    /// lose re-hydratable status when `path_cache` points to a sibling handle.
+    handle_paths: HashMap<u64, (PathBuf, u32)>,
     /// File-backed faces evicted by LRU budget trimming so subsequent glyph/metrics lookups on
     /// an existing handle transparently reload from disk instead of failing.
     evicted_paths: HashMap<u64, (PathBuf, u32, String)>,
@@ -151,6 +155,9 @@ impl FontRegistry {
     ) -> (u64, Arc<LoadedFont>) {
         if let Some((handle, existing)) = self.lookup_by_data(loaded.data_key, loaded.data()) {
             if let Some((path, face_index, (len, mtime_ns))) = path_entry {
+                self.handle_paths
+                    .entry(handle)
+                    .or_insert_with(|| (path.clone(), face_index));
                 self.path_cache
                     .insert((path, face_index), (len, mtime_ns, handle));
             }
@@ -167,6 +174,7 @@ impl FontRegistry {
         loaded.touch();
         self.data_cache.insert(loaded.data_key, handle);
         if let Some((path, face_index, (len, mtime_ns))) = path_entry {
+            self.handle_paths.insert(handle, (path.clone(), face_index));
             self.path_cache
                 .insert((path, face_index), (len, mtime_ns, handle));
         }
@@ -188,6 +196,7 @@ impl FontRegistry {
             }
             self.ref_counts.remove(&handle);
             self.evicted_paths.remove(&handle);
+            self.handle_paths.remove(&handle);
             return true;
         }
         if let Some(count) = self.ref_counts.get_mut(&handle)
@@ -201,6 +210,7 @@ impl FontRegistry {
         };
         self.ref_counts.remove(&handle);
         self.evicted_paths.remove(&handle);
+        self.handle_paths.remove(&handle);
         if self.data_cache.get(&removed.data_key).copied() == Some(handle) {
             self.data_cache.remove(&removed.data_key);
         }
@@ -214,6 +224,7 @@ impl FontRegistry {
         self.ref_counts.clear();
         self.data_cache.clear();
         self.path_cache.clear();
+        self.handle_paths.clear();
         self.evicted_paths.clear();
         count
     }
@@ -223,15 +234,17 @@ impl FontRegistry {
     }
 
     fn loaded_font_bytes(&self) -> usize {
-        self.faces.values().map(|f| f.data().len()).sum()
-    }
-
-    fn path_for_handle(&self, handle: u64) -> Option<(PathBuf, u32)> {
-        self.path_cache
-            .iter()
-            .find_map(|((path, face_index), &(_, _, h))| {
-                (h == handle).then(|| (path.clone(), *face_index))
-            })
+        // Deduplicate shared `Arc<LoadedFont>` backing buffers across re-hydrated sibling handles.
+        let mut seen = Vec::with_capacity(self.faces.len());
+        let mut total = 0usize;
+        for f in self.faces.values() {
+            let ptr = Arc::as_ptr(f) as usize;
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                total = total.saturating_add(f.data().len());
+            }
+        }
+        total
     }
 
     fn evict_lru_to_budget_inner(
@@ -243,37 +256,46 @@ impl FontRegistry {
         if total_bytes <= max_bytes {
             return (0, 0);
         }
-        let mut candidates: Vec<(u64, u64, usize)> = self
+        let mut candidates: Vec<(u64, u64)> = self
             .faces
             .iter()
             .filter_map(|(&h, f)| {
-                if file_backed_only && self.path_for_handle(h).is_none() {
+                if file_backed_only && !self.handle_paths.contains_key(&h) {
                     return None;
                 }
-                Some((f.last_used.load(Ordering::Relaxed), h, f.data().len()))
+                Some((f.last_used.load(Ordering::Relaxed), h))
             })
             .collect();
-        candidates.sort_unstable_by_key(|&(used, h, _)| (used, h));
+        candidates.sort_unstable_by_key(|&(used, h)| (used, h));
 
         let mut evicted = 0usize;
         let mut freed_bytes = 0usize;
-        for (_, handle, len) in candidates {
+        for (_, handle) in candidates {
             if total_bytes <= max_bytes {
                 break;
             }
-            let path_info = self.path_for_handle(handle);
+            let path_info = self.handle_paths.get(&handle).cloned();
             if let Some(removed) = self.faces.remove(&handle) {
+                let removed_ptr = Arc::as_ptr(&removed) as usize;
+                let still_shared = self
+                    .faces
+                    .values()
+                    .any(|other| Arc::as_ptr(other) as usize == removed_ptr);
                 if let Some((path, face_index)) = path_info {
                     self.evicted_paths
                         .insert(handle, (path, face_index, removed.family.clone()));
                 } else {
                     self.ref_counts.remove(&handle);
+                    self.handle_paths.remove(&handle);
                 }
                 if self.data_cache.get(&removed.data_key).copied() == Some(handle) {
                     self.data_cache.remove(&removed.data_key);
                 }
-                total_bytes = total_bytes.saturating_sub(len);
-                freed_bytes = freed_bytes.saturating_add(len);
+                if !still_shared {
+                    let len = removed.data().len();
+                    total_bytes = total_bytes.saturating_sub(len);
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
                 evicted += 1;
             }
         }
@@ -299,10 +321,15 @@ impl FontRegistry {
         path: PathBuf,
         face_index: u32,
         stamp: Option<(u64, u128)>,
-    ) -> Arc<LoadedFont> {
+    ) -> Option<Arc<LoadedFont>> {
         if let Some(existing) = self.faces.get(&handle) {
             existing.touch();
-            return existing.clone();
+            return Some(existing.clone());
+        }
+        // Only re-hydrate if `handle` is still registered as evicted; if another thread called
+        // `release(handle)` or `release_all()` while we read from disk, do NOT resurrect it.
+        if self.evicted_paths.remove(&handle).is_none() {
+            return None;
         }
         // If another live handle already holds identical font bytes, share its `Arc<LoadedFont>`
         // rather than keeping duplicate font tables resident in memory.
@@ -314,14 +341,17 @@ impl FontRegistry {
             .cloned()
             .unwrap_or(loaded);
         shared.touch();
-        self.evicted_paths.remove(&handle);
+        self.handle_paths
+            .entry(handle)
+            .or_insert_with(|| (path.clone(), face_index));
         self.data_cache.entry(shared.data_key).or_insert(handle);
         if let Some((len, mtime_ns)) = stamp {
             self.path_cache
-                .insert((path, face_index), (len, mtime_ns, handle));
+                .entry((path, face_index))
+                .or_insert((len, mtime_ns, handle));
         }
         self.faces.insert(handle, shared.clone());
-        shared
+        Some(shared)
     }
 }
 
@@ -718,6 +748,9 @@ fn open_source_mobile(
         if let (Some((h, _)), Some((path, face_index, (len, mtime_ns)))) =
             (&hit, path_entry.as_ref())
         {
+            reg.handle_paths
+                .entry(*h)
+                .or_insert_with(|| (path.clone(), *face_index));
             reg.path_cache
                 .insert((path.clone(), *face_index), (*len, *mtime_ns, *h));
         }
@@ -1139,7 +1172,7 @@ fn get_face(handle: u64) -> Option<Arc<LoadedFont>> {
     let data_key = hash_font_data_key(&bytes, face_index);
     let loaded = parse_loaded_font(bytes, face_index, data_key, family_hint)?;
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-    Some(reg.rehydrate_loaded(handle, loaded, path, face_index, stamp))
+    reg.rehydrate_loaded(handle, loaded, path, face_index, stamp)
 }
 
 pub fn describe(handle: u64) -> Result<Value, String> {
@@ -2485,5 +2518,70 @@ mod tests {
 
         assert!(release(handle));
         let _ = std::fs::remove_file(&tmp_path);
+
+        // 3) Regression test for P1 review findings:
+        //    (a) Concurrent release between eviction and `rehydrate_loaded` must NOT resurrect.
+        //    (b) Evict -> re-open -> rehydrate H1 -> evict must keep BOTH handles evictable and
+        //        deduplicate shared Arc bytes cleanly without double-counting.
+        let mut reg2 = FontRegistry::default();
+        let loaded_r1 =
+            parse_loaded_font(bytes_a.clone(), 0, key_a, "Controlled".to_string()).expect("r1");
+        let (h1, _) = reg2.insert_or_reuse(loaded_r1, Some((font_a_path.clone(), 0, stamp_a)));
+        let (ev1, _) = reg2.evict_rehydratable_lru_to_budget(0);
+        assert_eq!(ev1, 1);
+
+        // Simulate release(h1) racing while get_face was reading disk.
+        assert!(reg2.release(h1));
+        let loaded_r1_late =
+            parse_loaded_font(bytes_a.clone(), 0, key_a, "Controlled".to_string()).expect("late");
+        assert!(
+            reg2.rehydrate_loaded(h1, loaded_r1_late, font_a_path.clone(), 0, Some(stamp_a))
+                .is_none(),
+            "rehydrate_loaded must refuse to resurrect a handle released during disk I/O"
+        );
+        assert_eq!(reg2.loaded_font_count(), 0);
+        assert_eq!(reg2.loaded_font_bytes(), 0);
+
+        // Now test: open H1 -> evict H1 -> re-open H2 -> rehydrate H1 -> evict all.
+        let loaded_h1 =
+            parse_loaded_font(bytes_a.clone(), 0, key_a, "Controlled".to_string()).expect("h1");
+        let (h_first, _) = reg2.insert_or_reuse(loaded_h1, Some((font_a_path.clone(), 0, stamp_a)));
+        assert_eq!(reg2.evict_rehydratable_lru_to_budget(0), (1, bytes_a.len()));
+
+        let loaded_h2 =
+            parse_loaded_font(bytes_a.clone(), 0, key_a, "Controlled".to_string()).expect("h2");
+        let (h_second, _) =
+            reg2.insert_or_reuse(loaded_h2, Some((font_a_path.clone(), 0, stamp_a)));
+        assert_ne!(h_first, h_second);
+
+        let loaded_rehydrate =
+            parse_loaded_font(bytes_a.clone(), 0, key_a, "Controlled".to_string()).expect("reh");
+        let rehydrated = reg2
+            .rehydrate_loaded(
+                h_first,
+                loaded_rehydrate,
+                font_a_path.clone(),
+                0,
+                Some(stamp_a),
+            )
+            .expect("rehydrate h_first");
+        assert!(
+            Arc::ptr_eq(&rehydrated, reg2.faces.get(&h_second).unwrap()),
+            "rehydrated handle must share Arc<LoadedFont> with live sibling"
+        );
+        assert_eq!(
+            reg2.loaded_font_bytes(),
+            bytes_a.len(),
+            "shared Arc<LoadedFont> bytes must not be double-counted"
+        );
+        let (ev_both, freed_both) = reg2.evict_rehydratable_lru_to_budget(0);
+        assert_eq!(ev_both, 2, "both H1 and H2 must remain evictable");
+        assert_eq!(
+            freed_both,
+            bytes_a.len(),
+            "evicting shared sibling handles must count backing bytes once"
+        );
+        assert_eq!(reg2.loaded_font_count(), 0);
+        assert_eq!(reg2.loaded_font_bytes(), 0);
     }
 }

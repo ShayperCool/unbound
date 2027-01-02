@@ -26,6 +26,13 @@ namespace UnityEngine.Tests
             }
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void CreateAndAbandonRenderTexture(int width, int height, int depthBits)
+        {
+            var rt = new RenderTexture(width, height, depthBits);
+            Assert.True(rt.Create());
+        }
+
         [Fact]
         public void MemoryPressure_AccountsForTrackedGpuBytes_AndRenderTextureTracksLifecycle()
         {
@@ -57,9 +64,16 @@ namespace UnityEngine.Tests
                 totalDeviceMemoryBytes: 4096L * mb,
                 trackedGpuBytes: 64L * mb));
 
-            // Verify RenderTexture.TrackedGpuBytes tracks Create() and Release() accurately.
+            // Verify RenderTexture.TrackedGpuBytes tracks Create() and Release() accurately,
+            // including negative-sentinel depth formats (D24_UNorm shadowmap & D32_SFloat_S8_UInt).
+            ForceGcAndFinalizers();
+            GpuHandleLease.DrainPendingReleases(flushStream: false);
             long beforeRtBytes = RenderTexture.TrackedGpuBytes;
             var rt = new RenderTexture(512, 512, 24);
+            var shadowDesc = new RenderTextureDescriptor(512, 512, UnityEngine.Experimental.Rendering.GraphicsFormat.None, UnityEngine.Experimental.Rendering.GraphicsFormat.D24_UNorm);
+            var shadowRt = new RenderTexture(shadowDesc);
+            var d32s8Desc = new RenderTextureDescriptor(512, 512, UnityEngine.Experimental.Rendering.GraphicsFormat.None, UnityEngine.Experimental.Rendering.GraphicsFormat.D32_SFloat_S8_UInt);
+            var d32s8Rt = new RenderTexture(d32s8Desc);
             try
             {
                 Assert.True(rt.Create());
@@ -69,13 +83,35 @@ namespace UnityEngine.Tests
                     $"Expected >= 2 MiB tracked RT bytes, got delta {createdRtBytes - beforeRtBytes}");
                 Assert.True(ProfilerCore.SampleTrackedGpuBytes() >= createdRtBytes);
 
+                Assert.True(shadowRt.Create());
+                long afterShadowBytes = RenderTexture.TrackedGpuBytes;
+                // D24_UNorm uses negative sentinel Depth24Bits (-24): must still track 512*512*4 = 1 MiB.
+                Assert.Equal(mb, afterShadowBytes - createdRtBytes);
+
+                Assert.True(d32s8Rt.Create());
+                long afterD32S8Bytes = RenderTexture.TrackedGpuBytes;
+                // D32_SFloat_S8_UInt uses negative sentinel Depth32StencilBits (-32): must track 512*512*8 = 2 MiB.
+                Assert.Equal(2L * mb, afterD32S8Bytes - afterShadowBytes);
+
                 rt.Release();
+                shadowRt.Release();
+                d32s8Rt.Release();
                 Assert.Equal(beforeRtBytes, RenderTexture.TrackedGpuBytes);
             }
             finally
             {
                 Object.DestroyImmediate(rt);
+                Object.DestroyImmediate(shadowRt);
+                Object.DestroyImmediate(d32s8Rt);
             }
+
+            // Control: finalizing explicitly released RTs must not double-subtract TrackedGpuBytes,
+            // while an abandoned RT dropped without Release() MUST subtract via ~GpuHandleLease().
+            CreateAndAbandonRenderTexture(512, 512, 24);
+            Assert.True(RenderTexture.TrackedGpuBytes >= beforeRtBytes + 2L * mb);
+            ForceGcAndFinalizers();
+            GpuHandleLease.DrainPendingReleases(flushStream: false);
+            Assert.Equal(beforeRtBytes, RenderTexture.TrackedGpuBytes);
         }
 
         [Fact]
@@ -170,6 +206,12 @@ namespace UnityEngine.Tests
                 spriteMatDict[spriteAssetId] = orphanSpriteMat;
                 Object.DestroyImmediate(spriteAsset);
 
+                // Control: a live SpriteAsset's default sprite material MUST be preserved.
+                var liveSpriteAsset = ScriptableObject.CreateInstance<SpriteAsset>();
+                int liveSpriteAssetId = liveSpriteAsset.GetInstanceID();
+                var liveSpriteMat = new Material { hideFlags = HideFlags.HideAndDontSave };
+                spriteMatDict[liveSpriteAssetId] = liveSpriteMat;
+
                 // Seed a destroyed camera entry in FrameBuilder.s_MotionTextures so periodic
                 // maintenance verifies FrameBuilder.PurgeDestroyedCaches() releases its RT too.
                 var motionTexturesField = typeof(FrameBuilder).GetField(
@@ -198,6 +240,11 @@ namespace UnityEngine.Tests
                 Assert.False(fallbackDict.ContainsKey(testFallbackKey));
                 Assert.False(spriteMatDict.ContainsKey(spriteAssetId));
                 Assert.True(orphanSpriteMat.m_Destroyed);
+                Assert.True(spriteMatDict.ContainsKey(liveSpriteAssetId));
+                Assert.False(liveSpriteMat.m_Destroyed);
+                spriteMatDict.Remove(liveSpriteAssetId);
+                Object.DestroyImmediate(liveSpriteMat);
+                Object.DestroyImmediate(liveSpriteAsset);
                 if (motionTextures != null)
                 {
                     Assert.False(motionTextures.ContainsKey(deadCam));
