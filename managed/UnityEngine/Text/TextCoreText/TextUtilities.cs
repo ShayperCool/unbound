@@ -273,6 +273,25 @@ namespace UnityEngine.TextCore.Text
     internal static partial class MaterialManager
     {
         static readonly Dictionary<long, Material> s_FallbackMaterials = new Dictionary<long, Material>();
+        static readonly List<long> s_PruneFallbackKeys = new List<long>();
+
+        /// <summary>Removes destroyed fallback materials from the static cache so long-running
+        /// sessions do not retain dead entries.</summary>
+        internal static int PruneDestroyedFallbackMaterials()
+        {
+            if (s_FallbackMaterials.Count == 0) return 0;
+            s_PruneFallbackKeys.Clear();
+            foreach (var pair in s_FallbackMaterials)
+            {
+                if (pair.Value == null || pair.Value.m_Destroyed)
+                    s_PruneFallbackKeys.Add(pair.Key);
+            }
+            int removed = s_PruneFallbackKeys.Count;
+            for (int i = 0; i < removed; i++)
+                s_FallbackMaterials.Remove(s_PruneFallbackKeys[i]);
+            s_PruneFallbackKeys.Clear();
+            return removed;
+        }
 
         public static Material GetFallbackMaterial(Material sourceMaterial, Material targetMaterial)
         {

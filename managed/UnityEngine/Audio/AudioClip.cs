@@ -602,6 +602,7 @@ namespace UnityEngine
             clip.m_SharedData = new SharedClipData(AudioBackend.Current, clip.m_Handle);
             if (!AudioBackend.Current.DecodeClip(clip.m_Handle, data, (int)type, headerOnly, out var info))
             {
+                clip.m_SharedData.MarkReleasedWithoutBackendCall();
                 clip.m_SharedData = null;
                 clip.m_Handle = 0;
                 if (headerOnly) return clip;
@@ -614,7 +615,7 @@ namespace UnityEngine
             }
             if (form == DownloadedForm.Streamed && info.IsTracker != 0 && Compat.TrackerAudioMeasured)
             {
-                AudioBackend.Current.ReleaseClip(clip.m_Handle);
+                clip.m_SharedData.TryReleaseNativeOnMainThread();
                 clip.m_SharedData = null;
                 clip.m_Handle = 0;
                 LogStreamedTrackerDownloadError();
@@ -658,6 +659,8 @@ namespace UnityEngine
             clip.m_SharedData = new SharedClipData(AudioBackend.Current, clip.m_Handle, guid);
             if (!AudioBackend.Current.ImportClip(clip.m_Handle, guid, out var info))
             {
+                clip.m_SharedData.MarkReleasedWithoutBackendCall();
+                clip.m_SharedData = null;
                 clip.m_Handle = 0;
                 clip.m_LoadState = AudioDataLoadState.Failed;
                 throw new InvalidOperationException("the audio clip could not be imported (see the error above)");
@@ -777,6 +780,8 @@ namespace UnityEngine
             m_SharedData = new SharedClipData(AudioBackend.Current, m_Handle, key);
             if (!AudioBackend.Current.ImportClip(m_Handle, key, out var info))
             {
+                m_SharedData.MarkReleasedWithoutBackendCall();
+                m_SharedData = null;
                 m_Handle = 0;
                 m_LoadState = AudioDataLoadState.Failed;
                 Debug.LogError($"Unbound: the audio of clip '{m_Name}' could not be read (see the error above).", this);
@@ -796,10 +801,7 @@ namespace UnityEngine
                 ReleaseLoadStatus();
                 if (IsPersistentAsset) m_SharedData.NeedsReload = true;
                 if (System.Threading.Interlocked.Decrement(ref m_SharedData.References) == 0)
-                {
-                    s_PrefetchedHandles.TryRemove(m_SharedData.Handle, out _);
-                    m_SharedData.Backend.ReleaseClip(m_SharedData.Handle);
-                }
+                    m_SharedData.TryReleaseNativeOnMainThread();
             }
             m_Handle = 0;
             m_SharedData = null;
@@ -818,10 +820,7 @@ namespace UnityEngine
                 {
                     if (isPersistent) shared.NeedsReload = true;
                     if (System.Threading.Interlocked.Decrement(ref shared.References) == 0)
-                    {
-                        s_PrefetchedHandles.TryRemove(shared.Handle, out _);
-                        shared.Backend.ReleaseClip(shared.Handle);
-                    }
+                        shared.TryReleaseNativeOnMainThread();
                 }
             };
         }

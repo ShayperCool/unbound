@@ -58,8 +58,10 @@ namespace UnityEngine
         internal Mesh m_SkinnedPrevious;
         ulong m_NativeSkinOutputId;
         long m_NativeSkinOutputEpoch = -1;
+        SkinOutputLease m_NativeSkinOutputLease;
         ulong m_PreviousSkinOutputId;
         long m_PreviousSkinOutputEpoch = -1;
+        SkinOutputLease m_PreviousSkinOutputLease;
         int m_PreviousEpoch = -1;
         /// <summary>The skinning pass in which a camera drew this renderer's motion vectors.</summary>
         internal int m_MotionEpoch = -1;
@@ -1218,11 +1220,76 @@ namespace UnityEngine
                 AlternateSkin();
         }
 
+        /// <summary>Finalizer-backed ownership lease for native retained skinning output buffers so
+        /// renderers abandoned without <c>Destroy</c> release their Rust staging allocations on the
+        /// main thread instead of leaking native heap across long sessions.</summary>
+        sealed class SkinOutputLease
+        {
+            readonly struct PendingRelease
+            {
+                internal readonly ulong Id;
+                internal readonly long Epoch;
+                internal PendingRelease(ulong id, long epoch) { Id = id; Epoch = epoch; }
+            }
+
+            static readonly System.Collections.Concurrent.ConcurrentQueue<PendingRelease> s_PendingReleases =
+                new System.Collections.Concurrent.ConcurrentQueue<PendingRelease>();
+
+            internal static Action<ulong> OnDrainReleaseForTest;
+
+            long m_Id;
+            readonly long m_Epoch;
+
+            internal SkinOutputLease(ulong id, long epoch)
+            {
+                m_Id = unchecked((long)id);
+                m_Epoch = epoch;
+            }
+
+            internal void Disarm()
+            {
+                if (System.Threading.Interlocked.Exchange(ref m_Id, 0) != 0)
+                    GC.SuppressFinalize(this);
+            }
+
+            ~SkinOutputLease()
+            {
+                ulong id = unchecked((ulong)System.Threading.Interlocked.Exchange(ref m_Id, 0));
+                if (id != 0)
+                    s_PendingReleases.Enqueue(new PendingRelease(id, m_Epoch));
+            }
+
+            internal static int DrainPendingReleases()
+            {
+                if (s_PendingReleases.IsEmpty) return 0;
+                int count = 0;
+                var hook = OnDrainReleaseForTest;
+                long currentEpoch = SkinningNative.RetainedResetEpoch;
+                while (s_PendingReleases.TryDequeue(out var item))
+                {
+                    count++;
+                    hook?.Invoke(item.Id);
+                    if (item.Epoch == currentEpoch)
+                        SkinningNative.DestroyOutput(item.Id);
+                }
+                return count;
+            }
+        }
+
+        internal static Action<ulong> OnDrainSkinOutputReleaseForTest
+        {
+            get => SkinOutputLease.OnDrainReleaseForTest;
+            set => SkinOutputLease.OnDrainReleaseForTest = value;
+        }
+
+        internal static int DrainPendingSkinOutputReleases() => SkinOutputLease.DrainPendingReleases();
+
         /// <summary>A skin computed now (<see cref="BakeMesh(Mesh, bool)"/>, cloth targets) apart from the pass's.</summary>
         Mesh m_SkinnedNow, m_NowSource;
         int m_NowFrame = -1;
         ulong m_NowSkinOutputId;
         long m_NowSkinOutputEpoch = -1;
+        SkinOutputLease m_NowSkinOutputLease;
 
         void SwapNowSkin()
         {
@@ -1230,6 +1297,7 @@ namespace UnityEngine
             (m_SkinnedSource, m_NowSource) = (m_NowSource, m_SkinnedSource);
             (m_NativeSkinOutputId, m_NowSkinOutputId) = (m_NowSkinOutputId, m_NativeSkinOutputId);
             (m_NativeSkinOutputEpoch, m_NowSkinOutputEpoch) = (m_NowSkinOutputEpoch, m_NativeSkinOutputEpoch);
+            (m_NativeSkinOutputLease, m_NowSkinOutputLease) = (m_NowSkinOutputLease, m_NativeSkinOutputLease);
             (m_SkinCache, m_NowSkinCache) = (m_NowSkinCache, m_SkinCache);
         }
 
@@ -1238,17 +1306,33 @@ namespace UnityEngine
             long epoch = SkinningNative.RetainedResetEpoch;
             if (m_NativeSkinOutputId != 0 && m_NativeSkinOutputEpoch == epoch)
                 return m_NativeSkinOutputId;
+            m_NativeSkinOutputLease?.Disarm();
+            m_NativeSkinOutputLease = null;
             ulong created = SkinningNative.CreateOutput();
             if (created != 0)
             {
                 m_NativeSkinOutputId = created;
                 m_NativeSkinOutputEpoch = epoch;
+                m_NativeSkinOutputLease = new SkinOutputLease(created, epoch);
             }
             return created;
         }
 
-        static void DestroySkinOutput(ref ulong id, ref long epoch)
+        /// <summary>Test helper to attach a synthetic native skin output handle without needing
+        /// a full native skinning library loaded.</summary>
+        internal void AttachSkinOutputForTest(ulong id)
         {
+            m_NativeSkinOutputLease?.Disarm();
+            long epoch = SkinningNative.RetainedResetEpoch;
+            m_NativeSkinOutputId = id;
+            m_NativeSkinOutputEpoch = epoch;
+            m_NativeSkinOutputLease = id != 0 ? new SkinOutputLease(id, epoch) : null;
+        }
+
+        static void DestroySkinOutput(ref ulong id, ref long epoch, ref SkinOutputLease lease)
+        {
+            lease?.Disarm();
+            lease = null;
             if (id != 0)
             {
                 if (epoch == SkinningNative.RetainedResetEpoch)
@@ -1684,6 +1768,7 @@ namespace UnityEngine
             (m_Skinned, m_SkinnedPrevious) = (m_SkinnedPrevious, m_Skinned);
             (m_NativeSkinOutputId, m_PreviousSkinOutputId) = (m_PreviousSkinOutputId, m_NativeSkinOutputId);
             (m_NativeSkinOutputEpoch, m_PreviousSkinOutputEpoch) = (m_PreviousSkinOutputEpoch, m_NativeSkinOutputEpoch);
+            (m_NativeSkinOutputLease, m_PreviousSkinOutputLease) = (m_PreviousSkinOutputLease, m_NativeSkinOutputLease);
             m_PreviousEpoch = SkinPass;
             // The newly active buffer holds the older skin, so the next pass must re-skin into it.
             m_SkinCache.Valid = false;
@@ -1693,7 +1778,7 @@ namespace UnityEngine
         {
             if (m_SkinnedPrevious != null) DestroyImmediate(m_SkinnedPrevious);
             m_SkinnedPrevious = null;
-            DestroySkinOutput(ref m_PreviousSkinOutputId, ref m_PreviousSkinOutputEpoch);
+            DestroySkinOutput(ref m_PreviousSkinOutputId, ref m_PreviousSkinOutputEpoch, ref m_PreviousSkinOutputLease);
             m_PreviousEpoch = -1;
             m_SkinCache.Valid = false;
         }
@@ -2205,8 +2290,8 @@ namespace UnityEngine
             if (m_Skinned != null) DestroyImmediate(m_Skinned);
             if (m_SkinnedNow != null) DestroyImmediate(m_SkinnedNow);
             m_Skinned = m_SkinnedNow = null;
-            DestroySkinOutput(ref m_NativeSkinOutputId, ref m_NativeSkinOutputEpoch);
-            DestroySkinOutput(ref m_NowSkinOutputId, ref m_NowSkinOutputEpoch);
+            DestroySkinOutput(ref m_NativeSkinOutputId, ref m_NativeSkinOutputEpoch, ref m_NativeSkinOutputLease);
+            DestroySkinOutput(ref m_NowSkinOutputId, ref m_NowSkinOutputEpoch, ref m_NowSkinOutputLease);
             m_SkinCache = default;
             m_NowSkinCache = default;
             m_NativeBoneRefs = null;

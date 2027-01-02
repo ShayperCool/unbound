@@ -69,11 +69,79 @@ namespace UnityEngine
         Mesh m_FallbackMesh;
         Mesh m_FallbackTrailMesh;
         ulong m_FallbackMeshHandle;
+        GpuHandleLease m_FallbackMeshLease;
         ulong m_FallbackTrailMeshHandle;
+        GpuHandleLease m_FallbackTrailMeshLease;
         internal ulong m_NativeMeshBufferId;
         long m_NativeMeshBufferEpoch = -1;
+        ParticleBufferLease m_NativeMeshBufferLease;
         internal ulong m_NativeTrailBufferId;
         long m_NativeTrailBufferEpoch = -1;
+        ParticleBufferLease m_NativeTrailBufferLease;
+
+        /// <summary>Finalizer-backed lease for native particle/trail staging buffers so renderers
+        /// dropped without <c>Destroy</c> release their Rust vertex/index buffers on the main
+        /// thread.</summary>
+        sealed class ParticleBufferLease
+        {
+            readonly struct PendingRelease
+            {
+                internal readonly ulong Id;
+                internal readonly long Epoch;
+                internal PendingRelease(ulong id, long epoch) { Id = id; Epoch = epoch; }
+            }
+
+            static readonly global::System.Collections.Concurrent.ConcurrentQueue<PendingRelease> s_PendingReleases =
+                new global::System.Collections.Concurrent.ConcurrentQueue<PendingRelease>();
+
+            internal static Action<ulong> OnDrainReleaseForTest;
+
+            long m_Id;
+            readonly long m_Epoch;
+
+            internal ParticleBufferLease(ulong id, long epoch)
+            {
+                m_Id = unchecked((long)id);
+                m_Epoch = epoch;
+            }
+
+            internal void Disarm()
+            {
+                if (global::System.Threading.Interlocked.Exchange(ref m_Id, 0) != 0)
+                    GC.SuppressFinalize(this);
+            }
+
+            ~ParticleBufferLease()
+            {
+                ulong id = unchecked((ulong)global::System.Threading.Interlocked.Exchange(ref m_Id, 0));
+                if (id != 0)
+                    s_PendingReleases.Enqueue(new PendingRelease(id, m_Epoch));
+            }
+
+            internal static int DrainPendingReleases()
+            {
+                if (s_PendingReleases.IsEmpty) return 0;
+                int count = 0;
+                var hook = OnDrainReleaseForTest;
+                long currentEpoch = ParticleMeshNative.BufferResetEpoch;
+                while (s_PendingReleases.TryDequeue(out var item))
+                {
+                    count++;
+                    hook?.Invoke(item.Id);
+                    if (item.Epoch == currentEpoch)
+                        ParticleMeshNative.DestroyBuffer(item.Id);
+                }
+                return count;
+            }
+        }
+
+        internal static Action<ulong> OnDrainParticleBufferReleaseForTest
+        {
+            get => ParticleBufferLease.OnDrainReleaseForTest;
+            set => ParticleBufferLease.OnDrainReleaseForTest = value;
+        }
+
+        internal static int DrainPendingParticleBufferReleases() => ParticleBufferLease.DrainPendingReleases();
         static readonly List<Camera> s_DeadCameras = new List<Camera>();
         internal readonly Geometry m_Geometry = new Geometry();
 
@@ -1269,11 +1337,14 @@ namespace UnityEngine
             long epoch = ParticleMeshNative.BufferResetEpoch;
             if (m_NativeMeshBufferId != 0 && m_NativeMeshBufferEpoch == epoch)
                 return m_NativeMeshBufferId;
+            m_NativeMeshBufferLease?.Disarm();
+            m_NativeMeshBufferLease = null;
             ulong id = ParticleMeshNative.CreateBuffer();
             if (id != 0)
             {
                 m_NativeMeshBufferId = id;
                 m_NativeMeshBufferEpoch = epoch;
+                m_NativeMeshBufferLease = new ParticleBufferLease(id, epoch);
             }
             return id;
         }
@@ -1283,13 +1354,25 @@ namespace UnityEngine
             long epoch = ParticleMeshNative.BufferResetEpoch;
             if (m_NativeTrailBufferId != 0 && m_NativeTrailBufferEpoch == epoch)
                 return m_NativeTrailBufferId;
+            m_NativeTrailBufferLease?.Disarm();
+            m_NativeTrailBufferLease = null;
             ulong id = ParticleMeshNative.CreateBuffer();
             if (id != 0)
             {
                 m_NativeTrailBufferId = id;
                 m_NativeTrailBufferEpoch = epoch;
+                m_NativeTrailBufferLease = new ParticleBufferLease(id, epoch);
             }
             return id;
+        }
+
+        internal void AttachParticleBufferForTest(ulong id)
+        {
+            m_NativeMeshBufferLease?.Disarm();
+            long epoch = ParticleMeshNative.BufferResetEpoch;
+            m_NativeMeshBufferId = id;
+            m_NativeMeshBufferEpoch = epoch;
+            m_NativeMeshBufferLease = id != 0 ? new ParticleBufferLease(id, epoch) : null;
         }
 
         /// <summary>True when main particle geometry does not depend on camera orientation,
@@ -1307,7 +1390,11 @@ namespace UnityEngine
         {
             if (camera == null || IsViewIndependentMain)
             {
-                if (m_FallbackMeshHandle == 0) m_FallbackMeshHandle = RenderHandles.Next();
+                if (m_FallbackMeshHandle == 0)
+                {
+                    m_FallbackMeshHandle = RenderHandles.Next();
+                    m_FallbackMeshLease = GpuHandleLease.Update(m_FallbackMeshLease, m_FallbackMeshHandle, GpuHandleKind.Mesh);
+                }
                 return m_FallbackMeshHandle;
             }
             if (m_CameraMeshHandles.TryGetValue(camera, out ulong handle) && handle != 0) return handle;
@@ -1321,7 +1408,11 @@ namespace UnityEngine
         {
             if (camera == null)
             {
-                if (m_FallbackTrailMeshHandle == 0) m_FallbackTrailMeshHandle = RenderHandles.Next();
+                if (m_FallbackTrailMeshHandle == 0)
+                {
+                    m_FallbackTrailMeshHandle = RenderHandles.Next();
+                    m_FallbackTrailMeshLease = GpuHandleLease.Update(m_FallbackTrailMeshLease, m_FallbackTrailMeshHandle, GpuHandleKind.Mesh);
+                }
                 return m_FallbackTrailMeshHandle;
             }
             if (m_TrailMeshHandles.TryGetValue(camera, out ulong handle) && handle != 0) return handle;
@@ -1409,8 +1500,14 @@ namespace UnityEngine
             m_FallbackMesh = null;
             if (m_FallbackTrailMesh != null) DestroyImmediate(m_FallbackTrailMesh);
             m_FallbackTrailMesh = null;
+            m_FallbackMeshLease?.Detach();
+            m_FallbackMeshLease = null;
+            m_FallbackTrailMeshLease?.Detach();
+            m_FallbackTrailMeshLease = null;
             if (m_FallbackMeshHandle != 0) { Native.ReleaseMesh(m_FallbackMeshHandle); m_FallbackMeshHandle = 0; }
             if (m_FallbackTrailMeshHandle != 0) { Native.ReleaseMesh(m_FallbackTrailMeshHandle); m_FallbackTrailMeshHandle = 0; }
+            m_NativeMeshBufferLease?.Disarm();
+            m_NativeMeshBufferLease = null;
             if (m_NativeMeshBufferId != 0)
             {
                 if (m_NativeMeshBufferEpoch == ParticleMeshNative.BufferResetEpoch)
@@ -1418,6 +1515,8 @@ namespace UnityEngine
                 m_NativeMeshBufferId = 0;
                 m_NativeMeshBufferEpoch = -1;
             }
+            m_NativeTrailBufferLease?.Disarm();
+            m_NativeTrailBufferLease = null;
             if (m_NativeTrailBufferId != 0)
             {
                 if (m_NativeTrailBufferEpoch == ParticleMeshNative.BufferResetEpoch)

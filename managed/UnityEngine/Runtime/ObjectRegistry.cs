@@ -536,6 +536,8 @@ namespace Unbound.Runtime
             }
         }
 
+        static int s_RegisteredSinceLastCompact;
+
         internal static int Register(Object obj)
         {
             int id;
@@ -555,6 +557,7 @@ namespace Unbound.Runtime
                 }
                 s_Objects.Set(id, weak);
             }
+            System.Threading.Interlocked.Increment(ref s_RegisteredSinceLastCompact);
             return id;
         }
 
@@ -966,7 +969,19 @@ namespace Unbound.Runtime
         /// <summary>Drops entries of collected objects; called on scene unloads.</summary>
         internal static void Compact()
         {
+            System.Threading.Interlocked.Exchange(ref s_RegisteredSinceLastCompact, 0);
             lock (s_Objects) s_Objects.CompactDead();
+        }
+
+        /// <summary>Compacts dead weak-reference slots when object churn since the previous
+        /// compaction has reached <paramref name="minRegistrations"/>, keeping single-scene games
+        /// from accumulating empty slot pages across tens of thousands of frames.</summary>
+        internal static bool CompactIfNeeded(int minRegistrations = 2048)
+        {
+            if (System.Threading.Volatile.Read(ref s_RegisteredSinceLastCompact) < minRegistrations)
+                return false;
+            Compact();
+            return true;
         }
     }
 }

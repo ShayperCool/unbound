@@ -73,6 +73,8 @@ namespace UnityEngine
             }
         }
 
+        internal Unbound.Runtime.GpuHandleLease NativeGpuLease => m_BaseState.m_NativeLease;
+
         /// <summary>Whether sampling this texture requires pending GPU work (deferred pixel upload,
         /// lazy creation/resize, or external texture binding) before a draw can use it.</summary>
         internal virtual bool HasPendingGpuSync => IsExternalTexture && !m_ExternalBound;

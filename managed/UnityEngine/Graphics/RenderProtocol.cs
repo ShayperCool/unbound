@@ -195,12 +195,16 @@ namespace Unbound.Runtime
 
         ulong m_Handle;
         readonly GpuHandleKind m_Kind;
+        long m_TrackedRtBytes;
 
         GpuHandleLease(ulong handle, GpuHandleKind kind)
         {
             m_Handle = handle;
             m_Kind = kind;
         }
+
+        internal void SetTrackedRenderTextureBytes(long bytes)
+            => System.Threading.Volatile.Write(ref m_TrackedRtBytes, bytes);
 
         internal static GpuHandleLease Update(GpuHandleLease current, ulong handle, GpuHandleKind kind)
         {
@@ -217,6 +221,7 @@ namespace Unbound.Runtime
 
         internal void Detach()
         {
+            System.Threading.Volatile.Write(ref m_TrackedRtBytes, 0);
             if (m_Handle == 0) return;
             m_Handle = 0;
             GC.SuppressFinalize(this);
@@ -228,48 +233,54 @@ namespace Unbound.Runtime
                 s_PendingBufferReleases.Enqueue(new PendingBufferRelease(storage, meshView));
         }
 
-        /// <summary>Drains finalized GPU resource releases on the main thread. Zero-allocation
-        /// fast path when no finalized handles are queued.</summary>
+        /// <summary>Drains finalized GPU and native subsystem resource releases on the main thread.
+        /// Zero-allocation fast path when no finalized handles are queued.</summary>
         internal static int DrainPendingReleases(bool flushStream = false)
         {
-            if (s_PendingReleases.IsEmpty && s_PendingBufferReleases.IsEmpty)
-                return 0;
-
             int count = 0;
             bool releasedBuffers = false;
-            var hook = OnDrainReleaseForTest;
-            while (s_PendingReleases.TryDequeue(out var item))
+            if (!s_PendingReleases.IsEmpty || !s_PendingBufferReleases.IsEmpty)
             {
-                count++;
-                hook?.Invoke(item.Handle, item.Kind);
-                if (!Native.IsReady) continue;
-                switch (item.Kind)
+                var hook = OnDrainReleaseForTest;
+                while (s_PendingReleases.TryDequeue(out var item))
                 {
-                    case GpuHandleKind.Texture:
-                        Native.ReleaseTexture(item.Handle);
-                        break;
-                    case GpuHandleKind.Mesh:
-                        Native.ReleaseMesh(item.Handle);
-                        break;
-                    case GpuHandleKind.Material:
-                        Native.ReleaseMaterial(item.Handle);
-                        break;
+                    count++;
+                    hook?.Invoke(item.Handle, item.Kind);
+                    if (!Native.IsReady) continue;
+                    switch (item.Kind)
+                    {
+                        case GpuHandleKind.Texture:
+                            Native.ReleaseTexture(item.Handle);
+                            break;
+                        case GpuHandleKind.Mesh:
+                            Native.ReleaseMesh(item.Handle);
+                            break;
+                        case GpuHandleKind.Material:
+                            Native.ReleaseMaterial(item.Handle);
+                            break;
+                    }
                 }
+                while (s_PendingBufferReleases.TryDequeue(out var buf))
+                {
+                    count++;
+                    if (buf.MeshView) buf.Storage.ReleaseView(fromFinalizer: true);
+                    else buf.Storage.ReleaseFromFinalizer();
+                    releasedBuffers = true;
+                }
+                if (flushStream && releasedBuffers && Native.IsReady)
+                    GfxStream.Flush();
             }
-            while (s_PendingBufferReleases.TryDequeue(out var buf))
-            {
-                count++;
-                if (buf.MeshView) buf.Storage.ReleaseView(fromFinalizer: true);
-                else buf.Storage.ReleaseFromFinalizer();
-                releasedBuffers = true;
-            }
-            if (flushStream && releasedBuffers && Native.IsReady)
-                GfxStream.Flush();
+            count += UnityEngine.SkinnedMeshRenderer.DrainPendingSkinOutputReleases();
+            count += UnityEngine.ParticleSystemRenderer.DrainPendingParticleBufferReleases();
+            count += UnityEngine.AudioClip.DrainPendingClipReleases();
             return count;
         }
 
         ~GpuHandleLease()
         {
+            long rtBytes = System.Threading.Interlocked.Exchange(ref m_TrackedRtBytes, 0);
+            if (rtBytes != 0)
+                UnityEngine.RenderTexture.AdjustTrackedGpuBytes(-rtBytes);
             ulong handle = m_Handle;
             if (handle == 0) return;
             m_Handle = 0;

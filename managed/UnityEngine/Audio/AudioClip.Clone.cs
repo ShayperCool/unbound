@@ -10,6 +10,11 @@ namespace UnityEngine
         // Runtime PCM data and callbacks are not serialized into a clone.
         sealed class SharedClipData
         {
+            static readonly System.Collections.Concurrent.ConcurrentQueue<SharedClipData> s_PendingReleases =
+                new System.Collections.Concurrent.ConcurrentQueue<SharedClipData>();
+
+            internal static Action<ulong> OnDrainReleaseForTest;
+
             internal int References = 1;
             internal int ActiveLoadedStatuses;
             internal bool NativeSamplesLoaded;
@@ -19,9 +24,68 @@ namespace UnityEngine
             internal readonly AudioBackend Backend;
             internal readonly ulong Handle;
             internal ulong ResetEpoch;
+            int m_NativeReleased;
+
             internal SharedClipData(AudioBackend backend, ulong handle, string import = null)
-            { Backend = backend; Handle = handle; Import = import; }
+            {
+                Backend = backend;
+                Handle = handle;
+                Import = import;
+                if (handle == 0 || backend == null)
+                {
+                    m_NativeReleased = 1;
+                    GC.SuppressFinalize(this);
+                }
+            }
+
+            internal void MarkReleasedWithoutBackendCall()
+            {
+                if (System.Threading.Interlocked.Exchange(ref m_NativeReleased, 1) == 0)
+                    GC.SuppressFinalize(this);
+            }
+
+            internal bool TryReleaseNativeOnMainThread()
+            {
+                if (System.Threading.Interlocked.Exchange(ref m_NativeReleased, 1) != 0)
+                    return false;
+                GC.SuppressFinalize(this);
+                s_PrefetchedHandles.TryRemove(Handle, out _);
+                s_WithCallbacks.TryRemove(Handle, out _);
+                Backend?.ReleaseClip(Handle);
+                return true;
+            }
+
+            ~SharedClipData()
+            {
+                if (Handle == 0 || Backend == null) return;
+                if (System.Threading.Interlocked.Exchange(ref m_NativeReleased, 1) != 0) return;
+                s_PendingReleases.Enqueue(this);
+            }
+
+            internal static int DrainPendingReleases()
+            {
+                if (s_PendingReleases.IsEmpty) return 0;
+                int count = 0;
+                var hook = OnDrainReleaseForTest;
+                while (s_PendingReleases.TryDequeue(out var shared))
+                {
+                    count++;
+                    hook?.Invoke(shared.Handle);
+                    s_PrefetchedHandles.TryRemove(shared.Handle, out _);
+                    s_WithCallbacks.TryRemove(shared.Handle, out _);
+                    shared.Backend?.ReleaseClip(shared.Handle);
+                }
+                return count;
+            }
         }
+
+        internal static Action<ulong> OnDrainClipReleaseForTest
+        {
+            get => SharedClipData.OnDrainReleaseForTest;
+            set => SharedClipData.OnDrainReleaseForTest = value;
+        }
+
+        internal static int DrainPendingClipReleases() => SharedClipData.DrainPendingReleases();
 
         SharedClipData m_SharedData { get => m_State.m_SharedData; set => m_State.m_SharedData = value; }
 

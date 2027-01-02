@@ -818,6 +818,18 @@ namespace Unbound.Runtime.Profiling
             }
         }
 
+        /// <summary>Returns approximate live GPU memory in bytes across created
+        /// <see cref="UnityEngine.RenderTexture"/> targets and tracked textures so Android
+        /// memory-pressure checks account for driver <c>GL mtrack</c> allocations invisible to
+        /// <c>/proc/self/statm</c> VmRSS.</summary>
+        internal static long SampleTrackedGpuBytes()
+        {
+            long rtBytes = UnityEngine.RenderTexture.TrackedGpuBytes;
+            ulong texBytes = UnityEngine.TextureStreamingManager.GetCurrentTextureMemory();
+            long clampedTex = texBytes > (ulong)long.MaxValue ? long.MaxValue : (long)texBytes;
+            return long.MaxValue - rtBytes < clampedTex ? long.MaxValue : rtBytes + clampedTex;
+        }
+
         internal static long SampleWorkingSetBytes()
         {
             GetOsMemoryBytes(out long workingSet, out _);

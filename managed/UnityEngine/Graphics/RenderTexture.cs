@@ -394,10 +394,73 @@ namespace UnityEngine
             ReleaseQuietly();
         }
 
+        static long s_TrackedGpuBytes;
+        long m_TrackedGpuBytes;
+
+        /// <summary>Approximate live GPU backing bytes across created <see cref="RenderTexture"/>
+        /// instances (color + depth/stencil + MSAA + mips + layers), maintained in O(1).</summary>
+        internal static long TrackedGpuBytes => Math.Max(0L, System.Threading.Volatile.Read(ref s_TrackedGpuBytes));
+
+        internal static void AdjustTrackedGpuBytes(long delta)
+        {
+            if (delta != 0)
+                System.Threading.Interlocked.Add(ref s_TrackedGpuBytes, delta);
+        }
+
+        void SetTrackedGpuBytes(long bytes)
+        {
+            long clamped = Math.Max(0L, bytes);
+            long delta = clamped - m_TrackedGpuBytes;
+            m_TrackedGpuBytes = clamped;
+            if (delta != 0)
+                System.Threading.Interlocked.Add(ref s_TrackedGpuBytes, delta);
+            NativeGpuLease?.SetTrackedRenderTextureBytes(clamped);
+        }
+
+        internal static long EstimateGpuBytes(
+            int width,
+            int height,
+            int layers,
+            int mipCount,
+            int msaaSamples,
+            GraphicsFormat colorFormat,
+            int depthBits)
+        {
+            long w = Math.Max(1, width);
+            long h = Math.Max(1, height);
+            long sliceCount = Math.Max(1, layers);
+            int samples = Math.Clamp(msaaSamples, 1, 8);
+            int mips = Math.Max(1, mipCount);
+            long total = 0;
+
+            if (colorFormat != GraphicsFormat.None)
+            {
+                long colorChain = 0;
+                for (int i = 0; i < mips; i++)
+                {
+                    int mw = Math.Max(1, (int)(w >> i));
+                    int mh = Math.Max(1, (int)(h >> i));
+                    colorChain += (long)MemorySizes.SurfaceBytes(mw, mh, colorFormat);
+                }
+                // Multisampled render targets allocate a sample buffer plus resolve target.
+                long colorMultiplier = samples > 1 ? samples + 1 : 1;
+                total += colorChain * sliceCount * colorMultiplier;
+            }
+
+            if (depthBits > 0)
+            {
+                int depthBytesPerPixel = depthBits <= 16 ? 2 : 4;
+                total += w * h * depthBytesPerPixel * sliceCount * samples;
+            }
+
+            return total;
+        }
+
         /// <summary>Frees the GPU texture for internal callers without an active-target warning.</summary>
         internal void ReleaseQuietly()
         {
             if (ReferenceEquals(s_Active, this)) active = null;
+            SetTrackedGpuBytes(0);
             if (m_NativeHandle != 0) Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
             m_Created = false;
@@ -914,6 +977,14 @@ namespace UnityEngine
             m_Created = true;
             m_AllocatedHasColor = graphicsFormat != GraphicsFormat.None;
             (m_AllocatedWidth, m_AllocatedHeight) = (packet.Width, packet.Height);
+            SetTrackedGpuBytes(EstimateGpuBytes(
+                packet.Width,
+                packet.Height,
+                layers,
+                mipCount,
+                m_Descriptor.msaaSamples,
+                graphicsFormat,
+                depthBits));
             return m_NativeHandle;
         }
 

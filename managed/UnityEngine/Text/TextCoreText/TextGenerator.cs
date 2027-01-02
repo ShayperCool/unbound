@@ -739,6 +739,37 @@ namespace UnityEngine.TextCore.Text
             return m_TotalCharacterCount;
         }
 
+        static readonly List<int> s_PruneSpriteMaterialKeys = new List<int>();
+
+        /// <summary>Removes destroyed default sprite materials and frees orphaned
+        /// <c>HideAndDontSave</c> sprite materials whose owning <see cref="SpriteAsset"/> has been
+        /// destroyed or collected.</summary>
+        internal static int PruneDestroyedSpriteMaterials()
+        {
+            if (s_DefaultSpriteMaterials.Count == 0) return 0;
+            s_PruneSpriteMaterialKeys.Clear();
+            foreach (var pair in s_DefaultSpriteMaterials)
+            {
+                var mat = pair.Value;
+                if (mat == null || mat.m_Destroyed)
+                {
+                    s_PruneSpriteMaterialKeys.Add(pair.Key);
+                    continue;
+                }
+                var owner = Unbound.Runtime.ObjectRegistry.FindById(pair.Key);
+                if (owner == null || owner.m_Destroyed)
+                {
+                    Object.DestroyImmediate(mat);
+                    s_PruneSpriteMaterialKeys.Add(pair.Key);
+                }
+            }
+            int removed = s_PruneSpriteMaterialKeys.Count;
+            for (int i = 0; i < removed; i++)
+                s_DefaultSpriteMaterials.Remove(s_PruneSpriteMaterialKeys[i]);
+            s_PruneSpriteMaterialKeys.Clear();
+            return removed;
+        }
+
         static Material GetOrCreateSpriteMaterial(SpriteAsset spriteAsset)
         {
             if (spriteAsset == null) return null;
