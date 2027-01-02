@@ -312,5 +312,49 @@ namespace Unbound.Tests
             Assert.Equal("[UNBOUND_STAGE] phase=prefab_hydrate t_ms=600.00 dur_ms=4.50 prefab=Stage_01.prefab", lines[0]);
             Assert.Equal("[UNBOUND_STAGE] phase=instantiate t_ms=600.00 dur_ms=2.75 name=Stage_Root", lines[1]);
         }
+
+        [Fact]
+        public void SlowSceneLoadTelemetryRespectsThresholdAndReportsSubphasesWithZeroOutsideCost()
+        {
+            Assert.Equal(400.0, SceneLoadTelemetry.DefaultThresholdMs);
+            Assert.False(SceneLoadTelemetry.IsActive);
+            Assert.Equal(0L, SceneLoadTelemetry.BeginTimestamp());
+
+            var emitted = new List<string>();
+            long freq = System.Diagnostics.Stopwatch.Frequency;
+
+            // Control 1: fast scene load strictly below threshold emits nothing.
+            using (SceneLoadTelemetry.OverrideForTests(thresholdMs: 5000.0, emitted.Add))
+            {
+                var scope = SceneLoadTelemetry.Enter();
+                Assert.True(SceneLoadTelemetry.IsActive);
+                SceneLoadTelemetry.AddDocsTicks((long)(freq * 0.012));
+                SceneLoadTelemetry.Exit("FastLevel", isBoot: false, scope);
+            }
+            Assert.False(SceneLoadTelemetry.IsActive);
+            Assert.Empty(emitted);
+
+            // Control 2: slow scene load >= threshold emits ONE concise summary with all 6 sub-phases.
+            using (SceneLoadTelemetry.OverrideForTests(thresholdMs: 10.0, emitted.Add))
+            {
+                var scope = SceneLoadTelemetry.Enter();
+                SceneLoadTelemetry.AddDocsTicks((long)(freq * 0.025));
+                SceneLoadTelemetry.AddGraphTicks((long)(freq * 0.035));
+                SceneLoadTelemetry.AddUploadTicks((long)(freq * 0.045));
+                SceneLoadTelemetry.AddActivateTicks((long)(freq * 0.055));
+                SceneLoadTelemetry.AddPhysicsCookTicks((long)(freq * 0.015));
+                SceneLoadTelemetry.AddAudioTicks((long)(freq * 0.005));
+                SceneLoadTelemetry.Exit("HeavyLevel", isBoot: true, scope, extraDocsTicks: (long)(freq * 0.020));
+            }
+            Assert.False(SceneLoadTelemetry.IsActive);
+            Assert.Single(emitted);
+            Assert.Contains("Unbound: slow scene load 'HeavyLevel' (boot)", emitted[0]);
+            Assert.Contains("docs=45ms", emitted[0]);
+            Assert.Contains("graph=35ms", emitted[0]);
+            Assert.Contains("upload=45ms", emitted[0]);
+            Assert.Contains("activate=55ms", emitted[0]);
+            Assert.Contains("physics_cook=15ms", emitted[0]);
+            Assert.Contains("audio=5ms", emitted[0]);
+        }
     }
 }

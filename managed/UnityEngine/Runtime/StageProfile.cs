@@ -643,4 +643,168 @@ namespace Unbound.Runtime
             }
         }
     }
+
+    /// <summary>
+    /// Lightweight slow-scene-load breakdown telemetry for standalone/Android builds. Has strictly
+    /// zero per-frame cost (every hook checks a single static <see cref="IsActive"/> flag that is
+    /// only set during an active scene load) and emits one concise <c>INFO</c> line only when a
+    /// scene load exceeds <see cref="DefaultThresholdMs"/> (400 ms).
+    /// </summary>
+    internal static class SceneLoadTelemetry
+    {
+        internal const double DefaultThresholdMs = 400.0;
+        static readonly double s_TicksToMs = 1000.0 / Stopwatch.Frequency;
+
+        static int s_ActiveDepth;
+        static long s_DocsTicks;
+        static long s_GraphTicks;
+        static long s_UploadTicks;
+        static long s_ActivateTicks;
+        static long s_PhysicsCookTicks;
+        static long s_AudioTicks;
+
+        static double s_ThresholdMs = DefaultThresholdMs;
+        static Action<string> s_TestSink;
+
+        internal static bool IsActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => s_ActiveDepth > 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static long BeginTimestamp() =>
+            s_ActiveDepth > 0 ? Stopwatch.GetTimestamp() : 0L;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddDocsTicks(long ticks)
+        {
+            if (ticks > 0) s_DocsTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddGraphTicks(long ticks)
+        {
+            if (ticks > 0) s_GraphTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddUploadTicks(long ticks)
+        {
+            if (ticks > 0) s_UploadTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddActivateTicks(long ticks)
+        {
+            if (ticks > 0) s_ActivateTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddPhysicsCookTicks(long ticks)
+        {
+            if (ticks > 0) s_PhysicsCookTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddAudioTicks(long ticks)
+        {
+            if (ticks > 0) s_AudioTicks += ticks;
+        }
+
+        internal readonly struct Scope
+        {
+            internal readonly long StartTicks;
+            internal readonly long DocsBefore;
+            internal readonly long GraphBefore;
+            internal readonly long UploadBefore;
+            internal readonly long ActivateBefore;
+            internal readonly long PhysicsCookBefore;
+            internal readonly long AudioBefore;
+
+            internal Scope(
+                long startTicks,
+                long docsBefore,
+                long graphBefore,
+                long uploadBefore,
+                long activateBefore,
+                long physicsCookBefore,
+                long audioBefore)
+            {
+                StartTicks = startTicks;
+                DocsBefore = docsBefore;
+                GraphBefore = graphBefore;
+                UploadBefore = uploadBefore;
+                ActivateBefore = activateBefore;
+                PhysicsCookBefore = physicsCookBefore;
+                AudioBefore = audioBefore;
+            }
+        }
+
+        internal static Scope Enter()
+        {
+            s_ActiveDepth++;
+            return new Scope(
+                Stopwatch.GetTimestamp(),
+                s_DocsTicks,
+                s_GraphTicks,
+                s_UploadTicks,
+                s_ActivateTicks,
+                s_PhysicsCookTicks,
+                s_AudioTicks);
+        }
+
+        internal static void Exit(string sceneName, bool isBoot, in Scope scope, long extraDocsTicks = 0L)
+        {
+            if (s_ActiveDepth > 0) s_ActiveDepth--;
+            if (!UnityEngine.ProjectInfo.IsStandalonePlayer && s_TestSink == null) return;
+            long totalTicks = (Stopwatch.GetTimestamp() - scope.StartTicks) + Math.Max(0L, extraDocsTicks);
+            double totalMs = totalTicks * s_TicksToMs;
+            if (totalMs < s_ThresholdMs) return;
+
+            double docsMs = (Math.Max(0L, s_DocsTicks - scope.DocsBefore) + Math.Max(0L, extraDocsTicks)) * s_TicksToMs;
+            double graphMs = Math.Max(0L, s_GraphTicks - scope.GraphBefore) * s_TicksToMs;
+            double uploadMs = Math.Max(0L, s_UploadTicks - scope.UploadBefore) * s_TicksToMs;
+            double activateMs = Math.Max(0L, s_ActivateTicks - scope.ActivateBefore) * s_TicksToMs;
+            double cookMs = Math.Max(0L, s_PhysicsCookTicks - scope.PhysicsCookBefore) * s_TicksToMs;
+            double audioMs = Math.Max(0L, s_AudioTicks - scope.AudioBefore) * s_TicksToMs;
+
+            string safeName = string.IsNullOrEmpty(sceneName) ? "<unnamed>" : sceneName;
+            string line = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Unbound: slow scene load '{safeName}' ({(isBoot ? "boot" : "load")}) total={totalMs:F0}ms (docs={docsMs:F0}ms graph={graphMs:F0}ms upload={uploadMs:F0}ms activate={activateMs:F0}ms physics_cook={cookMs:F0}ms audio={audioMs:F0}ms)");
+            var sink = s_TestSink;
+            if (sink != null)
+                sink(line);
+            else
+                Native.Log((int)UnityEngine.LogType.Log, line);
+        }
+
+        internal static IDisposable OverrideForTests(double thresholdMs, Action<string> sink)
+        {
+            double prevThreshold = s_ThresholdMs;
+            Action<string> prevSink = s_TestSink;
+            s_ThresholdMs = thresholdMs;
+            s_TestSink = sink;
+            return new TestScope(prevThreshold, prevSink);
+        }
+
+        sealed class TestScope : IDisposable
+        {
+            readonly double m_PrevThreshold;
+            readonly Action<string> m_PrevSink;
+
+            internal TestScope(double prevThreshold, Action<string> prevSink)
+            {
+                m_PrevThreshold = prevThreshold;
+                m_PrevSink = prevSink;
+            }
+
+            public void Dispose()
+            {
+                s_ThresholdMs = m_PrevThreshold;
+                s_TestSink = m_PrevSink;
+            }
+        }
+    }
 }

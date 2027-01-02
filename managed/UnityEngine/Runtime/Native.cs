@@ -1062,8 +1062,14 @@ namespace Unbound.Runtime
             if (!s_Ready || fn == null) return;
             GfxStream.FlushForMesh(handle);
             long t0 = StageProfile.BeginTimestamp();
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
             fn(handle, mesh);
-            if (t0 != 0L) StageProfile.AddMeshUploadTicks(System.Diagnostics.Stopwatch.GetTimestamp() - t0, deformNative: false);
+            if (t0 != 0L || tTel != 0L)
+            {
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (t0 != 0L) StageProfile.AddMeshUploadTicks(now - t0, deformNative: false);
+                if (tTel != 0L) SceneLoadTelemetry.AddUploadTicks(now - tTel);
+            }
         }
 
         internal const int MeshPacketDeformedNative = -2;
@@ -1168,9 +1174,17 @@ namespace Unbound.Runtime
         {
             if (!s_Ready || s_Api.Call == null) return false;
             GfxStream.FlushForMesh(handle);
-            var reply = Call("upload-model-mesh",
-                "{\"handle\":" + handle + ",\"guid\":\"" + System.Text.Json.JsonEncodedText.Encode(guid ?? "") + "\",\"index\":" + index + "}");
-            return !string.Equals(reply, "false", StringComparison.Ordinal);
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
+            try
+            {
+                var reply = Call("upload-model-mesh",
+                    "{\"handle\":" + handle + ",\"guid\":\"" + System.Text.Json.JsonEncodedText.Encode(guid ?? "") + "\",\"index\":" + index + "}");
+                return !string.Equals(reply, "false", StringComparison.Ordinal);
+            }
+            finally
+            {
+                if (tTel != 0L) SceneLoadTelemetry.AddUploadTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tTel);
+            }
         }
 
         internal static void ReleaseMesh(ulong handle)
@@ -1186,7 +1200,9 @@ namespace Unbound.Runtime
             var fn = s_Api.UploadTexture;
             if (!s_Ready || fn == null) return;
             GfxStream.FlushForTexture(handle);
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
             fn(handle, texture);
+            if (tTel != 0L) SceneLoadTelemetry.AddUploadTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tTel);
         }
 
         /// <summary>Status returned by <see cref="ImportTextureStatus"/> when the source texture file
@@ -1199,10 +1215,18 @@ namespace Unbound.Runtime
             var fn = s_Api.ImportTexture;
             if (!s_Ready || fn == null) return 1;
             GfxStream.FlushForTexture(handle);
-            var bytes = Encoding.UTF8.GetBytes(guid);
-            fixed (byte* p = bytes)
-            fixed (ImportedTextureInfo* i = &info)
-                return fn(handle, p, bytes.Length, i);
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
+            try
+            {
+                var bytes = Encoding.UTF8.GetBytes(guid);
+                fixed (byte* p = bytes)
+                fixed (ImportedTextureInfo* i = &info)
+                    return fn(handle, p, bytes.Length, i);
+            }
+            finally
+            {
+                if (tTel != 0L) SceneLoadTelemetry.AddUploadTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tTel);
+            }
         }
 
         internal static bool ImportTexture(ulong handle, string guid, out ImportedTextureInfo info) =>

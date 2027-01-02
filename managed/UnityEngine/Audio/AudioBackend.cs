@@ -267,16 +267,25 @@ namespace Unbound.Runtime
             info = default;
             var fn = Native.Api.AudioImportClip;
             if (!Native.IsReady || fn == null) return false;
-            var bytes = Encoding.UTF8.GetBytes(guid);
-            fixed (byte* p = bytes)
-            fixed (AudioClipInfo* i = &info)
-                return fn(handle, p, bytes.Length, i) == 0;
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
+            try
+            {
+                var bytes = Encoding.UTF8.GetBytes(guid);
+                fixed (byte* p = bytes)
+                fixed (AudioClipInfo* i = &info)
+                    return fn(handle, p, bytes.Length, i) == 0;
+            }
+            finally
+            {
+                if (tTel != 0L) SceneLoadTelemetry.AddAudioTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tTel);
+            }
         }
 
         internal override bool LoadClipData(ulong handle)
         {
             if (handle == 0) return false;
             if (!Native.IsReady && Native.CallOverride == null) return Native.IsReady;
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
             try
             {
                 var json = Native.Call("audio-load-clip", "{\"handle\":" + handle + "}");
@@ -287,6 +296,10 @@ namespace Unbound.Runtime
             {
                 Debug.LogError($"Unbound: failed to load audio clip data (handle {handle}): {e.Message}");
                 return false;
+            }
+            finally
+            {
+                if (tTel != 0L) SceneLoadTelemetry.AddAudioTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tTel);
             }
         }
 
@@ -340,9 +353,17 @@ namespace Unbound.Runtime
             info = default;
             var fn = Native.Api.AudioDecodeClip;
             if (!Native.IsReady || fn == null) return false;
-            fixed (byte* p = data)
-            fixed (AudioClipInfo* i = &info)
-                return fn(handle, p, data.Length, audioType, headerOnly ? 1 : 0, i) == 0;
+            long tTel = SceneLoadTelemetry.BeginTimestamp();
+            try
+            {
+                fixed (byte* p = data)
+                fixed (AudioClipInfo* i = &info)
+                    return fn(handle, p, data.Length, audioType, headerOnly ? 1 : 0, i) == 0;
+            }
+            finally
+            {
+                if (tTel != 0L) SceneLoadTelemetry.AddAudioTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tTel);
+            }
         }
 
         internal override void CreateClip(ulong handle, int frames, int channels, int frequency, bool stream)
