@@ -487,52 +487,65 @@ const IMA_STEPS: [i32; 89] = [
 ];
 const IMA_INDEX: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8];
 
-/// FMOD's IMA ADPCM: blocks of 36 bytes a channel, 64 frames each.
-fn ima_adpcm(data: &[u8], channels: usize) -> Vec<f32> {
-    let block = 36 * channels;
-    let mut out = Vec::with_capacity(data.len() / block * 64 * channels);
-    let mut frames = vec![[0i16; 64]; channels];
-    for b in data.chunks_exact(block) {
-        for (c, frame) in frames.iter_mut().enumerate() {
-            let mut sample = i16::from_le_bytes([b[4 * c], b[4 * c + 1]]) as i32;
-            let mut index = (b[4 * c + 2] as i32).min(88);
-            frame[0] = sample as i16;
-            let mut n = 1;
-            // Eight groups of four bytes per channel, the channels' groups in turn.
-            'groups: for g in 0..8 {
-                let at = 4 * channels + (g * channels + c) * 4;
-                for &byte in &b[at..at + 4] {
-                    for nibble in [byte & 15, byte >> 4] {
-                        if n == 64 {
-                            break 'groups;
-                        }
-                        let step = IMA_STEPS[index as usize];
-                        let mut diff = step >> 3;
-                        if nibble & 1 != 0 {
-                            diff += step >> 2;
-                        }
-                        if nibble & 2 != 0 {
-                            diff += step >> 1;
-                        }
-                        if nibble & 4 != 0 {
-                            diff += step;
-                        }
-                        if nibble & 8 != 0 {
-                            diff = -diff;
-                        }
-                        sample = (sample + diff).clamp(-32768, 32767);
-                        index = (index + IMA_INDEX[(nibble & 7) as usize]).clamp(0, 88);
-                        frame[n] = sample as i16;
-                        n += 1;
+/// Decodes one 64-frame FMOD IMA ADPCM block (`36 * channels` bytes) into `out` (length
+/// `64 * channels`, interleaved floats in `[-1, 1)`).
+fn decode_ima_adpcm_block(b: &[u8], channels: usize, frames: &mut [[i16; 64]], out: &mut [f32]) {
+    for (c, frame) in frames.iter_mut().enumerate() {
+        let mut sample = i16::from_le_bytes([b[4 * c], b[4 * c + 1]]) as i32;
+        let mut index = (b[4 * c + 2] as i32).min(88);
+        frame[0] = sample as i16;
+        let mut n = 1;
+        // Eight groups of four bytes per channel, the channels' groups in turn.
+        'groups: for g in 0..8 {
+            let at = 4 * channels + (g * channels + c) * 4;
+            for &byte in &b[at..at + 4] {
+                for nibble in [byte & 15, byte >> 4] {
+                    if n == 64 {
+                        break 'groups;
                     }
+                    let step = IMA_STEPS[index as usize];
+                    let mut diff = step >> 3;
+                    if nibble & 1 != 0 {
+                        diff += step >> 2;
+                    }
+                    if nibble & 2 != 0 {
+                        diff += step >> 1;
+                    }
+                    if nibble & 4 != 0 {
+                        diff += step;
+                    }
+                    if nibble & 8 != 0 {
+                        diff = -diff;
+                    }
+                    sample = (sample + diff).clamp(-32768, 32767);
+                    index = (index + IMA_INDEX[(nibble & 7) as usize]).clamp(0, 88);
+                    frame[n] = sample as i16;
+                    n += 1;
                 }
             }
         }
-        for i in 0..64 {
-            for frame in &frames {
-                out.push(frame[i] as f32 / 32768.0);
-            }
+    }
+    for i in 0..64 {
+        for (c, frame) in frames.iter().enumerate() {
+            out[i * channels + c] = frame[i] as f32 / 32768.0;
         }
+    }
+}
+
+/// FMOD's IMA ADPCM: blocks of 36 bytes a channel, 64 frames each.
+fn ima_adpcm(data: &[u8], channels: usize) -> Vec<f32> {
+    let block = 36 * channels;
+    let block_count = data.len() / block;
+    let mut out = vec![0.0f32; block_count * 64 * channels];
+    let mut frames = vec![[0i16; 64]; channels];
+    for (idx, b) in data.chunks_exact(block).enumerate() {
+        let start = idx * 64 * channels;
+        decode_ima_adpcm_block(
+            b,
+            channels,
+            &mut frames,
+            &mut out[start..start + 64 * channels],
+        );
     }
     out
 }
@@ -712,6 +725,326 @@ fn vorbis(sound: &Sound) -> Result<Vec<f32>> {
     }
     out.truncate(sound.frames * sound.channels);
     Ok(out)
+}
+
+/// Owned handle to a `uav_decoder` instance created by `native/unbound_vorbis.c`.
+/// Each `uav_decoder` is an isolated `calloc`'d struct with no shared/thread-local state.
+struct VorbisNativeDecoder(*mut std::ffi::c_void);
+
+unsafe impl Send for VorbisNativeDecoder {}
+
+impl VorbisNativeDecoder {
+    fn new(headers: &Headers) -> Result<Self> {
+        let ptr = unsafe {
+            uav_decoder_new(
+                headers.ident.as_ptr(),
+                headers.ident.len() as i32,
+                headers.setup.as_ptr(),
+                headers.setup.len() as i32,
+            )
+        };
+        if ptr.is_null() {
+            bail!("libvorbis rejects the headers made for a Vorbis clip");
+        }
+        Ok(Self(ptr))
+    }
+}
+
+impl Drop for VorbisNativeDecoder {
+    fn drop(&mut self) {
+        unsafe { uav_decoder_free(self.0) };
+    }
+}
+
+enum Fsb5StreamKind {
+    Pcm16,
+    ImaAdpcm {
+        scratch_frames: Vec<[i16; 64]>,
+        block_buf: Vec<f32>,
+        cached_block: Option<usize>,
+    },
+    Vorbis {
+        headers: Arc<Headers>,
+        decoder: VorbisNativeDecoder,
+        packet_offset: usize,
+        block_scratch: Vec<f32>,
+        pending: Vec<f32>,
+        pending_offset: usize,
+        skip_frames: usize,
+        eof: bool,
+    },
+}
+
+/// Incremental, `Send` streaming decoder for an FSB5 subsound (PCM16, IMA ADPCM, or Vorbis).
+/// Produces bit-identical interleaved `f32` samples to [`decode`] without materializing the
+/// entire clip in memory or blocking the caller on full-clip decompression.
+pub struct Fsb5StreamDecoder {
+    bytes: Arc<[u8]>,
+    data_start: usize,
+    data_end: usize,
+    codec: Codec,
+    channels: usize,
+    rate: u32,
+    frames: usize,
+    emitted_frame: usize,
+    kind: Fsb5StreamKind,
+}
+
+/// Opens a streaming decoder for sound `subsound` of an FSB5 bank held in `bytes`.
+pub fn open_stream(bytes: Arc<[u8]>, subsound: usize) -> Result<Fsb5StreamDecoder> {
+    let sound = parse(&bytes, subsound)?;
+    if sound.channels == 0 {
+        bail!("FSB5 sound has zero channels");
+    }
+    let data_start = sound.data.as_ptr() as usize - bytes.as_ptr() as usize;
+    let data_end = data_start + sound.data.len();
+    let channels = sound.channels;
+    let rate = sound.rate;
+    let frames = sound.frames;
+    let codec = sound.codec;
+    let kind = match codec {
+        Codec::Pcm16 => Fsb5StreamKind::Pcm16,
+        Codec::ImaAdpcm => Fsb5StreamKind::ImaAdpcm {
+            scratch_frames: vec![[0i16; 64]; channels],
+            block_buf: vec![0.0f32; 64 * channels],
+            cached_block: None,
+        },
+        Codec::Vorbis => {
+            let crc = sound
+                .vorbis_crc
+                .context("an FSB5 Vorbis sound without its setup chunk")?;
+            let headers = find_headers(channels, rate, crc)
+                .context("a Vorbis clip (FMOD) does not decode")?;
+            let decoder = VorbisNativeDecoder::new(&headers)?;
+            Fsb5StreamKind::Vorbis {
+                headers,
+                decoder,
+                packet_offset: 0,
+                block_scratch: vec![0.0f32; 8192 * channels],
+                pending: Vec::new(),
+                pending_offset: 0,
+                skip_frames: 0,
+                eof: false,
+            }
+        }
+        other => bail!("{} audio (FMOD) is not supported", other.name()),
+    };
+    Ok(Fsb5StreamDecoder {
+        bytes,
+        data_start,
+        data_end,
+        codec,
+        channels,
+        rate,
+        frames,
+        emitted_frame: 0,
+        kind,
+    })
+}
+
+impl Fsb5StreamDecoder {
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    pub fn seek(&mut self, frame: usize) -> Result<()> {
+        let target = frame.min(self.frames);
+        match &mut self.kind {
+            Fsb5StreamKind::Pcm16 | Fsb5StreamKind::ImaAdpcm { .. } => {
+                self.emitted_frame = target;
+                Ok(())
+            }
+            Fsb5StreamKind::Vorbis {
+                headers,
+                decoder,
+                packet_offset,
+                pending,
+                pending_offset,
+                skip_frames,
+                eof,
+                ..
+            } => {
+                if target == self.emitted_frame {
+                    return Ok(());
+                }
+                if target > self.emitted_frame {
+                    let mut delta = target - self.emitted_frame;
+                    let avail_frames = (pending.len() - *pending_offset) / self.channels;
+                    let take = avail_frames.min(delta);
+                    *pending_offset += take * self.channels;
+                    delta -= take;
+                    *skip_frames = skip_frames.saturating_add(delta);
+                    self.emitted_frame = target;
+                    return Ok(());
+                }
+                // Seeking backwards (e.g., loop wrap to frame 0): recreate libvorbis decoder.
+                *decoder = VorbisNativeDecoder::new(headers)?;
+                *packet_offset = 0;
+                pending.clear();
+                *pending_offset = 0;
+                *skip_frames = target;
+                *eof = false;
+                self.emitted_frame = target;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels;
+        let remaining_clip = self.frames.saturating_sub(self.emitted_frame);
+        let want_frames = (out.len() / ch).min(remaining_clip);
+        if want_frames == 0 {
+            return 0;
+        }
+        let data = &self.bytes[self.data_start..self.data_end];
+        match &mut self.kind {
+            Fsb5StreamKind::Pcm16 => {
+                let sample_bytes = ch * 2;
+                let total_data_frames = data.len() / sample_bytes;
+                let avail_from_data = total_data_frames
+                    .saturating_sub(self.emitted_frame)
+                    .min(want_frames);
+                let base_byte = self.emitted_frame * sample_bytes;
+                for i in 0..(avail_from_data * ch) {
+                    let at = base_byte + i * 2;
+                    out[i] = i16::from_le_bytes([data[at], data[at + 1]]) as f32 / 32768.0;
+                }
+                if avail_from_data < want_frames {
+                    out[avail_from_data * ch..want_frames * ch].fill(0.0);
+                }
+                self.emitted_frame += want_frames;
+                want_frames
+            }
+            Fsb5StreamKind::ImaAdpcm {
+                scratch_frames,
+                block_buf,
+                cached_block,
+            } => {
+                let block_bytes = 36 * ch;
+                let total_blocks = data.len() / block_bytes;
+                let mut written = 0usize;
+                while written < want_frames {
+                    let cur_frame = self.emitted_frame + written;
+                    let blk = cur_frame / 64;
+                    let in_blk = cur_frame % 64;
+                    if blk >= total_blocks {
+                        out[written * ch..want_frames * ch].fill(0.0);
+                        written = want_frames;
+                        break;
+                    }
+                    if *cached_block != Some(blk) {
+                        let start = blk * block_bytes;
+                        decode_ima_adpcm_block(
+                            &data[start..start + block_bytes],
+                            ch,
+                            scratch_frames,
+                            block_buf,
+                        );
+                        *cached_block = Some(blk);
+                    }
+                    let take = (64 - in_blk).min(want_frames - written);
+                    let src_start = in_blk * ch;
+                    let dst_start = written * ch;
+                    out[dst_start..dst_start + take * ch]
+                        .copy_from_slice(&block_buf[src_start..src_start + take * ch]);
+                    written += take;
+                }
+                self.emitted_frame += written;
+                written
+            }
+            Fsb5StreamKind::Vorbis {
+                decoder,
+                packet_offset,
+                block_scratch,
+                pending,
+                pending_offset,
+                skip_frames,
+                eof,
+                ..
+            } => {
+                const MAX_FRAMES: usize = 8192;
+                let mut written = 0usize;
+                while written < want_frames {
+                    if *pending_offset < pending.len() {
+                        let avail = (pending.len() - *pending_offset) / ch;
+                        let take = avail.min(want_frames - written);
+                        let src_start = *pending_offset;
+                        let dst_start = written * ch;
+                        out[dst_start..dst_start + take * ch]
+                            .copy_from_slice(&pending[src_start..src_start + take * ch]);
+                        *pending_offset += take * ch;
+                        written += take;
+                        continue;
+                    }
+                    if *eof {
+                        out[written * ch..want_frames * ch].fill(0.0);
+                        written = want_frames;
+                        break;
+                    }
+                    pending.clear();
+                    *pending_offset = 0;
+                    if *packet_offset + 2 > data.len() {
+                        *eof = true;
+                        continue;
+                    }
+                    let len = u16::from_le_bytes([data[*packet_offset], data[*packet_offset + 1]])
+                        as usize;
+                    *packet_offset += 2;
+                    if len == 0 || *packet_offset + len > data.len() {
+                        *eof = true;
+                        continue;
+                    }
+                    let packet = &data[*packet_offset..*packet_offset + len];
+                    *packet_offset += len;
+                    let decoded_frames = unsafe {
+                        uav_decode(
+                            decoder.0,
+                            packet.as_ptr(),
+                            len as i32,
+                            block_scratch.as_mut_ptr(),
+                            MAX_FRAMES as i32,
+                        )
+                    };
+                    if decoded_frames < 0 {
+                        *eof = true;
+                        continue;
+                    }
+                    let decoded_frames = decoded_frames as usize;
+                    if decoded_frames == 0 {
+                        continue;
+                    }
+                    if *skip_frames >= decoded_frames {
+                        *skip_frames -= decoded_frames;
+                        continue;
+                    }
+                    let start = *skip_frames;
+                    *skip_frames = 0;
+                    pending.extend(
+                        block_scratch[start * ch..decoded_frames * ch]
+                            .iter()
+                            .map(|&x| {
+                                (x * 32767.0).clamp(-32768.0, 32767.0) as i16 as f32 / 32768.0
+                            }),
+                    );
+                }
+                self.emitted_frame += written;
+                written
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1017,6 +1350,70 @@ mod tests {
             assert_eq!(dec.rate, rate);
             assert_eq!(dec.samples.len(), pcm.len());
             assert!(dec.samples.iter().all(|s| s.is_finite()));
+        }
+    }
+
+    #[test]
+    fn stream_decoder_matches_full_decode_and_seeks_across_all_codecs() {
+        let frames = 4096usize;
+        let channels = 2usize;
+        let rate = 44_100u32;
+        let mut pcm = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let t = i as f32 / rate as f32;
+            pcm.push(0.5 * (2.0 * std::f32::consts::PI * 330.0 * t).sin());
+            pcm.push(0.4 * (2.0 * std::f32::consts::PI * 550.0 * t).cos());
+        }
+
+        let banks: [(&str, Arc<[u8]>); 3] = [
+            ("pcm16", Arc::from(encode_pcm16(channels, rate, &pcm))),
+            (
+                "ima_adpcm",
+                Arc::from(encode_ima_adpcm(channels, rate, &pcm)),
+            ),
+            (
+                "vorbis",
+                Arc::from(encode_vorbis(channels, rate, 0.5, &pcm).unwrap()),
+            ),
+        ];
+
+        for (label, bank) in banks {
+            let full = decode(&bank, 0).unwrap();
+            let mut stream = open_stream(Arc::clone(&bank), 0).unwrap();
+            assert_eq!(stream.channels(), channels, "{label}");
+            assert_eq!(stream.rate(), rate, "{label}");
+            assert_eq!(stream.frames(), frames, "{label}");
+
+            // Stream in odd-sized chunks to verify block/packet boundary slicing.
+            let mut streamed = Vec::with_capacity(full.samples.len());
+            let mut chunk = vec![0.0f32; 257 * channels];
+            loop {
+                let n = stream.read_frames(&mut chunk);
+                if n == 0 {
+                    break;
+                }
+                streamed.extend_from_slice(&chunk[..n * channels]);
+            }
+            assert_eq!(streamed, full.samples, "{label}: full stream mismatch");
+
+            // Seek backwards to 0 (loop wrap) and mid-stream forward seek must stay bit-exact.
+            stream.seek(0).unwrap();
+            let mut head = vec![0.0f32; 500 * channels];
+            assert_eq!(stream.read_frames(&mut head), 500);
+            assert_eq!(
+                &head[..],
+                &full.samples[..500 * channels],
+                "{label}: seek(0)"
+            );
+
+            stream.seek(2100).unwrap();
+            let mut mid = vec![0.0f32; 600 * channels];
+            assert_eq!(stream.read_frames(&mut mid), 600);
+            assert_eq!(
+                &mid[..],
+                &full.samples[2100 * channels..2700 * channels],
+                "{label}: seek(2100)"
+            );
         }
     }
 }
