@@ -913,6 +913,47 @@ fn android_direct_swapchain_enabled() -> bool {
 /// Keeping `SurfacePresenter` on the exact same thread as `UnityRenderer` enforces EGL's
 /// single-thread `EGLContext` affinity (create, draw, blit, swap, suspend, recreate, and destroy
 /// all run on `"Unbound Render"`).
+/// Session-capped diagnostic log gate for direct-to-swapchain activation and fallback reasons.
+///
+/// Logs at most one active line and at most two distinct fallback reasons per session (initial
+/// boot fallback reason + first distinct steady-state fallback reason if it changes), preventing
+/// per-frame log spam on alternating frames while still exposing steady-state blockers when boot
+/// frames hit a transient guard (e.g. `multi_or_zero_end_frames` or `size_mismatch`).
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DirectSwapchainLogGate {
+    logged_direct_active: bool,
+    logged_fallback_reasons: [Option<&'static str>; 2],
+}
+
+#[cfg(any(target_os = "android", test))]
+impl DirectSwapchainLogGate {
+    #[inline]
+    fn should_log_active(&mut self) -> bool {
+        if self.logged_direct_active {
+            false
+        } else {
+            self.logged_direct_active = true;
+            true
+        }
+    }
+
+    #[inline]
+    fn should_log_fallback(&mut self, reason: &'static str) -> bool {
+        for slot in &mut self.logged_fallback_reasons {
+            match slot {
+                Some(existing) if *existing == reason => return false,
+                None => {
+                    *slot = Some(reason);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
 #[cfg(target_os = "android")]
 struct AndroidRenderThreadPresenter {
     presenter: Option<SurfacePresenter>,
@@ -921,10 +962,7 @@ struct AndroidRenderThreadPresenter {
     telemetry: Arc<PresentTelemetry>,
     screen_readback_requested: Arc<AtomicBool>,
     direct_swapchain_enabled: bool,
-    /// One-shot session flags so direct-to-swapchain activation and offscreen fallback each log
-    /// at most one concise line per session without spamming on alternating frames.
-    logged_direct_active: bool,
-    logged_fallback_active: bool,
+    direct_log_gate: DirectSwapchainLogGate,
 }
 
 #[cfg(target_os = "android")]
@@ -991,25 +1029,55 @@ impl RenderThreadPresenter<UnityRenderer> for AndroidRenderThreadPresenter {
             renderer.set_direct_swapchain_target(None);
             return;
         }
-        if let Some(plan) = renderer.plan_direct_swapchain(commands, end_frames)
-            && let Some(target) = sp.begin_direct_frame(plan, true, true)
-        {
-            renderer.set_direct_swapchain_target(Some(target));
-            if !self.logged_direct_active {
-                self.logged_direct_active = true;
-                crate::android_log_info(&format!(
-                    "Unbound: direct-to-swapchain active ({}x{}, format={:?}, color_space={})",
-                    plan.size.0, plan.size.1, plan.expected_format, plan.color_space
-                ));
+        match renderer.plan_direct_swapchain(commands, end_frames) {
+            Ok(plan) => match sp.begin_direct_frame(plan, true, true) {
+                Ok(target) => {
+                    renderer.set_direct_swapchain_target(Some(target));
+                    if self.direct_log_gate.should_log_active() {
+                        crate::android_log_info(&format!(
+                            "Unbound: direct-to-swapchain active ({}x{}, format={:?}, color_space={})",
+                            plan.size.0, plan.size.1, plan.expected_format, plan.color_space
+                        ));
+                    }
+                    return;
+                }
+                Err(reject) => {
+                    renderer.set_direct_swapchain_target(None);
+                    if self.direct_log_gate.should_log_fallback(reject.reason) {
+                        crate::android_log_info(&format!(
+                            "Unbound: direct-to-swapchain using offscreen present fallback (stage=surface, reason={}, surface_size={}x{}, screen_size={}x{}, surface_format={:?}, expected_format={:?})",
+                            reject.reason,
+                            reject.surface_size.0,
+                            reject.surface_size.1,
+                            reject.screen_size.0,
+                            reject.screen_size.1,
+                            reject.surface_format,
+                            reject.expected_format
+                        ));
+                    }
+                    return;
+                }
+            },
+            Err(reason) => {
+                renderer.set_direct_swapchain_target(None);
+                if self.direct_log_gate.should_log_fallback(reason) {
+                    let (screen_size, color_space) =
+                        renderer.batch_screen_spec_or_current(commands);
+                    let surface_size = sp.surface_size();
+                    let surface_format = sp.surface_format();
+                    let expected_format = renderer.expected_screen_view_format(color_space);
+                    crate::android_log_info(&format!(
+                        "Unbound: direct-to-swapchain using offscreen present fallback (stage=plan, reason={}, surface_size={}x{}, screen_size={}x{}, surface_format={:?}, expected_format={:?})",
+                        reason,
+                        surface_size.0,
+                        surface_size.1,
+                        screen_size.0,
+                        screen_size.1,
+                        surface_format,
+                        expected_format
+                    ));
+                }
             }
-            return;
-        }
-        renderer.set_direct_swapchain_target(None);
-        if !self.logged_fallback_active {
-            self.logged_fallback_active = true;
-            crate::android_log_info(
-                "Unbound: direct-to-swapchain using offscreen present fallback",
-            );
         }
     }
 
@@ -1180,8 +1248,7 @@ impl AndroidUnifiedRenderer {
                     telemetry: rt_telemetry,
                     screen_readback_requested: rt_screen_readback,
                     direct_swapchain_enabled,
-                    logged_direct_active: false,
-                    logged_fallback_active: false,
+                    direct_log_gate: DirectSwapchainLogGate::default(),
                 };
                 Ok::<_, anyhow::Error>((
                     init.renderer,
@@ -2849,5 +2916,25 @@ mod selection_rules_tests {
         assert!(!super::parse_direct_swapchain_env(Some(" 0 ")));
         assert!(!super::parse_direct_swapchain_env(Some("false")));
         assert!(!super::parse_direct_swapchain_env(Some("FALSE")));
+    }
+
+    #[test]
+    fn direct_swapchain_log_gate_logs_boot_and_steady_state_once_without_spam() {
+        let mut gate = super::DirectSwapchainLogGate::default();
+        // Active line logs strictly once per session.
+        assert!(gate.should_log_active());
+        assert!(!gate.should_log_active());
+
+        // Boot fallback reason logs once and deduplicates repeats.
+        assert!(gate.should_log_fallback("multi_or_zero_end_frames"));
+        assert!(!gate.should_log_fallback("multi_or_zero_end_frames"));
+
+        // Distinct steady-state fallback reason logs once too, then deduplicates repeats.
+        assert!(gate.should_log_fallback("no_fullscreen_overwrite"));
+        assert!(!gate.should_log_fallback("no_fullscreen_overwrite"));
+        assert!(!gate.should_log_fallback("multi_or_zero_end_frames"));
+
+        // Session cap prevents unbounded log spam if reasons keep rotating.
+        assert!(!gate.should_log_fallback("size_mismatch"));
     }
 }

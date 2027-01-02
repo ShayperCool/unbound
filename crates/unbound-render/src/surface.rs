@@ -20,6 +20,17 @@ pub enum PresentMode {
     AutoNoVsync,
 }
 
+/// Zero-allocation rejection diagnostic returned by [`SurfacePresenter::begin_direct_frame`]
+/// when direct-to-swapchain rendering falls back to the offscreen + present path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectFrameReject {
+    pub reason: &'static str,
+    pub surface_size: (u32, u32),
+    pub screen_size: (u32, u32),
+    pub surface_format: wgpu::TextureFormat,
+    pub expected_format: wgpu::TextureFormat,
+}
+
 /// Number of screen target ring slots cached in [`SurfacePresenter::present_groups`].
 /// Matches `RenderTargetState::screens` in `executor.rs` so steady-state `present_frame()`
 /// never evicts a live slot's bind group.
@@ -139,6 +150,10 @@ impl SurfacePresenter {
 
     pub fn surface_size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
+    }
+
+    pub fn surface_format(&self) -> wgpu::TextureFormat {
+        self.config.format
     }
 
     pub fn view_format(&self) -> wgpu::TextureFormat {
@@ -265,17 +280,31 @@ impl SurfacePresenter {
     /// render directly into it without allocating/writing an offscreen `ScreenTarget::texture` or
     /// running a full-screen post-render blit pass.
     ///
-    /// Returns `None` whenever any format, size, sRGB, alpha, or acquisition invariant does not
-    /// hold, allowing the caller to fall back seamlessly to the offscreen + present blit path.
+    /// Returns `Err(DirectFrameReject)` with the exact static rejection reason whenever any
+    /// format, size, sRGB, alpha, or acquisition invariant does not hold, allowing the caller to
+    /// fall back seamlessly to the offscreen + present blit path.
     pub fn begin_direct_frame(
         &mut self,
         plan: DirectSwapchainPlan,
         is_embedded_gles: bool,
         opaque_alpha: bool,
-    ) -> Option<DirectSwapchainTarget> {
+    ) -> Result<DirectSwapchainTarget, DirectFrameReject> {
         self.active_direct_surface = None;
+        let reject = |reason: &'static str,
+                      surface_size: (u32, u32),
+                      surface_format: wgpu::TextureFormat| DirectFrameReject {
+            reason,
+            surface_size,
+            screen_size: plan.size,
+            surface_format,
+            expected_format: plan.expected_format,
+        };
         if self.surface.is_none() {
-            return None;
+            return Err(reject(
+                "no_surface",
+                (self.config.width, self.config.height),
+                self.config.format,
+            ));
         }
         if self.surface_dirty {
             if let Some(surface) = &self.surface {
@@ -286,7 +315,7 @@ impl SurfacePresenter {
         let want_srgb = plan.expected_format.is_srgb();
         self.match_gles_srgb_surface_format(want_srgb);
 
-        if !can_direct_render_to_swapchain(
+        if let Err(reason) = check_direct_render_to_swapchain(
             (self.config.width, self.config.height),
             plan.size,
             self.config.format,
@@ -296,14 +325,28 @@ impl SurfacePresenter {
             is_embedded_gles,
             opaque_alpha,
         ) {
-            return None;
+            return Err(reject(
+                reason,
+                (self.config.width, self.config.height),
+                self.config.format,
+            ));
         }
 
-        let surface_texture = self.acquire_surface_texture()?;
+        let Some(surface_texture) = self.acquire_surface_texture() else {
+            return Err(reject(
+                "acquire_failed",
+                (self.config.width, self.config.height),
+                self.config.format,
+            ));
+        };
         let tex_size = surface_texture.texture.size();
         if (tex_size.width, tex_size.height) != plan.size {
             drop(surface_texture);
-            return None;
+            return Err(reject(
+                "acquired_size_mismatch",
+                (tex_size.width, tex_size.height),
+                self.config.format,
+            ));
         }
         let view = surface_texture
             .texture
@@ -312,7 +355,7 @@ impl SurfacePresenter {
                 ..Default::default()
             });
         self.active_direct_surface = Some(surface_texture);
-        Some(DirectSwapchainTarget {
+        Ok(DirectSwapchainTarget {
             view,
             format: plan.expected_format,
             size: plan.size,
@@ -602,6 +645,50 @@ pub fn select_surface_format(
     select_surface_format_for_color_space(formats, true)
 }
 
+/// Checks whether direct-to-swapchain rendering preserves exact display bytes and orientation
+/// for the given swapchain configuration and planned screen target, returning `Ok(())` or a
+/// static guard reason (`non_opaque_alpha`, `size_mismatch`, `srgb_mismatch`, `format_mismatch`).
+#[allow(clippy::too_many_arguments)]
+pub fn check_direct_render_to_swapchain(
+    surface_size: (u32, u32),
+    screen_size: (u32, u32),
+    surface_format: wgpu::TextureFormat,
+    surface_view_formats: &[wgpu::TextureFormat],
+    expected_format: wgpu::TextureFormat,
+    is_gles: bool,
+    is_embedded_gles: bool,
+    opaque_alpha: bool,
+) -> Result<(), &'static str> {
+    if !opaque_alpha {
+        return Err("non_opaque_alpha");
+    }
+    if surface_size != screen_size {
+        return Err("size_mismatch");
+    }
+    if is_gles {
+        if surface_format != expected_format {
+            if surface_format.remove_srgb_suffix() == expected_format.remove_srgb_suffix() {
+                return Err("srgb_mismatch");
+            }
+            return Err("format_mismatch");
+        }
+        if !can_direct_present_gles_srgb(
+            is_embedded_gles,
+            expected_format.is_srgb(),
+            surface_format.is_srgb(),
+        ) {
+            return Err("srgb_mismatch");
+        }
+        Ok(())
+    } else if surface_format == expected_format || surface_view_formats.contains(&expected_format) {
+        Ok(())
+    } else if surface_format.remove_srgb_suffix() == expected_format.remove_srgb_suffix() {
+        Err("srgb_mismatch")
+    } else {
+        Err("format_mismatch")
+    }
+}
+
 /// Returns whether direct-to-swapchain rendering preserves exact display bytes and orientation
 /// for the given swapchain configuration and planned screen target.
 ///
@@ -626,19 +713,17 @@ pub fn can_direct_render_to_swapchain(
     is_embedded_gles: bool,
     opaque_alpha: bool,
 ) -> bool {
-    if !opaque_alpha || surface_size != screen_size {
-        return false;
-    }
-    if is_gles {
-        surface_format == expected_format
-            && can_direct_present_gles_srgb(
-                is_embedded_gles,
-                expected_format.is_srgb(),
-                surface_format.is_srgb(),
-            )
-    } else {
-        surface_format == expected_format || surface_view_formats.contains(&expected_format)
-    }
+    check_direct_render_to_swapchain(
+        surface_size,
+        screen_size,
+        surface_format,
+        surface_view_formats,
+        expected_format,
+        is_gles,
+        is_embedded_gles,
+        opaque_alpha,
+    )
+    .is_ok()
 }
 
 /// Returns whether `present_gles_texture` can preserve exact display bytes without falling back
@@ -1052,6 +1137,73 @@ mod tests {
             true,
             false,
         ));
+
+        // Exact static fallback reasons reported by `check_direct_render_to_swapchain`.
+        assert_eq!(
+            check_direct_render_to_swapchain(
+                (1080, 2400),
+                (1080, 2400),
+                TextureFormat::Rgba8Unorm,
+                &[],
+                TextureFormat::Rgba8Unorm,
+                true,
+                true,
+                false,
+            ),
+            Err("non_opaque_alpha")
+        );
+        assert_eq!(
+            check_direct_render_to_swapchain(
+                (1080, 2400),
+                (540, 1200),
+                TextureFormat::Rgba8Unorm,
+                &[],
+                TextureFormat::Rgba8Unorm,
+                true,
+                true,
+                true,
+            ),
+            Err("size_mismatch")
+        );
+        assert_eq!(
+            check_direct_render_to_swapchain(
+                (1080, 2400),
+                (1080, 2400),
+                TextureFormat::Rgba8Unorm,
+                &[],
+                TextureFormat::Rgba8UnormSrgb,
+                true,
+                true,
+                true,
+            ),
+            Err("srgb_mismatch")
+        );
+        assert_eq!(
+            check_direct_render_to_swapchain(
+                (1080, 2400),
+                (1080, 2400),
+                TextureFormat::Bgra8Unorm,
+                &[TextureFormat::Bgra8UnormSrgb],
+                TextureFormat::Rgba8Unorm,
+                false,
+                false,
+                true,
+            ),
+            Err("format_mismatch")
+        );
+        assert_eq!(
+            check_direct_render_to_swapchain(
+                (1080, 2400),
+                (1080, 2400),
+                TextureFormat::Rgba8Unorm,
+                &[],
+                TextureFormat::Rgba8UnormSrgb,
+                false,
+                false,
+                true,
+            ),
+            Err("srgb_mismatch")
+        );
     }
 
     #[test]

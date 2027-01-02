@@ -107,6 +107,15 @@ impl Default for RenderState {
     }
 }
 
+/// Conservative scan for HLSL/CG framebuffer fetch constructs (`inout` color targets or Unity
+/// subpass/framebuffer-input macros) so frame-1 uncompiled passes never bypass offscreen copies.
+pub fn source_may_fb_fetch(source: &str) -> bool {
+    source.contains("UNITY_FRAMEBUFFER_FETCH")
+        || source.contains("FRAMEBUFFER_INPUT")
+        || source.contains("SUBPASS_INPUT")
+        || (source.contains("inout") && source.contains("SV_Target"))
+}
+
 /// One pass a material draws.
 #[derive(Debug, Clone)]
 pub struct ResolvedPass {
@@ -115,11 +124,89 @@ pub struct ResolvedPass {
     pub program_hash: [u8; 16],
     pub state: RenderState,
     pub stencil_ref: u32,
+    /// True when none of the ShaderLab states controlling fullscreen opaque coverage depend on
+    /// material properties (`[_Prop]`).
+    pub overwrite_state_is_static: bool,
+    /// Conservative source-level scan: true when the pass's HLSL/CG source may call `discard`
+    /// or `clip(...)` (outside comments/strings).
+    pub source_may_discard: bool,
+    /// Conservative source-level scan: true when the pass's HLSL/CG source may read the bound
+    /// color attachment via framebuffer fetch (`inout` `SV_Target` or `FRAMEBUFFER_INPUT` macros).
+    pub source_may_fb_fetch: bool,
     /// A `GrabPass`: the texture it copies the target into (it draws nothing).
     pub grab: Option<String>,
     /// True when `GrabPass { "Name" }` explicitly named a texture (including `"_GrabTexture"`),
     /// which Unity grabs once per camera render; false for unnamed `GrabPass {}` (grabbed per draw).
     pub grab_shared: bool,
+}
+
+/// Conservative comment- and string-aware scan for HLSL/CG `discard` or `clip(...)` calls.
+pub fn source_may_discard(source: &str) -> bool {
+    #[inline]
+    fn is_ident(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        // Line comment: `// ... \n`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment: `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Double-quoted string literal
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && is_ident(bytes[i]) {
+                i += 1;
+            }
+            let ident = &bytes[start..i];
+            if ident == b"discard" {
+                return true;
+            }
+            if ident == b"clip" {
+                let mut j = i;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'(' {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -584,6 +671,9 @@ impl Resolver {
                         program_hash,
                         state: RenderState::default(),
                         stencil_ref: 0,
+                        overwrite_state_is_static: false,
+                        source_may_discard: true,
+                        source_may_fb_fetch: true,
                         grab: Some(if name.is_empty() {
                             "_GrabTexture".into()
                         } else {
@@ -595,11 +685,17 @@ impl Resolver {
                 let program = self.pass_program(lab, pass)?;
                 let program_hash = program.content_hash();
                 let (state, stencil_ref) = render_state(&props, pass);
+                let overwrite_state_is_static = pass.states.overwrite_state_is_static();
+                let may_discard = source_may_discard(&program.source);
+                let may_fb_fetch = source_may_fb_fetch(&program.source);
                 Ok(ResolvedPass {
                     program,
                     program_hash,
                     state,
                     stencil_ref,
+                    overwrite_state_is_static,
+                    source_may_discard: may_discard,
+                    source_may_fb_fetch: may_fb_fetch,
                     grab: None,
                     grab_shared: false,
                 })

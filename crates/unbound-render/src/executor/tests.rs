@@ -6177,22 +6177,21 @@ Shader "Test/DirectSwapchainGrab" {
         direct_pixels[color_space as usize] = readback_tex(&renderer, &direct_tex);
     }
 
-    // 2. Controls: every ineligible command pattern MUST reject direct-to-swapchain cleanly.
+    // 2. Controls: every ineligible command pattern MUST reject direct-to-swapchain cleanly
+    //    with exact static guard reasons.
     // 2a. GrabPass material drawn to screen `0`.
-    assert!(
-        renderer
-            .plan_direct_swapchain(&make_frame(0, 2), 1)
-            .is_none(),
+    assert_eq!(
+        renderer.plan_direct_swapchain(&make_frame(0, 2), 1),
+        Err("grab_pass"),
         "GrabPass on screen 0 must fall back to offscreen"
     );
     // 2a-2. Bottom-up screen conventions (`!top_down(true)`, e.g. desktop OpenGL Core).
     {
         let prev_top_down = renderer.gpu.conventions.screen_top_down;
         renderer.gpu.conventions.screen_top_down = false;
-        assert!(
-            renderer
-                .plan_direct_swapchain(&make_frame(0, 1), 1)
-                .is_none(),
+        assert_eq!(
+            renderer.plan_direct_swapchain(&make_frame(0, 1), 1),
+            Err("non_top_down"),
             "bottom-up screen conventions must not use direct-to-swapchain"
         );
         renderer.gpu.conventions.screen_top_down = prev_top_down;
@@ -6221,7 +6220,10 @@ Shader "Test/DirectSwapchainGrab" {
         Command::EndFrame,
     ]
     .into();
-    assert!(renderer.plan_direct_swapchain(&no_color_clear, 1).is_none());
+    assert_eq!(
+        renderer.plan_direct_swapchain(&no_color_clear, 1),
+        Err("no_fullscreen_overwrite")
+    );
 
     // 2c. Partial viewport clear before full clear.
     let partial_clear: CommandBatch = vec![
@@ -6248,7 +6250,10 @@ Shader "Test/DirectSwapchainGrab" {
         Command::EndFrame,
     ]
     .into();
-    assert!(renderer.plan_direct_swapchain(&partial_clear, 1).is_none());
+    assert_eq!(
+        renderer.plan_direct_swapchain(&partial_clear, 1),
+        Err("partial_clear")
+    );
 
     // 2d. `fixed_game_view`, `ViewportTag(true)`, `NO_SRGB_WRITE`, `CopyTexture` from screen 0,
     //     `ResolveTexture` touching 0, `ResolveFramebuffer` with `screen_rect`, MRT `extra`
@@ -6276,7 +6281,10 @@ Shader "Test/DirectSwapchainGrab" {
         Command::EndFrame,
     ]
     .into();
-    assert!(renderer.plan_direct_swapchain(&fixed_view, 1).is_none());
+    assert_eq!(
+        renderer.plan_direct_swapchain(&fixed_view, 1),
+        Err("fixed_game_view")
+    );
 
     let scene_view: CommandBatch = vec![
         Command::BeginFrame {
@@ -6302,7 +6310,10 @@ Shader "Test/DirectSwapchainGrab" {
         Command::EndFrame,
     ]
     .into();
-    assert!(renderer.plan_direct_swapchain(&scene_view, 1).is_none());
+    assert_eq!(
+        renderer.plan_direct_swapchain(&scene_view, 1),
+        Err("scene_view")
+    );
 
     let no_srgb_write: CommandBatch = vec![
         Command::BeginFrame {
@@ -6333,7 +6344,10 @@ Shader "Test/DirectSwapchainGrab" {
         Command::EndFrame,
     ]
     .into();
-    assert!(renderer.plan_direct_swapchain(&no_srgb_write, 1).is_none());
+    assert_eq!(
+        renderer.plan_direct_swapchain(&no_srgb_write, 1),
+        Err("no_srgb_write")
+    );
 
     let copy_from_screen: CommandBatch = vec![
         Command::BeginFrame {
@@ -6369,10 +6383,9 @@ Shader "Test/DirectSwapchainGrab" {
         Command::EndFrame,
     ]
     .into();
-    assert!(
-        renderer
-            .plan_direct_swapchain(&copy_from_screen, 1)
-            .is_none()
+    assert_eq!(
+        renderer.plan_direct_swapchain(&copy_from_screen, 1),
+        Err("copy_or_resolve_screen")
     );
 
     for (tex, dst) in [(0u64, 99u64), (99u64, 0u64)] {
@@ -6403,8 +6416,9 @@ Shader "Test/DirectSwapchainGrab" {
             Command::EndFrame,
         ]
         .into();
-        assert!(
-            renderer.plan_direct_swapchain(&resolve_screen, 1).is_none(),
+        assert_eq!(
+            renderer.plan_direct_swapchain(&resolve_screen, 1),
+            Err("copy_or_resolve_screen"),
             "ResolveTexture touching screen 0 must fall back to offscreen"
         );
     }
@@ -6439,10 +6453,9 @@ Shader "Test/DirectSwapchainGrab" {
         Command::EndFrame,
     ]
     .into();
-    assert!(
-        renderer
-            .plan_direct_swapchain(&resolve_fb_rect, 1)
-            .is_none(),
+    assert_eq!(
+        renderer.plan_direct_swapchain(&resolve_fb_rect, 1),
+        Err("copy_or_resolve_screen"),
         "ResolveFramebuffer with screen_rect reads screen 0 and must fall back"
     );
 
@@ -6476,10 +6489,9 @@ Shader "Test/DirectSwapchainGrab" {
             extra,
         });
         mrt_extra_screen.push(Command::EndFrame);
-        assert!(
-            renderer
-                .plan_direct_swapchain(&mrt_extra_screen, 1)
-                .is_none(),
+        assert_eq!(
+            renderer.plan_direct_swapchain(&mrt_extra_screen, 1),
+            Err("mrt_extra_screen"),
             "MRT SetTarget with screen 0 in extra attachments must fall back"
         );
     }
@@ -6508,8 +6520,9 @@ Shader "Test/DirectSwapchainGrab" {
         Command::EndFrame,
     ]
     .into();
-    assert!(
-        renderer.plan_direct_swapchain(&rp_switch, 1).is_none(),
+    assert_eq!(
+        renderer.plan_direct_swapchain(&rp_switch, 1),
+        Err("render_pipeline"),
         "mid-batch RenderPipeline rebuild can switch materials to GrabPass and must fall back"
     );
 
@@ -6636,12 +6649,1676 @@ Shader "Test/DirectSwapchainGrab" {
         .read_pixels(0, [0, 0, 8, 8], false)
         .expect("offscreen ReadPixels(0) must succeed");
     assert_eq!(read_px.len(), 8 * 8 * 4);
-    assert!(
-        renderer
-            .plan_direct_swapchain(&make_frame(0, 1), 1)
-            .is_none(),
+    assert_eq!(
+        renderer.plan_direct_swapchain(&make_frame(0, 1), 1),
+        Err("screen_readback"),
         "once screen readback is observed, future frames must stay on offscreen screen ring"
     );
+
+    let _ = std::fs::remove_dir_all(tmp_dir);
+}
+
+#[test]
+#[cfg(feature = "runtime-shader-compile")]
+fn direct_swapchain_urp_final_blit_parity_and_negative_controls() {
+    use crate::protocol::{SubMeshPacket, Vector3, Vector4};
+    // 1. Offscreen scene gradient shader (writes asymmetric gradient into offscreen RT 200).
+    let offscreen_scene_shader = r#"
+Shader "Test/OffscreenSceneGrad" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = float4(v.vertex.xy, 0.0, 1.0);
+                o.uv = v.uv;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return float4(i.uv.x * 0.75 + 0.15, i.uv.y * 0.65 + 0.2, 0.42, 0.85);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    // 2. URP FinalBlitPass-style procedural fullscreen triangle (`SV_VertexID`, no Clear on screen 0,
+    //    samples `_BlitTexture` and ignores 3D camera matrices).
+    let urp_final_blit_shader = r#"
+Shader "Test/UrpFinalBlit" {
+    Properties { _BlitTexture ("Blit", 2D) = "black" {} }
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _BlitTexture;
+            SamplerState sampler_BlitTexture;
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(uint vertexID : SV_VertexID) {
+                v2f o;
+                float2 uv = float2((vertexID << 1) & 2, vertexID & 2);
+                o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+                o.uv = uv;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return _BlitTexture.Sample(sampler_BlitTexture, i.uv);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    // 3. Graphics.Blit-style unit quad shader (`UnitQuad01` under `Ortho(0,1,0,1,-1,100)`).
+    let unit_quad_blit_shader = r#"
+Shader "Test/UnitQuadBlit" {
+    Properties { _MainTex ("Main", 2D) = "black" {} }
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4x4 unity_ObjectToWorld;
+            float4x4 unity_MatrixVP;
+            Texture2D _MainTex;
+            SamplerState sampler_MainTex;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = mul(unity_MatrixVP, mul(unity_ObjectToWorld, float4(v.vertex.xyz, 1.0)));
+                o.uv = v.uv;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return _MainTex.Sample(sampler_MainTex, i.uv);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    // 4. Translucent overlay shader (drawn AFTER FinalBlitPass to test post-blit UI blending, and
+    //    used as a negative control when drawn FIRST without clear).
+    let blended_overlay_shader = r#"
+Shader "Test/BlendedOverlay" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend SrcAlpha OneMinusSrcAlpha
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(uint vertexID : SV_VertexID) {
+                v2f o;
+                float2 uv = float2((vertexID << 1) & 2, vertexID & 2);
+                o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+                o.uv = uv;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return float4(0.9, 0.1, 0.2, 0.35);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    // 5. Negative controls: ColorMask RGB (missing alpha), ZTest LEqual, fragment discard/clip,
+    //    vertex-input-reading shader on procedural mesh, dynamic Blend property.
+    let rgb_only_blit = r#"
+Shader "Test/RgbOnlyBlit" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend Off ColorMask RGB
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(uint id : SV_VertexID) : SV_POSITION {
+                float2 uv = float2((id << 1) & 2, id & 2);
+                return float4(uv * 2.0 - 1.0, 0.0, 1.0);
+            }
+            float4 frag() : SV_Target { return float4(0.2, 0.4, 0.6, 1.0); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let ztest_lequal_blit = r#"
+Shader "Test/ZTestLEqualBlit" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest LEqual Blend Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(uint id : SV_VertexID) : SV_POSITION {
+                float2 uv = float2((id << 1) & 2, id & 2);
+                return float4(uv * 2.0 - 1.0, 0.0, 1.0);
+            }
+            float4 frag() : SV_Target { return float4(0.2, 0.4, 0.6, 1.0); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let discard_blit = r#"
+Shader "Test/DiscardBlit" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(uint id : SV_VertexID) : SV_POSITION {
+                float2 uv = float2((id << 1) & 2, id & 2);
+                return float4(uv * 2.0 - 1.0, 0.0, 1.0);
+            }
+            float4 frag(float4 pos : SV_POSITION) : SV_Target {
+                clip(pos.x - 4.0);
+                return float4(0.2, 0.4, 0.6, 1.0);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let pos_reading_shader = r#"
+Shader "Test/PosReadingBlit" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata { float4 vertex : POSITION; };
+            float4 vert(appdata v) : SV_POSITION { return float4(v.vertex.xy, 0.0, 1.0); }
+            float4 frag() : SV_Target { return float4(0.3, 0.7, 0.2, 1.0); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let dynamic_blend_blit = r#"
+Shader "Test/DynamicBlendBlit" {
+    Properties { _Src ("Src", Float) = 1 _Dst ("Dst", Float) = 0 }
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend [_Src] [_Dst]
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(uint id : SV_VertexID) : SV_POSITION {
+                float2 uv = float2((id << 1) & 2, id & 2);
+                return float4(uv * 2.0 - 1.0, 0.0, 1.0);
+            }
+            float4 frag() : SV_Target { return float4(0.3, 0.7, 0.2, 1.0); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let uint_target_blit = r#"
+Shader "Test/UintTargetBlit" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(uint id : SV_VertexID) : SV_POSITION {
+                float2 uv = float2((id << 1) & 2, id & 2);
+                return float4(uv * 2.0 - 1.0, 0.0, 1.0);
+            }
+            uint4 frag() : SV_Target { return uint4(1, 2, 3, 4); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let grab_switch_shader = r#"
+Shader "Test/GrabSwitchBlit" {
+    SubShader {
+        GrabPass { "_GrabTexture" }
+        Pass {
+            Cull Off ZWrite Off ZTest Always Blend Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(uint id : SV_VertexID) : SV_POSITION {
+                float2 uv = float2((id << 1) & 2, id & 2);
+                return float4(uv * 2.0 - 1.0, 0.0, 1.0);
+            }
+            float4 frag() : SV_Target { return float4(1, 1, 1, 1); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "direct_swapchain_urp_final_blit",
+        &[
+            ("OffscreenSceneGrad.shader", offscreen_scene_shader),
+            ("UrpFinalBlit.shader", urp_final_blit_shader),
+            ("UnitQuadBlit.shader", unit_quad_blit_shader),
+            ("BlendedOverlay.shader", blended_overlay_shader),
+            ("RgbOnlyBlit.shader", rgb_only_blit),
+            ("ZTestLEqualBlit.shader", ztest_lequal_blit),
+            ("DiscardBlit.shader", discard_blit),
+            ("PosReadingBlit.shader", pos_reading_shader),
+            ("DynamicBlendBlit.shader", dynamic_blend_blit),
+            ("UintTargetBlit.shader", uint_target_blit),
+            ("GrabSwitchBlit.shader", grab_switch_shader),
+        ],
+        Vec::new(),
+    ) else {
+        return;
+    };
+
+    // Meshes:
+    // 1 = NDC fullscreen quad `[-1, 1]^2`
+    // 2 = URP Blitter procedural 3-vertex all-zero triangle
+    // 3 = Graphics.Blit unit quad `[0, 1]^2` at z = 0.1
+    // 4 = Partial-screen quad `[-0.5, 0.5]^2`
+    renderer.apply(Upload::UploadMesh(1, fullscreen_quad_mesh()));
+    renderer.apply(Upload::UploadMesh(
+        2,
+        owned::Mesh {
+            positions: vec![
+                Vector3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                };
+                3
+            ],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: Default::default(),
+            indices: vec![0, 1, 2],
+            submeshes: vec![SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+    let mut unit_uvs: [Vec<Vector4>; 8] = Default::default();
+    unit_uvs[0] = vec![
+        Vector4 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        Vector4 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        Vector4 {
+            x: 1.0,
+            y: 1.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        Vector4 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+            w: 0.0,
+        },
+    ];
+    renderer.apply(Upload::UploadMesh(
+        3,
+        owned::Mesh {
+            positions: vec![
+                Vector3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.1,
+                },
+                Vector3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.1,
+                },
+                Vector3 {
+                    x: 1.0,
+                    y: 1.0,
+                    z: 0.1,
+                },
+                Vector3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.1,
+                },
+            ],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: unit_uvs,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            submeshes: vec![SubMeshPacket {
+                index_start: 0,
+                index_count: 6,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+    renderer.apply(Upload::UploadMesh(
+        4,
+        owned::Mesh {
+            positions: vec![
+                Vector3 {
+                    x: -0.5,
+                    y: -0.5,
+                    z: 0.0,
+                },
+                Vector3 {
+                    x: 0.5,
+                    y: -0.5,
+                    z: 0.0,
+                },
+                Vector3 {
+                    x: 0.5,
+                    y: 0.5,
+                    z: 0.0,
+                },
+                Vector3 {
+                    x: -0.5,
+                    y: 0.5,
+                    z: 0.0,
+                },
+            ],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: Default::default(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            submeshes: vec![SubMeshPacket {
+                index_start: 0,
+                index_count: 6,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+
+    // Offscreen RT (handle 200, 8x8 RGBA8).
+    renderer.apply(Upload::UploadTexture(
+        200,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            layers: 1,
+            mip_count: 1,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+
+    // Materials:
+    // 10 = OffscreenSceneGrad
+    // 11 = UrpFinalBlit (samples _BlitTexture = 200)
+    // 12 = UnitQuadBlit (samples _MainTex = 200)
+    // 13 = BlendedOverlay
+    // 14 = RgbOnlyBlit
+    // 15 = ZTestLEqualBlit
+    // 16 = DiscardBlit
+    // 17 = PosReadingBlit
+    // 18 = DynamicBlendBlit
+    for (h, shader) in [
+        (10u64, "Test/OffscreenSceneGrad"),
+        (11, "Test/UrpFinalBlit"),
+        (12, "Test/UnitQuadBlit"),
+        (13, "Test/BlendedOverlay"),
+        (14, "Test/RgbOnlyBlit"),
+        (15, "Test/ZTestLEqualBlit"),
+        (16, "Test/DiscardBlit"),
+        (17, "Test/PosReadingBlit"),
+        (18, "Test/DynamicBlendBlit"),
+    ] {
+        let mut props = Vec::new();
+        if h == 11 {
+            props.push((
+                PropName::intern("_BlitTexture"),
+                owned::PropertyValue::Texture {
+                    handle: 200,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            ));
+        } else if h == 12 {
+            props.push((
+                PropName::intern("_MainTex"),
+                owned::PropertyValue::Texture {
+                    handle: 200,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            ));
+        }
+        renderer.apply(Upload::UpdateMaterial(
+            h,
+            owned::Material {
+                shader: shader.into(),
+                properties: props,
+                ..Default::default()
+            },
+        ));
+    }
+
+    // Non-identity 3D perspective camera projection (like URP leaves active during FinalBlitPass).
+    let perspective_proj: [f32; 16] = [
+        1.732, 0.0, 0.0, 0.0, //
+        0.0, 1.732, 0.0, 0.0, //
+        0.0, 0.0, -1.002, -1.0, //
+        0.0, 0.0, -0.2002, 0.0,
+    ];
+    // Unity Matrix4x4.Ortho(0, 1, 0, 1, -1, 100) in column-major layout.
+    let unit_ortho_proj: [f32; 16] = [
+        2.0,
+        0.0,
+        0.0,
+        0.0, //
+        0.0,
+        2.0,
+        0.0,
+        0.0, //
+        0.0,
+        0.0,
+        -2.0 / 101.0,
+        0.0, //
+        -1.0,
+        -1.0,
+        -99.0 / 101.0,
+        1.0,
+    ];
+
+    let readback_tex = |renderer: &UnityRenderer, tex: &wgpu::Texture| -> Vec<u8> {
+        let buf = renderer.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("urp final blit parity readback"),
+            size: 256 * 8,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = renderer
+            .gpu
+            .device
+            .create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(8),
+                },
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+        );
+        renderer.gpu.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = renderer
+            .gpu
+            .device
+            .poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let mut pixels = Vec::with_capacity(8 * 8 * 4);
+        for row in 0..8 {
+            pixels.extend_from_slice(&mapped[row * 256..row * 256 + 8 * 4]);
+        }
+        drop(mapped);
+        buf.unmap();
+        pixels
+    };
+
+    let max_tile_2x2_diff = |a: &[u8], b: &[u8]| -> u8 {
+        let mut max_diff = 0u8;
+        for ty in 0..4 {
+            for tx in 0..4 {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let p = ((ty * 2 + dy) * 8 + (tx * 2 + dx)) * 4;
+                        for c in 0..4 {
+                            max_diff = max_diff.max(a[p + c].abs_diff(b[p + c]));
+                        }
+                    }
+                }
+            }
+        }
+        max_diff
+    };
+
+    // Helper: create mock swapchain texture pre-filled with stale magenta `[255, 0, 255, 255]` so
+    // any missed pixel or stale swapchain leak immediately causes a huge 2x2 tile diff.
+    let make_dirty_mock_swapchain = |renderer: &UnityRenderer, format: wgpu::TextureFormat| {
+        let tex = renderer
+            .gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("dirty mock swapchain"),
+                size: wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+        let magenta: Vec<u8> = [255u8, 0, 255, 255].repeat(64);
+        renderer.gpu.queue.write_texture(
+            tex.as_image_copy(),
+            &magenta,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8 * 4),
+                rows_per_image: Some(8),
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+        );
+        tex
+    };
+
+    // Build URP FinalBlitPass frame: offscreen RT 200 draw -> in-batch UpdateMaterial on mat 11 ->
+    // SetTarget(0, 0) with NO Clear(COLOR) and perspective camera still bound -> procedural
+    // fullscreen triangle blit -> translucent UI overlay on top!
+    let make_urp_final_blit_frame = |color_space: i32| -> CommandBatch {
+        let mut batch = CommandBatch::default();
+        batch.push(Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space,
+            fixed_game_view: false,
+        });
+        batch.push(Command::Camera {
+            view: IDENTITY,
+            projection: perspective_proj,
+            flags: 0,
+            clip_planes: None,
+        });
+        // Render scene into offscreen RT 200.
+        batch.push(Command::SetTarget {
+            color: 200,
+            depth: commands::NO_TEXTURE,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        batch.push(Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0, 0.0, 0.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        batch.push(Command::Draw(commands::Draw {
+            mesh: 1,
+            submesh: 0,
+            material: 10,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            raw_winding: false,
+            flip_winding: false,
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+        }));
+        // In-batch same-shader UpdateMaterial (URP FinalBlitPass sets `_BlitTexture` every frame).
+        let props = batch.push_properties([(
+            PropName::intern("_BlitTexture"),
+            owned::PropertyValue::Texture {
+                handle: 200,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        )]);
+        batch.push(Command::UpdateMaterial(commands::UpdateMaterial {
+            handle: 11,
+            shader: PropName::intern("Test/UrpFinalBlit"),
+            render_queue: 2000,
+            keywords: commands::ArenaRange::EMPTY,
+            properties: props,
+        }));
+        // Bind screen target 0 with NO Clear(COLOR), keeping 3D perspective projection active.
+        batch.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+        batch.push(Command::Draw(commands::Draw {
+            mesh: 2, // ProceduralTriangle3
+            submesh: 0,
+            material: 11,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            raw_winding: false,
+            flip_winding: false,
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+        }));
+        // Subsequent blended overlay draw on screen 0 after FinalBlitPass must stay eligible.
+        batch.push(Command::Draw(commands::Draw {
+            mesh: 2,
+            submesh: 0,
+            material: 13,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            raw_winding: false,
+            flip_winding: false,
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+        }));
+        batch.push(Command::EndFrame);
+        batch
+    };
+
+    // 1. URP FinalBlitPass direct-to-swapchain vs offscreen parity in BOTH Gamma (0) and Linear (1),
+    //    testing both cold frame 1 and steady-state frame 2+ with dirty magenta swapchain textures!
+    let mut urp_direct_px = [Vec::new(), Vec::new()];
+    for _pass_iter in 0..2 {
+        let batch = make_urp_final_blit_frame(0);
+        let plan = renderer
+            .plan_direct_swapchain(&batch, 1)
+            .expect("Gamma URP FinalBlitPass without Clear(COLOR) must plan direct-to-swapchain");
+        let direct_tex = make_dirty_mock_swapchain(&renderer, plan.expected_format);
+        renderer.set_direct_swapchain_target(Some(DirectSwapchainTarget {
+            view: direct_tex.create_view(&Default::default()),
+            format: plan.expected_format,
+            size: (8, 8),
+        }));
+        renderer.execute(batch);
+        assert!(
+            renderer.targets.screens.iter().all(Option::is_none),
+            "URP FinalBlitPass direct-to-swapchain must not allocate offscreen ScreenTarget ring"
+        );
+        urp_direct_px[0] = readback_tex(&renderer, &direct_tex);
+    }
+    // Control: switching to Linear (color_space=1) after frame 1 when only the Gamma variant is
+    // cached MUST fall back for 1 frame until the exact Linear variant is compiled, then unlock.
+    assert_eq!(
+        renderer.plan_direct_swapchain(&make_urp_final_blit_frame(1), 1),
+        Err("no_fullscreen_overwrite"),
+        "switching to uncompiled Linear variant after frame 1 must fall back for 1 frame"
+    );
+    renderer.execute(make_urp_final_blit_frame(1));
+    {
+        let batch = make_urp_final_blit_frame(1);
+        let plan = renderer
+            .plan_direct_swapchain(&batch, 1)
+            .expect("Linear URP FinalBlitPass must plan direct-to-swapchain once compiled");
+        let direct_tex = make_dirty_mock_swapchain(&renderer, plan.expected_format);
+        renderer.set_direct_swapchain_target(Some(DirectSwapchainTarget {
+            view: direct_tex.create_view(&Default::default()),
+            format: plan.expected_format,
+            size: (8, 8),
+        }));
+        renderer.execute(batch);
+        urp_direct_px[1] = readback_tex(&renderer, &direct_tex);
+    }
+
+    // 2. Graphics.Blit (`UnitQuad01` + `Ortho(0,1,0,1,-1,100)`, pass -4, NO Clear(COLOR)) parity
+    //    in BOTH Gamma (0) and Linear (1).
+    let make_unit_quad_blit_frame = |color_space: i32| -> CommandBatch {
+        vec![
+            Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space,
+                fixed_game_view: false,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection: unit_ortho_proj,
+                flags: 0,
+                clip_planes: None,
+            },
+            Command::SetTarget {
+                color: 200,
+                depth: commands::NO_TEXTURE,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: 10,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 3, // UnitQuad01
+                submesh: 0,
+                material: 12,
+                pass: -4,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::EndFrame,
+        ]
+        .into()
+    };
+    // Warm material 12 once offscreen (since frame_number > 0 requires compiled variant on steady-state).
+    renderer.execute(make_unit_quad_blit_frame(0));
+    renderer.execute(make_unit_quad_blit_frame(1));
+    let mut unit_direct_px = [Vec::new(), Vec::new()];
+    for color_space in [0i32, 1i32] {
+        let batch = make_unit_quad_blit_frame(color_space);
+        let plan = renderer
+            .plan_direct_swapchain(&batch, 1)
+            .expect("Graphics.Blit UnitQuad01 without Clear(COLOR) must plan direct-to-swapchain");
+        let direct_tex = make_dirty_mock_swapchain(&renderer, plan.expected_format);
+        renderer.set_direct_swapchain_target(Some(DirectSwapchainTarget {
+            view: direct_tex.create_view(&Default::default()),
+            format: plan.expected_format,
+            size: (8, 8),
+        }));
+        renderer.execute(batch);
+        unit_direct_px[color_space as usize] = readback_tex(&renderer, &direct_tex);
+    }
+
+    // Compare both URP FinalBlitPass and Graphics.Blit direct-to-swapchain outputs against
+    // offscreen present with strict 0-LSB 2x2 tile parity in both Gamma and Linear color spaces.
+    for color_space in [0i32, 1i32] {
+        renderer.execute(make_urp_final_blit_frame(color_space));
+        let slot = renderer.targets.screen_slot;
+        let off_tex = renderer.targets.screens[slot]
+            .as_ref()
+            .expect("offscreen screen slot")
+            .texture
+            .clone();
+        let off_px = readback_tex(&renderer, &off_tex);
+        assert_eq!(
+            max_tile_2x2_diff(&urp_direct_px[color_space as usize], &off_px),
+            0,
+            "URP FinalBlitPass direct-to-swapchain must match offscreen with 0-LSB 2x2 tile diff (color_space={color_space})"
+        );
+        // Sanity check that output is not stale magenta or empty black.
+        assert_ne!(&off_px[0..4], &[255, 0, 255, 255]);
+        assert_ne!(&off_px[0..4], &[0, 0, 0, 0]);
+
+        renderer.execute(make_unit_quad_blit_frame(color_space));
+        let slot = renderer.targets.screen_slot;
+        let off_tex = renderer.targets.screens[slot]
+            .as_ref()
+            .expect("offscreen screen slot")
+            .texture
+            .clone();
+        let off_px = readback_tex(&renderer, &off_tex);
+        assert_eq!(
+            max_tile_2x2_diff(&unit_direct_px[color_space as usize], &off_px),
+            0,
+            "Graphics.Blit UnitQuad01 direct-to-swapchain must match offscreen with 0-LSB 2x2 tile diff (color_space={color_space})"
+        );
+    }
+
+    // 3. Negative controls: every unsafe clear-less draw MUST fall back with `no_fullscreen_overwrite`.
+    let make_screen_only_draw = |mesh: u64,
+                                 material: u64,
+                                 projection: [f32; 16],
+                                 viewport: [f32; 4],
+                                 clip: Option<[f32; 4]>,
+                                 state_override: Option<commands::StateOverride>|
+     -> CommandBatch {
+        let mut cmds = vec![
+            Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection,
+                flags: 0,
+                clip_planes: None,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Viewport(viewport),
+        ];
+        if let Some(o) = state_override {
+            cmds.push(Command::StateOverride(Some(o)));
+        }
+        cmds.push(Command::Draw(commands::Draw {
+            mesh,
+            submesh: 0,
+            material,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip,
+            raw_winding: false,
+            flip_winding: false,
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+        }));
+        cmds.push(Command::EndFrame);
+        cmds.into()
+    };
+
+    // 3a. Partial-screen mesh without Clear(COLOR).
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(4, 10, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "partial-screen mesh without clear must stay on offscreen fallback"
+    );
+    // 3b. Blended fullscreen procedural draw without Clear(COLOR).
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(2, 13, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "blended fullscreen draw without clear must stay on offscreen fallback"
+    );
+    // 3c. Scissored (`draw.clip`) fullscreen draw without Clear(COLOR).
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(
+                2,
+                11,
+                perspective_proj,
+                [0.0, 0.0, 8.0, 8.0],
+                Some([0.0, 0.0, 4.0, 8.0]),
+                None,
+            ),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "scissored fullscreen draw without clear must stay on offscreen fallback"
+    );
+    // 3d. Partial viewport fullscreen draw without Clear(COLOR).
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(2, 11, perspective_proj, [0.0, 0.0, 4.0, 8.0], None, None),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "partial-viewport draw without clear must stay on offscreen fallback"
+    );
+    // 3e. ColorMask RGB (missing alpha channel write) without Clear(COLOR).
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(2, 14, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "ColorMask RGB fullscreen draw without clear must stay on offscreen fallback"
+    );
+    // 3f. ZTest LEqual with screen depth bound without Clear(COLOR).
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(2, 15, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "ZTest LEqual fullscreen draw without clear must stay on offscreen fallback"
+    );
+    // 3g. Fragment `clip()` / `discard` without Clear(COLOR).
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(2, 16, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "discard/clip fullscreen draw without clear must stay on offscreen fallback"
+    );
+    // 3h. `UnitQuad01` drawn under perspective projection (not unit ortho) without Clear(COLOR).
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(3, 12, perspective_proj, [0.0, 0.0, 8.0, 8.0], None, None),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "UnitQuad01 under perspective projection must stay on offscreen fallback"
+    );
+    // 3i. `ProceduralTriangle3` paired with a vertex-input-reading shader (compiled ProgramGpu
+    //     reports `vertex_inputs == true`). Compile it once offscreen, then verify rejection!
+    renderer.execute(make_screen_only_draw(
+        2,
+        17,
+        IDENTITY,
+        [0.0, 0.0, 8.0, 8.0],
+        None,
+        None,
+    ));
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(2, 17, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "ProceduralTriangle3 with vertex-input-reading shader must stay on offscreen fallback"
+    );
+    // 3j. StateOverride enabling alpha blend on an otherwise opaque FinalBlitPass.
+    let blend_override = commands::StateOverride {
+        mask: commands::state_mask::BLEND,
+        blend: [15, 5, 10, 5, 10, 0, 0], // SrcAlpha OneMinusSrcAlpha
+        cull: 0,
+        offset_units: 0,
+        offset_factor: 0.0,
+        conservative: false,
+        zwrite: false,
+        ztest: 8,
+        stencil_enabled: false,
+        stencil_ref: 0,
+        stencil_read_mask: 0xff,
+        stencil_write_mask: 0xff,
+        stencil: [0; 8],
+    };
+    assert_eq!(
+        renderer.plan_direct_swapchain(
+            &make_screen_only_draw(
+                2,
+                11,
+                perspective_proj,
+                [0.0, 0.0, 8.0, 8.0],
+                None,
+                Some(blend_override),
+            ),
+            1
+        ),
+        Err("no_fullscreen_overwrite"),
+        "StateOverride enabling blend must keep clear-less draw on offscreen fallback"
+    );
+    // 3k. In-batch UpdateMaterial on dynamic-state shader (`Blend [_Src] [_Dst]`) must fall back.
+    {
+        // Warm material 18 first so its ProgramGpu is compiled.
+        let warm = make_screen_only_draw(2, 18, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None);
+        renderer.execute(warm);
+        let mut dyn_batch = CommandBatch::default();
+        dyn_batch.push(Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        let props = dyn_batch.push_properties([
+            (PropName::intern("_Src"), owned::PropertyValue::Float(5.0)),
+            (PropName::intern("_Dst"), owned::PropertyValue::Float(10.0)),
+        ]);
+        dyn_batch.push(Command::UpdateMaterial(commands::UpdateMaterial {
+            handle: 18,
+            shader: PropName::intern("Test/DynamicBlendBlit"),
+            render_queue: 2000,
+            keywords: commands::ArenaRange::EMPTY,
+            properties: props,
+        }));
+        dyn_batch.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        dyn_batch.push(Command::Draw(commands::Draw {
+            mesh: 2,
+            submesh: 0,
+            material: 18,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            raw_winding: false,
+            flip_winding: false,
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+        }));
+        dyn_batch.push(Command::EndFrame);
+        assert_eq!(
+            renderer.plan_direct_swapchain(&dyn_batch, 1),
+            Err("no_fullscreen_overwrite"),
+            "in-batch UpdateMaterial on dynamic Blend property must stay on offscreen fallback"
+        );
+    }
+    // 3l. Offscreen-only unknown material UpdateMaterial does NOT block FinalBlitPass on screen 0,
+    //     whereas drawing that newly updated material onto screen 0 returns Err("material_update").
+    {
+        let offscreen_new_mat = make_urp_final_blit_frame(0);
+        // Prepend a new-material UpdateMaterial used only offscreen (never drawn on screen 0).
+        let mut batch = CommandBatch::default();
+        batch.push(Command::UpdateMaterial(commands::UpdateMaterial {
+            handle: 999,
+            shader: PropName::intern("Test/OffscreenSceneGrad"),
+            render_queue: 2000,
+            keywords: commands::ArenaRange::EMPTY,
+            properties: commands::ArenaRange::EMPTY,
+        }));
+        for cmd in offscreen_new_mat.commands() {
+            match cmd {
+                Command::UpdateMaterial(u) => {
+                    let props = batch.push_properties(
+                        offscreen_new_mat.properties(u.properties).iter().cloned(),
+                    );
+                    batch.push(Command::UpdateMaterial(commands::UpdateMaterial {
+                        handle: u.handle,
+                        shader: u.shader,
+                        render_queue: u.render_queue,
+                        keywords: commands::ArenaRange::EMPTY,
+                        properties: props,
+                    }));
+                }
+                other => batch.push(other.clone()),
+            }
+        }
+        assert!(
+            renderer.plan_direct_swapchain(&batch, 1).is_ok(),
+            "offscreen-only new material creation must not disable URP FinalBlitPass direct-to-swapchain"
+        );
+        // Control: drawing handle 999 on screen 0 MUST return Err("material_update").
+        let screen_new_mat: CommandBatch = vec![
+            Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::UpdateMaterial(commands::UpdateMaterial {
+                handle: 999,
+                shader: PropName::intern("Test/OffscreenSceneGrad"),
+                render_queue: 2000,
+                keywords: commands::ArenaRange::EMPTY,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.0; 4],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: 999,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::EndFrame,
+        ]
+        .into();
+        assert_eq!(
+            renderer.plan_direct_swapchain(&screen_new_mat, 1),
+            Err("material_update"),
+            "drawing a newly created/rebuilt material onto screen 0 must fall back with material_update"
+        );
+    }
+
+    // 3m. In-place `UploadMeshPrepacked` downgrading a fullscreen mesh to a partial quad MUST
+    //     update `fullscreen_coverage` to `None` (no stale fullscreen acceptance).
+    {
+        let pack_quad = |max_xy: f32| {
+            let positions = [
+                [-1.0_f32, -1.0, 0.5],
+                [max_xy, -1.0, 0.5],
+                [max_xy, max_xy, 0.5],
+                [-1.0, max_xy, 0.5],
+            ];
+            let indices = [0i32, 1, 2, 0, 2, 3];
+            let empty: &[[f32; 4]] = &[];
+            owned::pack_particle_mesh_soa(
+                &positions,
+                &[],
+                &[],
+                &[],
+                [empty; 8],
+                &indices,
+                indices.len(),
+            )
+        };
+        // Upload full NDC quad via UploadMeshPrepacked on handle 50 (compiles / validates), then
+        // downgrade handle 50 in-place via UploadMeshPrepacked to a partial quad `[-1, 0.5]^2`.
+        renderer.apply(Upload::UploadMeshPrepacked(50, pack_quad(1.0)));
+        assert!(
+            renderer
+                .plan_direct_swapchain(
+                    &make_screen_only_draw(50, 10, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+                    1
+                )
+                .is_ok(),
+            "full NDC prepacked quad must qualify for direct-to-swapchain"
+        );
+        renderer.apply(Upload::UploadMeshPrepacked(50, pack_quad(0.5)));
+        assert_eq!(
+            renderer.plan_direct_swapchain(
+                &make_screen_only_draw(50, 10, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+                1
+            ),
+            Err("no_fullscreen_overwrite"),
+            "in-place UploadMeshPrepacked downgrade to partial quad must invalidate fullscreen_coverage"
+        );
+    }
+
+    // 3n. Global `Command::Keyword` change in-batch MUST treat the pass as uncompiled so a newly
+    //     enabled keyword variant (which could discard/clip via `#include`) falls back.
+    {
+        let mut kw_batch = CommandBatch::default();
+        kw_batch.push(Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        kw_batch.push(Command::Keyword(PropName::intern("_ALPHATEST_ON"), true));
+        kw_batch.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        kw_batch.push(Command::Draw(commands::Draw {
+            mesh: 2,
+            submesh: 0,
+            material: 11,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            raw_winding: false,
+            flip_winding: false,
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+        }));
+        kw_batch.push(Command::EndFrame);
+        assert_eq!(
+            renderer.plan_direct_swapchain(&kw_batch, 1),
+            Err("no_fullscreen_overwrite"),
+            "in-batch global Command::Keyword must reject cached variant from prior keyword set"
+        );
+    }
+
+    // 3o. Non-float `SV_Target0` (`uint4` -> `OutputKind::Uint`) MUST be rejected once compiled
+    //     (and never draw-skipped silently on screen 0).
+    {
+        renderer.apply(Upload::UpdateMaterial(
+            19,
+            owned::Material {
+                shader: "Test/UintTargetBlit".into(),
+                ..Default::default()
+            },
+        ));
+        renderer.execute(make_screen_only_draw(
+            2,
+            19,
+            IDENTITY,
+            [0.0, 0.0, 8.0, 8.0],
+            None,
+            None,
+        ));
+        assert_eq!(
+            renderer.plan_direct_swapchain(
+                &make_screen_only_draw(2, 19, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+                1
+            ),
+            Err("no_fullscreen_overwrite"),
+            "uint4 SV_Target0 shader must be rejected for screen 0 fullscreen overwrite"
+        );
+    }
+
+    // 3p. URP `_BlitScaleBiasRt` sub-rect blit (non-identity via Draw PropertyBlock or Global)
+    //     MUST be rejected, while explicit identity `[1, 1, 0, 0]` stays eligible!
+    {
+        let make_scale_bias_batch = |global_sb: Option<[f32; 4]>, draw_sb: Option<[f32; 4]>| {
+            let mut b = CommandBatch::default();
+            b.push(Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            });
+            if let Some(g) = global_sb {
+                b.push(Command::Global(
+                    PropName::intern("_BlitScaleBiasRt"),
+                    owned::PropertyValue::Vector(g),
+                ));
+            }
+            b.push(Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            });
+            let props = if let Some(d) = draw_sb {
+                b.push_properties([(
+                    PropName::intern("_BlitScaleBiasRt"),
+                    owned::PropertyValue::Vector(d),
+                )])
+            } else {
+                commands::ArenaRange::EMPTY
+            };
+            b.push(Command::Draw(commands::Draw {
+                mesh: 2,
+                submesh: 0,
+                material: 11,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: props,
+            }));
+            b.push(Command::EndFrame);
+            b
+        };
+        assert!(
+            renderer
+                .plan_direct_swapchain(&make_scale_bias_batch(None, Some([1.0, 1.0, 0.0, 0.0])), 1)
+                .is_ok(),
+            "identity _BlitScaleBiasRt [1,1,0,0] must remain eligible"
+        );
+        assert_eq!(
+            renderer
+                .plan_direct_swapchain(&make_scale_bias_batch(None, Some([0.5, 0.5, 0.0, 0.0])), 1),
+            Err("no_fullscreen_overwrite"),
+            "sub-rect draw _BlitScaleBiasRt must stay on offscreen fallback"
+        );
+        assert_eq!(
+            renderer.plan_direct_swapchain(
+                &make_scale_bias_batch(Some([0.5, 1.0, 0.25, 0.0]), None),
+                1
+            ),
+            Err("no_fullscreen_overwrite"),
+            "sub-rect global _BlitScaleBiasRt must stay on offscreen fallback"
+        );
+    }
+
+    // 3q. `ClipNdc` with negative Z (`z = -0.5`) under `IDENTITY` projection + `ZClip On` MUST
+    //     fall back (wgpu clips `z < 0`).
+    {
+        renderer.apply(Upload::UploadMesh(
+            51,
+            owned::Mesh {
+                positions: vec![
+                    Vector3 {
+                        x: -1.0,
+                        y: -1.0,
+                        z: -0.5,
+                    },
+                    Vector3 {
+                        x: 1.0,
+                        y: -1.0,
+                        z: -0.5,
+                    },
+                    Vector3 {
+                        x: 1.0,
+                        y: 1.0,
+                        z: -0.5,
+                    },
+                    Vector3 {
+                        x: -1.0,
+                        y: 1.0,
+                        z: -0.5,
+                    },
+                ],
+                normals: Vec::new(),
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: Default::default(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                submeshes: vec![SubMeshPacket {
+                    index_start: 0,
+                    index_count: 6,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
+        assert_eq!(
+            renderer.plan_direct_swapchain(
+                &make_screen_only_draw(51, 10, IDENTITY, [0.0, 0.0, 8.0, 8.0], None, None),
+                1
+            ),
+            Err("no_fullscreen_overwrite"),
+            "ClipNdc quad at z = -0.5 under IDENTITY projection with ZClip On must fall back"
+        );
+    }
+
+    // 3r. Persistent draw modifier (`Command::DrawShape`) emitted BEFORE `BeginFrame` persists
+    //     across `BeginFrame` in `execute.rs` and MUST reject the first screen-0 draw.
+    {
+        let pre_begin_modifier: CommandBatch = vec![
+            Command::DrawShape {
+                topology: commands::DRAW_SHAPE_LINES,
+                count: 2,
+                base_vertex: 0,
+            },
+            Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 2,
+                submesh: 0,
+                material: 11,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::EndFrame,
+        ]
+        .into();
+        assert_eq!(
+            renderer.plan_direct_swapchain(&pre_begin_modifier, 1),
+            Err("no_fullscreen_overwrite"),
+            "persistent DrawShape emitted before BeginFrame must reject clear-less overwrite"
+        );
+    }
+
+    // 3s. `Clear(DEPTH)` followed by explicit fullscreen `Clear(COLOR)` overwrites `new_pass`'s
+    //     `LoadOp::Clear(TRANSPARENT)` with the exact non-transparent color; and `Clear(DEPTH)`
+    //     followed by `FinalBlitPass` succeeds with 0-LSB parity!
+    {
+        let make_depth_then_color_clear = || -> CommandBatch {
+            vec![
+                Command::BeginFrame {
+                    screen_width: 8,
+                    screen_height: 8,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::SetTarget {
+                    color: 0,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::DEPTH,
+                    color: [0.0; 4],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.2, 0.6, 0.8, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::EndFrame,
+            ]
+            .into()
+        };
+        let batch = make_depth_then_color_clear();
+        let plan = renderer
+            .plan_direct_swapchain(&batch, 1)
+            .expect("Clear(DEPTH) + fullscreen Clear(COLOR) must plan direct-to-swapchain");
+        let direct_tex = make_dirty_mock_swapchain(&renderer, plan.expected_format);
+        renderer.set_direct_swapchain_target(Some(DirectSwapchainTarget {
+            view: direct_tex.create_view(&Default::default()),
+            format: plan.expected_format,
+            size: (8, 8),
+        }));
+        renderer.execute(batch);
+        let direct_px = readback_tex(&renderer, &direct_tex);
+        renderer.execute(make_depth_then_color_clear());
+        let slot = renderer.targets.screen_slot;
+        let off_tex = renderer.targets.screens[slot]
+            .as_ref()
+            .unwrap()
+            .texture
+            .clone();
+        let off_px = readback_tex(&renderer, &off_tex);
+        assert_eq!(
+            max_tile_2x2_diff(&direct_px, &off_px),
+            0,
+            "Clear(DEPTH) + Clear(COLOR) must match offscreen with 0-LSB diff"
+        );
+        assert!(
+            direct_px[2] > 180 && direct_px[3] == 255,
+            "explicit Clear(COLOR) must overwrite LoadOp::Clear(TRANSPARENT) (got {:?})",
+            &direct_px[0..4]
+        );
+
+        let depth_then_blit: CommandBatch = vec![
+            Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: commands::clear::DEPTH,
+                color: [0.0; 4],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 2,
+                submesh: 0,
+                material: 11,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::EndFrame,
+        ]
+        .into();
+        assert!(
+            renderer.plan_direct_swapchain(&depth_then_blit, 1).is_ok(),
+            "Clear(DEPTH) followed by FinalBlitPass must plan direct-to-swapchain"
+        );
+    }
+
+    // 3t. Existing clean material switched in-batch to a `GrabPass` shader MUST return
+    //     `Err("material_update")` when drawn onto screen `0`.
+    {
+        let switch_to_grab: CommandBatch = vec![
+            Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::UpdateMaterial(commands::UpdateMaterial {
+                handle: 11,
+                shader: PropName::intern("Test/GrabSwitchBlit"),
+                render_queue: 2000,
+                keywords: commands::ArenaRange::EMPTY,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.0; 4],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 2,
+                submesh: 0,
+                material: 11,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::EndFrame,
+        ]
+        .into();
+        assert_eq!(
+            renderer.plan_direct_swapchain(&switch_to_grab, 1),
+            Err("material_update"),
+            "switching an existing material's shader to GrabPass in-batch must fall back"
+        );
+    }
+
+    // 3u. Deferred GLES uploads queued before `execute()` drains them: unrelated offscreen mesh
+    //     uploads must not break direct-to-swapchain, whereas pending updates targeting the
+    //     screen-0 mesh or screen-0 material must reject stale metadata.
+    {
+        renderer
+            .batch
+            .pending_gles_uploads
+            .push(Upload::ReleaseMesh(999));
+        assert!(
+            renderer
+                .plan_direct_swapchain(&make_urp_final_blit_frame(0), 1)
+                .is_ok(),
+            "unrelated pending GLES mesh upload must not block direct-to-swapchain"
+        );
+        renderer.batch.pending_gles_uploads.clear();
+
+        renderer
+            .batch
+            .pending_gles_uploads
+            .push(Upload::ReleaseMesh(2));
+        assert_eq!(
+            renderer.plan_direct_swapchain(&make_urp_final_blit_frame(0), 1),
+            Err("no_fullscreen_overwrite"),
+            "pending GLES upload touching screen-0 mesh must reject stale fullscreen_coverage"
+        );
+        renderer.batch.pending_gles_uploads.clear();
+
+        renderer
+            .batch
+            .pending_gles_uploads
+            .push(Upload::UpdateMaterial(
+                11,
+                owned::Material {
+                    shader: "Test/GrabSwitchBlit".into(),
+                    ..Default::default()
+                },
+            ));
+        assert_eq!(
+            renderer.plan_direct_swapchain(&make_urp_final_blit_frame(0), 1),
+            Err("material_update"),
+            "pending GLES material shader switch targeting screen-0 draw must reject"
+        );
+        renderer.batch.pending_gles_uploads.clear();
+    }
 
     let _ = std::fs::remove_dir_all(tmp_dir);
 }

@@ -886,3 +886,87 @@ fn update_same_shader_in_place_distinguishes_uniform_only_from_structural_change
         "expected keyword change: {k:?}"
     );
 }
+
+#[test]
+fn source_may_discard_and_overwrite_state_is_static_detect_blit_eligibility() {
+    use super::source_may_discard;
+
+    // Clean blit shaders (including comments/identifiers that merely mention discard/clip).
+    assert!(!source_may_discard(
+        r#"
+        // Do not discard pixels; UnityObjectToClipPos transforms clipPos
+        /* clip(alpha - 0.5); discard; */
+        float4 frag(v2f i) : SV_Target {
+            float clipPos = 1.0;
+            float discard_flag = 0.0;
+            const char* note = "discard clip(0)";
+            return float4(clipPos, discard_flag, 0.0, 1.0);
+        }
+        "#
+    ));
+    // Real discard / clip calls MUST be detected.
+    assert!(source_may_discard(
+        "float4 frag() : SV_Target { discard; return 0; }"
+    ));
+    assert!(source_may_discard(
+        "float4 frag(float a) : SV_Target { clip(a - 0.5); return 1; }"
+    ));
+    assert!(source_may_discard(
+        "float4 frag(float a) : SV_Target { clip (a); return 1; }"
+    ));
+
+    // Framebuffer-fetch source detection.
+    assert!(!super::source_may_fb_fetch(
+        "float4 frag(v2f i) : SV_Target { return 1; }"
+    ));
+    assert!(super::source_may_fb_fetch(
+        "void frag(inout float4 col : SV_Target0) { col.rgb *= 0.5; }"
+    ));
+    assert!(super::source_may_fb_fetch(
+        "float4 frag() : SV_Target { return LOAD_FRAMEBUFFER_INPUT_HALF(0, pos); }"
+    ));
+
+    let static_blit = r#"Shader "Tests/StaticBlit" {
+        SubShader {
+            Pass {
+                Cull Off ZWrite Off ZTest Always Blend Off ColorMask RGBA
+                HLSLPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                float4 vert(uint id : SV_VertexID) : SV_POSITION { return 0; }
+                float4 frag() : SV_Target { return 1; }
+                ENDHLSL
+            }
+        }
+    }"#;
+    let dynamic_blend = r#"Shader "Tests/DynamicBlend" {
+        Properties { _Src ("Src", Float) = 1 _Dst ("Dst", Float) = 0 }
+        SubShader {
+            Pass {
+                Cull Off ZWrite Off ZTest Always Blend [_Src] [_Dst]
+                HLSLPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                float4 vert(uint id : SV_VertexID) : SV_POSITION { return 0; }
+                float4 frag() : SV_Target { return 1; }
+                ENDHLSL
+            }
+        }
+    }"#;
+    let mut r = Resolver::new(index(&[static_blit, dynamic_blend]));
+    let s = r.resolve(&Material {
+        shader: "Tests/StaticBlit".into(),
+        ..Default::default()
+    });
+    let sp = s.all[0].as_ref().unwrap();
+    assert!(sp.overwrite_state_is_static);
+    assert!(!sp.source_may_discard);
+
+    let d = r.resolve(&Material {
+        shader: "Tests/DynamicBlend".into(),
+        ..Default::default()
+    });
+    let dp = d.all[0].as_ref().unwrap();
+    assert!(!dp.overwrite_state_is_static);
+    assert!(!dp.source_may_discard);
+}

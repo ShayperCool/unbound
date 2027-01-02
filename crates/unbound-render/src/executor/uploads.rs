@@ -2319,6 +2319,8 @@ impl UnityRenderer {
                             bufs.extra.is_some(),
                         );
                         existing.all_positions_zero = item.mesh.all_positions_zero;
+                        existing.fullscreen_coverage =
+                            resources::classify_fullscreen_prepacked(&item.mesh);
                         if !item.mesh.indices_unchanged {
                             existing.index_pattern_tag = item.mesh.index_pattern_tag;
                             existing.uploaded_index_count = item.mesh.index_count;
@@ -2464,6 +2466,7 @@ impl UnityRenderer {
                         bufs.extra.is_some(),
                     );
                     existing.all_positions_zero = mesh.all_positions_zero;
+                    existing.fullscreen_coverage = resources::classify_fullscreen_prepacked(&mesh);
                     if !mesh.indices_unchanged {
                         existing.index_pattern_tag = mesh.index_pattern_tag;
                         existing.uploaded_index_count = mesh.index_count;
@@ -2643,6 +2646,7 @@ impl UnityRenderer {
         }];
         let sections = mesh.sections;
         let all_positions_zero = mesh.all_positions_zero;
+        let fullscreen_coverage = resources::classify_fullscreen_prepacked(&mesh);
         crate::protocol::owned::recycle_prepacked_mesh(mesh);
         self.resources.meshes.insert(
             handle,
@@ -2656,6 +2660,7 @@ impl UnityRenderer {
                 )),
                 submeshes,
                 all_positions_zero,
+                fullscreen_coverage,
                 index_pattern_tag,
                 uploaded_index_count,
             },
@@ -2735,6 +2740,7 @@ impl UnityRenderer {
                 m.all_positions_zero = positions
                     .iter()
                     .all(|p| p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0);
+                m.fullscreen_coverage = resources::FullscreenMeshCoverage::None;
                 Some((m.vertex.clone(), m.sections))
             } else {
                 None
@@ -3042,6 +3048,12 @@ impl UnityRenderer {
                     .positions
                     .iter()
                     .all(|p| p.x == 0.0 && p.y == 0.0 && p.z == 0.0);
+                let fullscreen_coverage = resources::classify_fullscreen_mesh(
+                    &mesh.positions,
+                    &indices,
+                    &submeshes,
+                    all_positions_zero,
+                );
                 self.resources.meshes.insert(
                     handle,
                     GpuMesh {
@@ -3054,6 +3066,7 @@ impl UnityRenderer {
                         )),
                         submeshes,
                         all_positions_zero,
+                        fullscreen_coverage,
                         index_pattern_tag: 0,
                         uploaded_index_count: 0,
                     },

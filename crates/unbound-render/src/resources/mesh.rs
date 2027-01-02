@@ -260,6 +260,24 @@ impl GpuMeshBuffers {
     }
 }
 
+/// Static geometry classification for submesh 0 used by direct-to-swapchain planning to detect
+/// guaranteed fullscreen opaque overwrites (`URP FinalBlitPass`, `Graphics.Blit`, NDC blit quads)
+/// in O(1) without re-inspecting vertex/index buffers on every frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FullscreenMeshCoverage {
+    /// Not a guaranteed fullscreen primitive.
+    None,
+    /// 3-vertex all-zero stand-in triangle (`CommandBuffer.DrawProcedural` / URP `Blitter.DrawTriangle`)
+    /// whose vertex shader generates clip-space positions from `SV_VertexID`.
+    ProceduralTriangle3,
+    /// 1 triangle or convex 2-triangle quad covering clip-space NDC `[-1, 1] x [-1, 1]` with
+    /// finite `z` bounds in `[-1, 1]` (also a superset of `[0, 1] x [0, 1]`).
+    ClipNdc { z_min: f32, z_max: f32 },
+    /// 1 triangle or convex 2-triangle quad covering `[0, 1] x [0, 1]` with finite `z` bounds
+    /// (e.g. `Graphics.Blit` unit quad under `Matrix4x4.Ortho(0, 1, 0, 1, ...)`).
+    UnitQuad01 { z_min: f32, z_max: f32 },
+}
+
 pub struct GpuMesh {
     pub buffers: Arc<GpuMeshBuffers>,
     pub submeshes: Vec<SubMesh>,
@@ -267,11 +285,218 @@ pub struct GpuMesh {
     /// `CommandBuffer.DrawProcedural` / URP `Blitter`, which generate clip positions from
     /// `SV_VertexID`).
     pub all_positions_zero: bool,
+    /// Precomputed fullscreen coverage classification of submesh 0.
+    pub fullscreen_coverage: FullscreenMeshCoverage,
     /// Non-zero tag identifying a monotonic prefix-invariant index pattern (e.g. canonical quads
     /// or single-source particle meshes) currently stored in `index[0..uploaded_index_count]`.
     pub index_pattern_tag: u64,
     /// Number of valid indices uploaded into `index` under `index_pattern_tag`.
     pub uploaded_index_count: u32,
+}
+
+/// Classifies whether `submeshes[0]` of an uploaded mesh is a guaranteed fullscreen primitive.
+pub fn classify_fullscreen_mesh(
+    positions: &[crate::protocol::Vector3],
+    indices: &[u32],
+    submeshes: &[SubMesh],
+    all_positions_zero: bool,
+) -> FullscreenMeshCoverage {
+    let Some(sub) = submeshes.first() else {
+        return FullscreenMeshCoverage::None;
+    };
+    if sub.topology != Topology::Triangles
+        || sub.base_vertex != 0
+        || (sub.count != 3 && sub.count != 6)
+    {
+        return FullscreenMeshCoverage::None;
+    }
+    let start = sub.start as usize;
+    let end = start.saturating_add(sub.count as usize);
+    let Some(idx_slice) = indices.get(start..end) else {
+        return FullscreenMeshCoverage::None;
+    };
+    let mut idx = [0u32; 6];
+    idx[..idx_slice.len()].copy_from_slice(idx_slice);
+    classify_fullscreen_indexed(
+        positions.len(),
+        &idx[..idx_slice.len()],
+        all_positions_zero,
+        |i| {
+            let p = positions[i];
+            [p.x, p.y, p.z]
+        },
+    )
+}
+
+/// Classifies whether a [`owned::PrepackedMesh`] is a guaranteed fullscreen primitive.
+pub fn classify_fullscreen_prepacked(mesh: &owned::PrepackedMesh) -> FullscreenMeshCoverage {
+    if mesh.indices_unchanged || (mesh.index_count != 3 && mesh.index_count != 6) {
+        return FullscreenMeshCoverage::None;
+    }
+    let count = mesh.index_count as usize;
+    let vcount = mesh.sections.vertices as usize;
+    let pos_bytes = vcount.saturating_mul(size_of::<PositionVertex>());
+    if mesh.vertex_bytes.len() < pos_bytes {
+        return FullscreenMeshCoverage::None;
+    }
+    let mut idx = [0u32; 6];
+    if mesh.index_is_u16 {
+        if mesh.indices_u16.len() < count {
+            return FullscreenMeshCoverage::None;
+        }
+        for (dst, &src) in idx.iter_mut().zip(&mesh.indices_u16[..count]) {
+            *dst = u32::from(src);
+        }
+    } else {
+        if mesh.indices.len() < count {
+            return FullscreenMeshCoverage::None;
+        }
+        idx[..count].copy_from_slice(&mesh.indices[..count]);
+    }
+    let positions: &[PositionVertex] = bytemuck::cast_slice(&mesh.vertex_bytes[..pos_bytes]);
+    classify_fullscreen_indexed(vcount, &idx[..count], mesh.all_positions_zero, |i| {
+        positions[i].position
+    })
+}
+
+fn classify_fullscreen_indexed(
+    vertex_count: usize,
+    indices: &[u32],
+    all_positions_zero: bool,
+    mut pos_at: impl FnMut(usize) -> [f32; 3],
+) -> FullscreenMeshCoverage {
+    let count = indices.len();
+    if count != 3 && count != 6 {
+        return FullscreenMeshCoverage::None;
+    }
+    for &i in indices {
+        if i as usize >= vertex_count {
+            return FullscreenMeshCoverage::None;
+        }
+    }
+    if all_positions_zero {
+        if vertex_count == 3
+            && count == 3
+            && indices[0] != indices[1]
+            && indices[1] != indices[2]
+            && indices[0] != indices[2]
+        {
+            return FullscreenMeshCoverage::ProceduralTriangle3;
+        }
+        return FullscreenMeshCoverage::None;
+    }
+
+    let mut pts = [[0.0f32; 2]; 6];
+    let mut z_min = f32::INFINITY;
+    let mut z_max = f32::NEG_INFINITY;
+    for (slot, &i) in indices.iter().enumerate() {
+        let p = pos_at(i as usize);
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return FullscreenMeshCoverage::None;
+        }
+        z_min = z_min.min(p[2]);
+        z_max = z_max.max(p[2]);
+        pts[slot] = [p[0], p[1]];
+    }
+    let slice = &pts[..count];
+    if z_min >= -1.0 && z_max <= 1.0 && covers_box_2d(slice, -1.0, 1.0) {
+        FullscreenMeshCoverage::ClipNdc { z_min, z_max }
+    } else if covers_box_2d(slice, 0.0, 1.0) {
+        FullscreenMeshCoverage::UnitQuad01 { z_min, z_max }
+    } else {
+        FullscreenMeshCoverage::None
+    }
+}
+
+#[inline]
+fn cross_2d(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+#[inline]
+fn near_2d(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0] - b[0]).abs() <= 1e-5 && (a[1] - b[1]).abs() <= 1e-5
+}
+
+fn convex_poly_covers_box(poly: &[[f32; 2]], min_xy: f32, max_xy: f32) -> bool {
+    let n = poly.len();
+    debug_assert!(n == 3 || n == 4);
+    let mut sign = 0.0f32;
+    for i in 0..n {
+        let c = cross_2d(poly[i], poly[(i + 1) % n], poly[(i + 2) % n]);
+        if !c.is_finite() || c.abs() <= 1e-6 {
+            return false;
+        }
+        let s = c.signum();
+        if sign == 0.0 {
+            sign = s;
+        } else if s != sign {
+            return false;
+        }
+    }
+    let corners = [
+        [min_xy, min_xy],
+        [max_xy, min_xy],
+        [max_xy, max_xy],
+        [min_xy, max_xy],
+    ];
+    for corner in corners {
+        for i in 0..n {
+            if cross_2d(poly[i], poly[(i + 1) % n], corner) * sign < -1e-5 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn covers_box_2d(pts: &[[f32; 2]], min_xy: f32, max_xy: f32) -> bool {
+    if pts.len() == 3 {
+        return convex_poly_covers_box(pts, min_xy, max_xy);
+    }
+    if pts.len() != 6 {
+        return false;
+    }
+    let t0 = &pts[0..3];
+    let t1 = &pts[3..6];
+    if convex_poly_covers_box(t0, min_xy, max_xy) || convex_poly_covers_box(t1, min_xy, max_xy) {
+        return true;
+    }
+    // Check whether the two triangles share a full diagonal edge and form a convex quad covering
+    // `[min_xy, max_xy]^2` with no gap along the diagonal.
+    for i0 in 0..3 {
+        for i1 in (i0 + 1)..3 {
+            let u = t0[i0];
+            let v = t0[i1];
+            let w0 = t0[3 - i0 - i1];
+            for j0 in 0..3 {
+                if !near_2d(u, t1[j0]) {
+                    continue;
+                }
+                for j1 in 0..3 {
+                    if j1 == j0 || !near_2d(v, t1[j1]) {
+                        continue;
+                    }
+                    let w1 = t1[3 - j0 - j1];
+                    let o0 = cross_2d(u, v, w0);
+                    let o1 = cross_2d(u, v, w1);
+                    if !o0.is_finite()
+                        || !o1.is_finite()
+                        || o0.abs() <= 1e-6
+                        || o1.abs() <= 1e-6
+                        || o0 * o1 >= 0.0
+                    {
+                        continue;
+                    }
+                    let quad = [u, w0, v, w1];
+                    if convex_poly_covers_box(&quad, min_xy, max_xy) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 impl Deref for GpuMesh {

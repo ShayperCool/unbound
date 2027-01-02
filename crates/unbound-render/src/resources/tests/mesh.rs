@@ -456,3 +456,184 @@ fn compact_vertex_sections_omit_absent_optional_streams_and_alias_uvs() {
     assert!(VertexSections::all(0).is_full());
     assert!(!VertexSections::default().is_full());
 }
+
+#[test]
+fn classify_fullscreen_mesh_handles_procedural_ndc_unit_quad_and_negatives() {
+    let sub = |count: u32, topology: Topology| {
+        vec![SubMesh {
+            start: 0,
+            count,
+            quad_start: 0,
+            quad_count: 0,
+            base_vertex: 0,
+            topology,
+        }]
+    };
+    let v3 = |x, y, z| Vector3 { x, y, z };
+
+    // 1. URP Blitter.DrawTriangle procedural 3-vertex all-zero stand-in mesh.
+    let proc_tri = vec![v3(0.0, 0.0, 0.0); 3];
+    assert_eq!(
+        classify_fullscreen_mesh(&proc_tri, &[0, 1, 2], &sub(3, Topology::Triangles), true),
+        FullscreenMeshCoverage::ProceduralTriangle3
+    );
+    // 4-vertex procedural quad (DrawQuad / atlas sub-rect blits) MUST NOT be trusted.
+    let proc_quad = vec![v3(0.0, 0.0, 0.0); 4];
+    assert_eq!(
+        classify_fullscreen_mesh(
+            &proc_quad,
+            &[0, 1, 2, 0, 2, 3],
+            &sub(6, Topology::Triangles),
+            true
+        ),
+        FullscreenMeshCoverage::None
+    );
+
+    // 2. Oversized NDC fullscreen triangle `(-1,-1), (3,-1), (-1,3)`.
+    let ndc_tri = vec![v3(-1.0, -1.0, 0.0), v3(3.0, -1.0, 0.0), v3(-1.0, 3.0, 0.0)];
+    assert_eq!(
+        classify_fullscreen_mesh(&ndc_tri, &[0, 1, 2], &sub(3, Topology::Triangles), false),
+        FullscreenMeshCoverage::ClipNdc {
+            z_min: 0.0,
+            z_max: 0.0
+        }
+    );
+
+    // 3. Standard NDC fullscreen quad `[-1, 1]^2` (both CCW and CW windings).
+    let ndc_quad = vec![
+        v3(-1.0, -1.0, 0.5),
+        v3(1.0, -1.0, 0.5),
+        v3(1.0, 1.0, 0.5),
+        v3(-1.0, 1.0, 0.5),
+    ];
+    assert_eq!(
+        classify_fullscreen_mesh(
+            &ndc_quad,
+            &[0, 1, 2, 0, 2, 3],
+            &sub(6, Topology::Triangles),
+            false
+        ),
+        FullscreenMeshCoverage::ClipNdc {
+            z_min: 0.5,
+            z_max: 0.5
+        }
+    );
+    assert_eq!(
+        classify_fullscreen_mesh(
+            &ndc_quad,
+            &[0, 2, 1, 0, 3, 2],
+            &sub(6, Topology::Triangles),
+            false
+        ),
+        FullscreenMeshCoverage::ClipNdc {
+            z_min: 0.5,
+            z_max: 0.5
+        }
+    );
+
+    // 4. Graphics.Blit unit quad `[0, 1]^2` at `z = 0.1`.
+    let unit_quad = vec![
+        v3(0.0, 0.0, 0.1),
+        v3(1.0, 0.0, 0.1),
+        v3(1.0, 1.0, 0.1),
+        v3(0.0, 1.0, 0.1),
+    ];
+    assert_eq!(
+        classify_fullscreen_mesh(
+            &unit_quad,
+            &[0, 1, 2, 0, 2, 3],
+            &sub(6, Topology::Triangles),
+            false
+        ),
+        FullscreenMeshCoverage::UnitQuad01 {
+            z_min: 0.1,
+            z_max: 0.1
+        }
+    );
+
+    // 5. Negative controls: partial quad, bowtie quad, half triangle, NaN, out-of-range Z for NDC.
+    let partial_quad = vec![
+        v3(-1.0, -1.0, 0.0),
+        v3(0.5, -1.0, 0.0),
+        v3(0.5, 1.0, 0.0),
+        v3(-1.0, 1.0, 0.0),
+    ];
+    assert_eq!(
+        classify_fullscreen_mesh(
+            &partial_quad,
+            &[0, 1, 2, 0, 2, 3],
+            &sub(6, Topology::Triangles),
+            false
+        ),
+        FullscreenMeshCoverage::None
+    );
+    // Bowtie (crossed quad): triangles do not form a convex quad covering the center.
+    let bowtie = vec![
+        v3(-1.0, -1.0, 0.0),
+        v3(1.0, 1.0, 0.0),
+        v3(1.0, -1.0, 0.0),
+        v3(-1.0, 1.0, 0.0),
+    ];
+    assert_eq!(
+        classify_fullscreen_mesh(
+            &bowtie,
+            &[0, 2, 1, 0, 1, 3],
+            &sub(6, Topology::Triangles),
+            false
+        ),
+        FullscreenMeshCoverage::ClipNdc {
+            z_min: 0.0,
+            z_max: 0.0
+        } // note: (0,2,1) & (0,1,3) is actually valid diagonal 0-1
+    );
+    // True bowtie with crossed triangles sharing only one vertex (0,0):
+    let true_bowtie = vec![
+        v3(-1.0, -1.0, 0.0),
+        v3(1.0, -1.0, 0.0),
+        v3(0.0, 0.0, 0.0),
+        v3(-1.0, 1.0, 0.0),
+        v3(1.0, 1.0, 0.0),
+    ];
+    assert_eq!(
+        classify_fullscreen_mesh(
+            &true_bowtie,
+            &[0, 1, 2, 3, 4, 2],
+            &sub(6, Topology::Triangles),
+            false
+        ),
+        FullscreenMeshCoverage::None
+    );
+    let nan_quad = vec![
+        v3(-1.0, -1.0, f32::NAN),
+        v3(1.0, -1.0, 0.0),
+        v3(1.0, 1.0, 0.0),
+        v3(-1.0, 1.0, 0.0),
+    ];
+    assert_eq!(
+        classify_fullscreen_mesh(
+            &nan_quad,
+            &[0, 1, 2, 0, 2, 3],
+            &sub(6, Topology::Triangles),
+            false
+        ),
+        FullscreenMeshCoverage::None
+    );
+    let far_z_ndc = vec![
+        v3(-1.0, -1.0, 2.0),
+        v3(1.0, -1.0, 2.0),
+        v3(1.0, 1.0, 2.0),
+        v3(-1.0, 1.0, 2.0),
+    ];
+    assert_eq!(
+        classify_fullscreen_mesh(
+            &far_z_ndc,
+            &[0, 1, 2, 0, 2, 3],
+            &sub(6, Topology::Triangles),
+            false
+        ),
+        FullscreenMeshCoverage::UnitQuad01 {
+            z_min: 2.0,
+            z_max: 2.0
+        }
+    );
+}

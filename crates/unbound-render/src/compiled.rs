@@ -59,6 +59,7 @@ pub(crate) struct FragmentWgslMeta {
     pub(crate) output_kinds: [Option<OutputKind>; 8],
     pub(crate) outputs: u8,
     pub(crate) can_omit_for_depth_only: bool,
+    pub(crate) has_discard: bool,
 }
 
 pub(crate) struct ProgramGpu {
@@ -99,7 +100,7 @@ pub(crate) struct ProgramGpu {
     pub(crate) last_pipelines: [Option<(PipelineKey, wgpu::RenderPipeline)>; 2],
     /// Whether the vertex program reads vertex inputs: one that reads none (built from its
     /// vertex and instance ids) draws without vertex buffers.
-    vertex_inputs: bool,
+    pub(crate) vertex_inputs: bool,
     /// 8-bit `VERTEX_STREAM_*` mask of split vertex streams actually read by the vertex shader.
     pub(crate) vertex_stream_mask: u8,
     /// Whether the program declares `unity_SpriteColor` (a renderer's own color reaches it there,
@@ -1132,6 +1133,10 @@ impl CompiledPrograms {
 
     pub fn program(&self, id: u32) -> &Arc<Compiled> {
         &self.programs[id as usize].program
+    }
+
+    pub(crate) fn program_gpu(&self, id: u32) -> &ProgramGpu {
+        &self.programs[id as usize]
     }
 
     pub fn texture_names(&self, id: u32) -> &[PropName] {

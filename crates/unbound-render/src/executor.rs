@@ -641,6 +641,7 @@ struct KnownProps {
     main_tex: PropName,
     renderer_color: PropName,
     dots_instance_data: PropName,
+    blit_scale_bias_rt: PropName,
     random_write_targets: [PropName; 8],
 }
 
@@ -650,6 +651,7 @@ impl KnownProps {
             main_tex: main_tex_prop(),
             renderer_color: PropName::intern(RENDERER_COLOR),
             dots_instance_data: PropName::intern(DOTS_INSTANCE_DATA),
+            blit_scale_bias_rt: PropName::intern("_BlitScaleBiasRt"),
             random_write_targets: RANDOM_WRITE_TARGET_NAMES.map(PropName::intern),
         }
     }

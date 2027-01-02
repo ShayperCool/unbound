@@ -41,6 +41,7 @@ impl FragmentWgslMeta {
             },
             can_omit_for_depth_only: program.native_stages.is_none()
                 && crate::pipelines::can_omit_fragment_for_depth_only(wgsl),
+            has_discard: program.native_stages.is_some() || wgsl_has_discard(wgsl),
         }
     }
 
@@ -50,8 +51,36 @@ impl FragmentWgslMeta {
             output_kinds: crate::pipelines::fragment_output_kinds(wgsl),
             outputs: crate::pipelines::fragment_outputs(wgsl),
             can_omit_for_depth_only: crate::pipelines::can_omit_fragment_for_depth_only(wgsl),
+            has_discard: wgsl_has_discard(wgsl),
         }
     }
+}
+
+/// Returns true when compiled WGSL contains a `discard` statement token (word-bounded so
+/// identifiers like `discard_alpha` do not falsely trigger).
+fn wgsl_has_discard(wgsl: &str) -> bool {
+    let bytes = wgsl.as_bytes();
+    let needle = b"discard";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let next_ok =
+                i + needle.len() == bytes.len() || !is_ident_byte(bytes[i + needle.len()]);
+            if prev_ok && next_ok {
+                return true;
+            }
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Computes a 192-bit content fingerprint of a resolved [`Compiled`] shader program before

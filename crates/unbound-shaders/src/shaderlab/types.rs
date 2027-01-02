@@ -179,6 +179,45 @@ impl States {
         }
     }
 
+    /// True when none of the ShaderLab render states that control opaque fullscreen coverage
+    /// (`Blend`, `BlendOp`, `ZTest`, `Cull`, `ColorMask`, target-0 `Blend`/`ColorMask`,
+    /// `Stencil`, `AlphaToMask`) reference a material property (`[_Prop]`), so in-place
+    /// uniform/texture material updates cannot change whether a pass overwrites every pixel.
+    pub fn overwrite_state_is_static(&self) -> bool {
+        fn has_prop(v: &Option<Value>) -> bool {
+            matches!(v, Some(Value::Prop(_)))
+        }
+        fn vec_has_prop(vs: &Option<Vec<Value>>) -> bool {
+            vs.as_ref()
+                .is_some_and(|list| list.iter().any(|v| matches!(v, Value::Prop(_))))
+        }
+        if vec_has_prop(&self.blend)
+            || vec_has_prop(&self.blend_op)
+            || has_prop(&self.ztest)
+            || has_prop(&self.cull)
+            || has_prop(&self.color_mask)
+            || has_prop(&self.target_color_masks[0])
+            || vec_has_prop(&self.target_blends[0])
+            || has_prop(&self.alpha_to_mask)
+        {
+            return false;
+        }
+        if let Some(st) = &self.stencil
+            && (has_prop(&st.reference)
+                || has_prop(&st.comp)
+                || has_prop(&st.pass)
+                || has_prop(&st.fail)
+                || has_prop(&st.zfail)
+                || has_prop(&st.read_mask)
+                || has_prop(&st.write_mask)
+                || st.front.iter().any(has_prop)
+                || st.back.iter().any(has_prop))
+        {
+            return false;
+        }
+        true
+    }
+
     /// The fixed-function program these states describe.
     pub fn fixed_function(&self) -> FixedFunction {
         let f = &self.fixed;

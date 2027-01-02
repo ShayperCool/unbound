@@ -36,6 +36,156 @@ impl ScreenTarget {
     }
 }
 
+/// Fixed-capacity stack set of `u64` handles for zero-allocation tracking inside
+/// [`UnityRenderer::plan_direct_swapchain`]. Once more than 32 distinct handles are inserted,
+/// `overflow` latches true and [`Self::contains`] conservatively returns `true`.
+struct SmallHandleSet {
+    handles: [u64; 32],
+    len: usize,
+    overflow: bool,
+}
+
+impl Default for SmallHandleSet {
+    fn default() -> Self {
+        Self {
+            handles: [0; 32],
+            len: 0,
+            overflow: false,
+        }
+    }
+}
+
+impl SmallHandleSet {
+    #[inline]
+    fn insert(&mut self, handle: u64) {
+        if self.overflow || self.handles[..self.len].contains(&handle) {
+            return;
+        }
+        if self.len < self.handles.len() {
+            self.handles[self.len] = handle;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, handle: u64) -> bool {
+        self.overflow || self.handles[..self.len].contains(&handle)
+    }
+}
+
+/// Fixed-capacity stack map tracking per-material `_BlitScaleBiasRt` identity overrides updated
+/// in-batch via `Command::UpdateMaterial` without heap allocation.
+#[derive(Default)]
+struct SmallScaleBiasMap {
+    entries: [(u64, Option<bool>); 16],
+    len: usize,
+    overflow: bool,
+}
+
+impl SmallScaleBiasMap {
+    #[inline]
+    fn set(&mut self, handle: u64, is_identity: Option<bool>) {
+        if self.overflow {
+            return;
+        }
+        for (h, val) in &mut self.entries[..self.len] {
+            if *h == handle {
+                *val = is_identity;
+                return;
+            }
+        }
+        if self.len < self.entries.len() {
+            self.entries[self.len] = (handle, is_identity);
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    /// Returns `Some(true)` if the material's latest in-batch update set `_BlitScaleBiasRt` to
+    /// identity, `Some(false)` if non-identity (or overflowed), or `None` if not explicitly set.
+    #[inline]
+    fn get(&self, handle: u64) -> Option<bool> {
+        if self.overflow {
+            return Some(false);
+        }
+        for &(h, val) in &self.entries[..self.len] {
+            if h == handle {
+                return val;
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+fn is_fullscreen_rect(rect: [f32; 4], w: u32, h: u32) -> bool {
+    rect[0] <= 0.0
+        && rect[1] <= 0.0
+        && rect[0] + rect[2] >= w as f32
+        && rect[1] + rect[3] >= h as f32
+        && clamp_rect(rect, w, h) == [0, 0, w, h]
+}
+
+#[inline]
+fn approx_eq(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4
+}
+
+#[inline]
+fn prop_is_identity_scale_bias(value: &owned::PropertyValue) -> bool {
+    match value {
+        owned::PropertyValue::Vector(v) => {
+            approx_eq(v[0], 1.0)
+                && approx_eq(v[1], 1.0)
+                && approx_eq(v[2], 0.0)
+                && approx_eq(v[3], 0.0)
+        }
+        _ => false,
+    }
+}
+
+/// Returns true when column-major `p` is an orthographic projection mapping `[0, 1] x [0, 1]`
+/// (with either normal or Y-flipped orientation) onto NDC `[-1, 1] x [-1, 1]` and mapping
+/// `[z_min, z_max]` strictly within clip-space depth `[-1 + 1e-4, 1 - 1e-4]` when `zclip` is
+/// enabled (leaving an interior margin so floating-point rounding never clips at the near/far
+/// planes).
+fn is_unit_ortho_projection(p: &[f32; 16], z_min: f32, z_max: f32, zclip: bool) -> bool {
+    // Column-major: col 0 = [0..4], col 1 = [4..8], col 2 = [8..12], col 3 = [12..16].
+    let x_ok = approx_eq(p[0], 2.0) && approx_eq(p[12], -1.0);
+    let y_ok = (approx_eq(p[5], 2.0) && approx_eq(p[13], -1.0))
+        || (approx_eq(p[5], -2.0) && approx_eq(p[13], 1.0));
+    let off_diag_zero = approx_eq(p[1], 0.0)
+        && approx_eq(p[2], 0.0)
+        && approx_eq(p[3], 0.0)
+        && approx_eq(p[4], 0.0)
+        && approx_eq(p[6], 0.0)
+        && approx_eq(p[7], 0.0)
+        && approx_eq(p[8], 0.0)
+        && approx_eq(p[9], 0.0)
+        && approx_eq(p[11], 0.0)
+        && approx_eq(p[15], 1.0);
+    if !x_ok || !y_ok || !off_diag_zero || !p[10].is_finite() || !p[14].is_finite() {
+        return false;
+    }
+    let z0 = p[10] * z_min + p[14];
+    let z1 = p[10] * z_max + p[14];
+    if !z0.is_finite() || !z1.is_finite() {
+        return false;
+    }
+    if zclip {
+        const Z_MARGIN: f32 = 1e-4;
+        z0 >= -1.0 + Z_MARGIN
+            && z0 <= 1.0 - Z_MARGIN
+            && z1 >= -1.0 + Z_MARGIN
+            && z1 <= 1.0 - Z_MARGIN
+    } else {
+        true
+    }
+}
+
 impl UnityRenderer {
     /// Returns the color attachment format used when rendering to the screen in `color_space`
     /// (`0` = Gamma, `1` = Linear).
@@ -46,6 +196,27 @@ impl UnityRenderer {
         } else {
             base
         }
+    }
+
+    /// Returns `(screen_size, color_space)` from the first `Command::BeginFrame` in `batch`, or
+    /// the renderer's current screen dimensions and color space when `batch` has no `BeginFrame`.
+    /// Used by diagnostic fallback logging so boot-frame logs report the actual frame dimensions.
+    pub fn batch_screen_spec_or_current(&self, batch: &CommandBatch) -> ((u32, u32), i32) {
+        for cmd in batch.commands() {
+            if let &Command::BeginFrame {
+                screen_width,
+                screen_height,
+                color_space,
+                ..
+            } = cmd
+            {
+                return (
+                    (screen_width.max(1) as u32, screen_height.max(1) as u32),
+                    color_space.clamp(0, 1),
+                );
+            }
+        }
+        (self.targets.screen_size, self.targets.color_space)
     }
 
     /// Returns the monotonically increasing frame counter (`BeginFrame` count).
@@ -62,36 +233,143 @@ impl UnityRenderer {
         }
     }
 
-    /// Returns `Some(DirectSwapchainPlan)` when `batch` can render directly into an acquired
+    /// Returns `Ok(DirectSwapchainPlan)` when `batch` can render directly into an acquired
     /// swapchain `SurfaceTexture` without changing visual output, orientation, sRGB encoding,
-    /// GrabPass/framebuffer-fetch semantics, or screen copy/readback behavior.
+    /// GrabPass/framebuffer-fetch semantics, or screen copy/readback behavior, or `Err(reason)`
+    /// naming the exact static guard that rejected direct rendering.
+    ///
+    /// Accepts frames whose first color write to target `0` is either a fullscreen
+    /// `Command::Clear(COLOR)` or a guaranteed fullscreen opaque unblended overwrite draw
+    /// (such as URP `FinalBlitPass` or `Graphics.Blit` with `LoadAction.DontCare`).
     ///
     /// Pure read-only O(N) inspection with zero heap allocations.
     pub fn plan_direct_swapchain(
         &self,
         batch: &CommandBatch,
         end_frames: usize,
-    ) -> Option<DirectSwapchainPlan> {
-        if end_frames != 1
-            || !self.gpu.conventions.top_down(true)
-            || self.has_pending_work()
-            || self.targets.in_screen_frame
-            || self.targets.screen_stand_in != 0
-            || self.targets.screen_readback_seen
-            || self.targets.framebuffer_fetch_seen
-            || crate::frame_debugger::is_enabled()
+    ) -> Result<DirectSwapchainPlan, &'static str> {
+        if end_frames != 1 {
+            return Err("multi_or_zero_end_frames");
+        }
+        if !self.gpu.conventions.top_down(true) {
+            return Err("non_top_down");
+        }
+        if !self.batch.deferred_passes.is_empty()
+            || self.batch.deferred_open
+            || self.targets.screen_in_pending_batch
         {
-            return None;
+            return Err("pending_work");
+        }
+        if self.targets.in_screen_frame {
+            return Err("in_screen_frame");
+        }
+        if self.targets.screen_stand_in != 0 {
+            return Err("screen_stand_in");
+        }
+        if self.targets.screen_readback_seen {
+            return Err("screen_readback");
+        }
+        if self.targets.framebuffer_fetch_seen {
+            return Err("fb_fetch");
+        }
+        if crate::frame_debugger::is_enabled() {
+            return Err("frame_debugger");
         }
 
         let mut begin_spec: Option<(u32, u32, i32)> = None;
         let mut saw_end = false;
         let mut current_color: Option<u64> = None;
+        let mut current_depth: Option<u64> = None;
         let mut viewport = [0.0_f32; 4];
-        let mut screen_touched = false;
-        let mut screen_cleared_fullscreen = false;
+        let mut screen_overwritten_fullscreen = false;
         let mut no_srgb_write = self.state.no_srgb_write;
         let mut gamma_fb_srgb = self.state.gamma_framebuffer_srgb;
+        let mut overlay = self.state.overlay;
+        let mut wireframe = self.state.wireframe;
+        let mut point_mode = self.state.point_mode;
+        let mut cam_view = self.state.view;
+        let mut cam_projection = self.state.projection;
+        let mut state_override = self.state.state_override;
+        // Mirror `execute.rs`: `BeginFrame` clears `instanced_batch`/`draw_index_range(s)`, while
+        // `draw_setup`/`mesh_instance`/`dots`/`draw_indices`/`draw_shape` persist until consumed
+        // by a `Command::Draw`.
+        let mut persistent_draw_modifier = self.state.draw_setup.is_some()
+            || self.state.mesh_instance.is_some()
+            || self.state.dots.is_some()
+            || self.state.draw_indices.is_some()
+            || self.state.draw_shape.is_some();
+        let mut frame_draw_modifier = self.state.instanced_batch.is_some()
+            || self.state.draw_index_range.is_some()
+            || !self.state.draw_index_ranges.is_empty();
+        let mut global_keywords_changed = false;
+        let mut uav_changed = false;
+        let blit_scale_bias_rt_prop = self.shader_state.known_props.blit_scale_bias_rt;
+        let mut global_blit_scale_bias_rt_ok = self
+            .shader_state
+            .globals
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == blit_scale_bias_rt_prop)
+            .is_none_or(|(_, v)| prop_is_identity_scale_bias(v));
+        let mut same_shader_updated_mats = SmallHandleSet::default();
+        let mut keyword_changed_mats = SmallHandleSet::default();
+        let mut mat_scale_bias_overrides = SmallScaleBiasMap::default();
+        let mut rebuilt_mats = SmallHandleSet::default();
+        let mut mesh_buffer_touched = SmallHandleSet::default();
+
+        // Account for deferred GLES uploads queued ahead of `execute()` so `plan_direct_swapchain`
+        // never approves a draw against stale mesh/material metadata before `execute()` drains them.
+        for upload in &self.batch.pending_gles_uploads {
+            match upload {
+                Upload::UploadMesh(handle, _)
+                | Upload::UploadMeshPrepacked(handle, _)
+                | Upload::UploadMeshDeformed { handle, .. }
+                | Upload::UploadMeshDeformedNative { handle, .. }
+                | Upload::ReleaseMesh(handle) => {
+                    mesh_buffer_touched.insert(*handle);
+                }
+                Upload::UploadMeshPrepackedBatch(meshes) => {
+                    for (handle, _) in meshes {
+                        mesh_buffer_touched.insert(*handle);
+                    }
+                }
+                Upload::UpdateMaterial(handle, mat) => {
+                    if let Some(m) = self.resources.materials.get(handle)
+                        && !m.has_grab_pass
+                        && m.resolved.material.shader == mat.shader
+                    {
+                        same_shader_updated_mats.insert(*handle);
+                        let keywords_same = mat.keywords.len()
+                            == m.resolved.material.keywords.len()
+                            && mat
+                                .keywords
+                                .iter()
+                                .zip(m.resolved.material.keywords.iter())
+                                .all(|(a, b)| a.as_str() == b.as_str());
+                        if !keywords_same {
+                            keyword_changed_mats.insert(*handle);
+                        }
+                        let updated_scale_bias = mat
+                            .properties
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| *k == blit_scale_bias_rt_prop)
+                            .map(|(_, v)| prop_is_identity_scale_bias(v));
+                        mat_scale_bias_overrides.set(*handle, updated_scale_bias);
+                    } else {
+                        rebuilt_mats.insert(*handle);
+                    }
+                }
+                Upload::ReleaseMaterial(handle) => {
+                    rebuilt_mats.insert(*handle);
+                }
+                Upload::UploadTexture(..)
+                | Upload::TextureMipBias(..)
+                | Upload::TextureSampler(..)
+                | Upload::TextureMipLimit(..)
+                | Upload::ReleaseTexture(..) => {}
+            }
+        }
 
         for cmd in batch.commands() {
             match cmd {
@@ -101,30 +379,37 @@ impl UnityRenderer {
                     color_space,
                     fixed_game_view,
                 } => {
-                    if begin_spec.is_some() || saw_end || fixed_game_view {
-                        return None;
+                    if begin_spec.is_some() || saw_end {
+                        return Err("duplicate_begin_frame");
+                    }
+                    if fixed_game_view {
+                        return Err("fixed_game_view");
                     }
                     let w = screen_width.max(1) as u32;
                     let h = screen_height.max(1) as u32;
                     begin_spec = Some((w, h, color_space.clamp(0, 1)));
                     current_color = None;
+                    current_depth = None;
                     viewport = [0.0, 0.0, w as f32, h as f32];
+                    state_override = None;
+                    frame_draw_modifier = false;
                 }
                 Command::EndFrame => {
                     if begin_spec.is_none() || saw_end {
-                        return None;
+                        return Err("unmatched_end_frame");
                     }
                     saw_end = true;
                 }
                 &Command::ViewportTag(is_scene_view) => {
                     if is_scene_view {
-                        return None;
+                        return Err("scene_view");
                     }
                 }
-                Command::Plugin(_) | Command::RenderPipeline(_) => return None,
+                Command::Plugin(_) => return Err("plugin"),
+                Command::RenderPipeline(_) => return Err("render_pipeline"),
                 &Command::ScreenStandIn(handle) => {
                     if handle != 0 {
-                        return None;
+                        return Err("screen_stand_in");
                     }
                 }
                 &Command::ColorSpace(space) => {
@@ -132,10 +417,20 @@ impl UnityRenderer {
                     if let Some((_, _, frame_space)) = begin_spec
                         && space != frame_space
                     {
-                        return None;
+                        return Err("color_space_mismatch");
                     }
                 }
-                &Command::Camera { flags, .. } => {
+                &Command::Camera {
+                    view,
+                    projection,
+                    flags,
+                    ..
+                } => {
+                    cam_view = view;
+                    cam_projection = projection;
+                    overlay = flags & commands::camera::OVERLAY != 0;
+                    wireframe = flags & commands::camera::WIREFRAME != 0;
+                    point_mode = flags & commands::camera::POINT_MODE != 0;
                     no_srgb_write = flags & commands::camera::NO_SRGB_WRITE != 0;
                     gamma_fb_srgb = flags & commands::camera::GAMMA_FRAMEBUFFER_SRGB != 0;
                 }
@@ -154,7 +449,7 @@ impl UnityRenderer {
                     destination,
                 } => {
                     if source == 0 || destination == 0 {
-                        return None;
+                        return Err("copy_or_resolve_screen");
                     }
                 }
                 &Command::ResolveTexture {
@@ -162,7 +457,7 @@ impl UnityRenderer {
                     destination,
                 } => {
                     if texture == 0 || destination == 0 {
-                        return None;
+                        return Err("copy_or_resolve_screen");
                     }
                 }
                 &Command::ResolveFramebuffer {
@@ -172,13 +467,13 @@ impl UnityRenderer {
                     ..
                 } => {
                     if source == 0 || destination == 0 || screen_rect.is_some() {
-                        return None;
+                        return Err("copy_or_resolve_screen");
                     }
                 }
                 &Command::DesaturateTarget { target, .. }
                 | &Command::SelectionOutline { target, .. } => {
                     if target == 0 {
-                        return None;
+                        return Err("editor_post_screen");
                     }
                 }
                 &Command::SetTarget {
@@ -190,101 +485,190 @@ impl UnityRenderer {
                 } => {
                     let extra_targets = batch.targets(extra);
                     if extra_targets.contains(&0) {
-                        return None;
+                        return Err("mrt_extra_screen");
                     }
                     if color == 0 {
-                        let (w, h, _) = begin_spec?;
-                        if saw_end
-                            || no_srgb_write
-                            || gamma_fb_srgb
-                            || !extra_targets.is_empty()
-                            || mip != 0
-                            || slice != 0
-                            || (depth != 0 && depth != commands::NO_TEXTURE)
-                        {
-                            return None;
+                        let Some((w, h, _)) = begin_spec else {
+                            return Err("screen_before_begin_frame");
+                        };
+                        if saw_end {
+                            return Err("screen_after_end_frame");
+                        }
+                        if no_srgb_write {
+                            return Err("no_srgb_write");
+                        }
+                        if gamma_fb_srgb {
+                            return Err("gamma_fb_srgb");
+                        }
+                        if !extra_targets.is_empty() {
+                            return Err("mrt_extra_screen");
+                        }
+                        if mip != 0 || slice != 0 {
+                            return Err("screen_mip_or_slice");
+                        }
+                        if depth != 0 && depth != commands::NO_TEXTURE {
+                            return Err("external_depth_on_screen");
                         }
                         viewport = [0.0, 0.0, w as f32, h as f32];
                     }
                     current_color = Some(color);
+                    current_depth = Some(depth);
                 }
                 &Command::Viewport(v) => {
                     viewport = v;
                 }
+                &Command::StateOverride(o) => {
+                    state_override = o;
+                }
+                Command::MeshBuffers(mb) => {
+                    mesh_buffer_touched.insert(mb.mesh);
+                }
+                Command::MeshInstance { .. }
+                | Command::DotsDraw(_)
+                | Command::DrawSetup { .. }
+                | Command::DrawIndices { .. }
+                | Command::DrawShape { .. } => {
+                    persistent_draw_modifier = true;
+                }
+                Command::InstancedBatch(_)
+                | Command::DrawIndexRange { .. }
+                | Command::DrawIndexRanges { .. } => {
+                    frame_draw_modifier = true;
+                }
+                Command::Global(name, value) => {
+                    if *name == blit_scale_bias_rt_prop {
+                        global_blit_scale_bias_rt_ok = prop_is_identity_scale_bias(value);
+                    }
+                    if self
+                        .shader_state
+                        .known_props
+                        .random_write_targets
+                        .contains(name)
+                    {
+                        uav_changed = true;
+                    }
+                }
+                Command::Keyword(_, _) => {
+                    global_keywords_changed = true;
+                }
                 &Command::Clear { flags, .. } => {
                     if current_color == Some(0) {
-                        let (w, h, _) = begin_spec?;
+                        let Some((w, h, _)) = begin_spec else {
+                            return Err("screen_before_begin_frame");
+                        };
                         if saw_end {
-                            return None;
+                            return Err("screen_after_end_frame");
                         }
-                        if !screen_touched {
-                            let clears_color = flags & commands::clear::COLOR != 0;
-                            let full = viewport[0] <= 0.0
-                                && viewport[1] <= 0.0
-                                && viewport[0] + viewport[2] >= w as f32
-                                && viewport[1] + viewport[3] >= h as f32;
-                            if !clears_color || !full {
-                                return None;
+                        if !screen_overwritten_fullscreen && flags & commands::clear::COLOR != 0 {
+                            if !is_fullscreen_rect(viewport, w, h) {
+                                return Err("partial_clear");
                             }
-                            screen_cleared_fullscreen = true;
-                            screen_touched = true;
+                            screen_overwritten_fullscreen = true;
                         }
                     }
                 }
                 Command::Draw(draw) => {
+                    let had_draw_modifier = std::mem::take(&mut persistent_draw_modifier)
+                        | std::mem::take(&mut frame_draw_modifier);
                     if current_color == Some(0) {
-                        if saw_end || !screen_cleared_fullscreen || no_srgb_write || gamma_fb_srgb {
-                            return None;
+                        let Some((w, h, color_space)) = begin_spec else {
+                            return Err("screen_before_begin_frame");
+                        };
+                        if saw_end {
+                            return Err("screen_after_end_frame");
+                        }
+                        if no_srgb_write {
+                            return Err("no_srgb_write");
+                        }
+                        if gamma_fb_srgb {
+                            return Err("gamma_fb_srgb");
+                        }
+                        if rebuilt_mats.contains(draw.material) {
+                            return Err("material_update");
                         }
                         let Some(mat) = self.resources.materials.get(&draw.material) else {
-                            return None;
+                            return Err("unknown_material");
                         };
-                        if mat.has_grab_pass
-                            || mat
-                                .texture_plans
-                                .keys()
-                                .any(|&id| self.shaders.compiled.program(id).framebuffer_fetch != 0)
+                        if mat.has_grab_pass {
+                            return Err("grab_pass");
+                        }
+                        if mat
+                            .texture_plans
+                            .keys()
+                            .any(|&id| self.shaders.compiled.program(id).framebuffer_fetch != 0)
                         {
-                            return None;
+                            return Err("fb_fetch");
+                        }
+                        if !screen_overwritten_fullscreen {
+                            let ok = !had_draw_modifier
+                                && !wireframe
+                                && !point_mode
+                                && !mesh_buffer_touched.contains(draw.mesh)
+                                && self.draw_is_fullscreen_opaque_overwrite(
+                                    batch,
+                                    draw,
+                                    mat,
+                                    (w, h),
+                                    color_space,
+                                    viewport,
+                                    current_depth,
+                                    &cam_view,
+                                    &cam_projection,
+                                    overlay,
+                                    state_override.as_ref(),
+                                    same_shader_updated_mats.contains(draw.material),
+                                    keyword_changed_mats.contains(draw.material),
+                                    global_keywords_changed,
+                                    uav_changed,
+                                    global_blit_scale_bias_rt_ok,
+                                    mat_scale_bias_overrides.get(draw.material),
+                                );
+                            if !ok {
+                                return Err("no_fullscreen_overwrite");
+                            }
+                            screen_overwritten_fullscreen = true;
                         }
                     }
                 }
                 Command::UpdateMaterial(update) => {
-                    // Uniform-only / same-shader updates keep `has_grab_pass` invariant; only
-                    // unknown materials or shader switches conservatively fall back for this frame.
-                    let same_clean_shader = self
-                        .resources
-                        .materials
-                        .get(&update.handle)
-                        .is_some_and(|m| {
-                            !m.has_grab_pass && m.resolved.shader == update.shader.as_str()
-                        });
-                    if !same_clean_shader {
-                        return None;
+                    // Uniform/texture/same-shader updates preserve `has_grab_pass` and ShaderLab
+                    // passes; track newly created or shader-switched materials so they only
+                    // reject direct-to-swapchain if drawn onto screen target `0`.
+                    if let Some(m) = self.resources.materials.get(&update.handle)
+                        && !m.has_grab_pass
+                        && m.resolved.material.shader == update.shader.as_str()
+                    {
+                        same_shader_updated_mats.insert(update.handle);
+                        let new_kw = batch.names(update.keywords);
+                        let keywords_same = new_kw.len() == m.resolved.material.keywords.len()
+                            && new_kw
+                                .iter()
+                                .zip(m.resolved.material.keywords.iter())
+                                .all(|(a, b)| a.as_str() == b.as_str());
+                        if !keywords_same {
+                            keyword_changed_mats.insert(update.handle);
+                        }
+                        let updated_scale_bias = batch
+                            .properties(update.properties)
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| *k == blit_scale_bias_rt_prop)
+                            .map(|(_, v)| prop_is_identity_scale_bias(v));
+                        mat_scale_bias_overrides.set(update.handle, updated_scale_bias);
+                    } else {
+                        rebuilt_mats.insert(update.handle);
                     }
                 }
                 Command::GenerateMips { .. }
-                | Command::MeshInstance { .. }
                 | Command::InstanceMultiplier(_)
-                | Command::DotsDraw(_)
-                | Command::DrawSetup { .. }
-                | Command::DrawIndices { .. }
-                | Command::InstancedBatch(_)
-                | Command::DrawIndexRange { .. }
-                | Command::DrawIndexRanges { .. }
                 | Command::SrpBatching(_)
-                | Command::DrawShape { .. }
-                | Command::Global(_, _)
-                | Command::Keyword(_, _)
                 | Command::PassTags(_)
                 | Command::DepthBias { .. }
-                | Command::StateOverride(_)
                 | Command::Anisotropy { .. }
                 | Command::MipmapLimit(_)
                 | Command::SetShadowSamplingMode { .. }
                 | Command::DefaultRenderingLayer(_)
                 | Command::SignalFence(_)
-                | Command::MeshBuffers(_)
                 | Command::CreateBuffer { .. }
                 | Command::BufferData { .. }
                 | Command::ReleaseBuffer(_)
@@ -296,15 +680,289 @@ impl UnityRenderer {
             }
         }
 
-        let (w, h, color_space) = begin_spec?;
-        if !saw_end || !screen_touched || !screen_cleared_fullscreen {
-            return None;
+        let Some((w, h, color_space)) = begin_spec else {
+            return Err("no_begin_frame");
+        };
+        if !saw_end {
+            return Err("no_end_frame");
         }
-        Some(DirectSwapchainPlan {
+        if !screen_overwritten_fullscreen {
+            return Err("no_fullscreen_overwrite");
+        }
+        Ok(DirectSwapchainPlan {
             size: (w, h),
             color_space,
             expected_format: self.expected_screen_view_format(color_space),
         })
+    }
+
+    /// Returns `true` iff `draw` is guaranteed to overwrite every RGBA pixel of `[0, 0, w, h]`
+    /// on screen target `0` with opaque, unblended, unclipped, non-discarding output (e.g. URP
+    /// `FinalBlitPass` or `Graphics.Blit` with `LoadAction.DontCare`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_is_fullscreen_opaque_overwrite(
+        &self,
+        batch: &CommandBatch,
+        draw: &commands::Draw,
+        mat: &GpuMaterial,
+        (w, h): (u32, u32),
+        color_space: i32,
+        viewport: [f32; 4],
+        current_depth: Option<u64>,
+        cam_view: &[f32; 16],
+        cam_projection: &[f32; 16],
+        overlay: bool,
+        state_override: Option<&commands::StateOverride>,
+        material_updated_same_shader: bool,
+        keywords_changed_in_batch: bool,
+        global_keywords_changed: bool,
+        uav_changed: bool,
+        global_blit_scale_bias_rt_ok: bool,
+        in_batch_mat_scale_bias_ok: Option<bool>,
+    ) -> bool {
+        if draw.submesh != 0 || draw.model != IDENTITY {
+            return false;
+        }
+        if !is_fullscreen_rect(viewport, w, h) {
+            return false;
+        }
+        if let Some(clip) = draw.clip
+            && !is_fullscreen_rect(clip, w, h)
+        {
+            return false;
+        }
+        if self.resources.mesh_buffer_meshes.contains(&draw.mesh) {
+            return false;
+        }
+        let Some(mesh) = self.resources.meshes.get(&draw.mesh) else {
+            return false;
+        };
+        let coverage = mesh.fullscreen_coverage;
+        if coverage == resources::FullscreenMeshCoverage::None {
+            return false;
+        }
+
+        // Resolve the first active pass this draw executes (mirrors `draw.rs` pass selection).
+        // Reject `draw.pass == -1` (built-in forward object draws, which allow async shader skip
+        // on `ProceduralTriangle3`) and `-3` (dynamic `PassTags` renderer lists).
+        let resolved = &mat.resolved;
+        let forward = resolved.passes.len();
+        let (explicit_all, explicit_base) = match &resolved.explicit_all {
+            Some((_, all)) => (all.as_slice(), forward + resolved.all.len()),
+            None => (resolved.all.as_slice(), forward),
+        };
+        let (pass_index, pass): (usize, &crate::materials::ResolvedPass) = match draw.pass {
+            -4 => {
+                let Some((i, Ok(p))) = explicit_all
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.as_ref().is_ok_and(|p| p.grab.is_none()))
+                else {
+                    return false;
+                };
+                (explicit_base + i, p)
+            }
+            -2 => {
+                let Some((i, Ok(p))) = explicit_all.iter().enumerate().find(|(_, p)| p.is_ok())
+                else {
+                    return false;
+                };
+                (explicit_base + i, p)
+            }
+            n if n >= 0 => {
+                let Some(Ok(p)) = explicit_all.get(n as usize) else {
+                    return false;
+                };
+                (explicit_base + n as usize, p)
+            }
+            _ => return false,
+        };
+
+        if pass.grab.is_some() || pass.source_may_discard || pass.source_may_fb_fetch {
+            return false;
+        }
+        if material_updated_same_shader && !pass.overwrite_state_is_static {
+            return false;
+        }
+
+        // Apply any active `Command::StateOverride` using the exact same logic as `plan_draw`.
+        let mut eff_state = pass.state;
+        if let Some(o) = state_override {
+            let _ = draw::apply_override(&mut eff_state, pass.stencil_ref, o);
+        }
+
+        // Verify geometry coverage under the active camera matrices and `ZClip` state.
+        match coverage {
+            resources::FullscreenMeshCoverage::None => return false,
+            resources::FullscreenMeshCoverage::ProceduralTriangle3 => {
+                // Procedural 3-vertex fullscreen triangles (URP `Blitter.DrawTriangle`) generate
+                // clip-space coordinates from `SV_VertexID` and ignore camera view/projection,
+                // EXCEPT URP shaders scale/offset them by `_BlitScaleBiasRt` for sub-rect blits.
+                // Reject if `_BlitScaleBiasRt` (Draw PropertyBlock > Material > Global) is not
+                // `[1, 1, 0, 0]`.
+                let prop = self.shader_state.known_props.blit_scale_bias_rt;
+                let scale_bias_ok = if let Some((_, v)) = batch
+                    .properties(draw.properties)
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| *k == prop)
+                {
+                    prop_is_identity_scale_bias(v)
+                } else if let Some(ok) = in_batch_mat_scale_bias_ok {
+                    ok
+                } else if let Some((_, v)) = mat
+                    .resolved
+                    .material
+                    .properties
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| *k == prop)
+                {
+                    prop_is_identity_scale_bias(v)
+                } else {
+                    global_blit_scale_bias_rt_ok
+                };
+                if !scale_bias_ok {
+                    return false;
+                }
+            }
+            resources::FullscreenMeshCoverage::ClipNdc { z_min, z_max } => {
+                if *cam_view != IDENTITY {
+                    return false;
+                }
+                if *cam_projection == IDENTITY {
+                    // Under IDENTITY projection without `gpu_projection`, clip-Z equals vertex Z
+                    // directly; wgpu clips `z < 0` when `ZClip On`.
+                    if eff_state.zclip && (z_min < 0.0 || z_max > 1.0) {
+                        return false;
+                    }
+                } else if !is_unit_ortho_projection(cam_projection, z_min, z_max, eff_state.zclip) {
+                    // A `[-1, 1]^2` quad under `[0, 1] -> [-1, 1]` ortho maps to `[-3, 1]` /
+                    // `[-1, 3]` (a strict superset of `[-1, 1]^2`), so unit ortho is also safe.
+                    return false;
+                }
+            }
+            resources::FullscreenMeshCoverage::UnitQuad01 { z_min, z_max } => {
+                if *cam_view != IDENTITY
+                    || !is_unit_ortho_projection(cam_projection, z_min, z_max, eff_state.zclip)
+                {
+                    return false;
+                }
+            }
+        }
+
+        let (target_blend, target_color_mask) = match eff_state.targets {
+            Some(targets) => (targets[0].blend, targets[0].color_mask),
+            None => (eff_state.blend, eff_state.color_mask),
+        };
+        let blend_off = match target_blend {
+            None => true,
+            Some([1, 0, 1, 0]) => eff_state.blend_op == [0, 0],
+            _ => false,
+        };
+        // Require unblended opaque write to all 4 RGBA channels (`ColorMask RGBA` = 0x0f),
+        // `Cull Off` (0), and no `AlphaToMask`.
+        if !blend_off
+            || (target_color_mask & 0x0f) != 0x0f
+            || eff_state.alpha_to_mask
+            || eff_state.cull != 0
+        {
+            return false;
+        }
+        // When a depth/stencil attachment is bound on screen target `0`, depth and stencil tests
+        // must unconditionally pass every pixel (`Always` = 8 or `Disabled` = 0).
+        if current_depth != Some(commands::NO_TEXTURE) {
+            let depth_always = if eff_state.gui_ztest {
+                overlay
+            } else {
+                eff_state.ztest == 0 || eff_state.ztest == 8
+            };
+            if !depth_always {
+                return false;
+            }
+            if let Some(st) = eff_state.stencil {
+                let front_always = st.comp == 0 || st.comp == 8;
+                let back_always = st.back[0] == 0 || st.back[0] == 8;
+                if !front_always || !back_always {
+                    return false;
+                }
+            }
+        }
+
+        // Inspect compiled `ProgramGpu` metadata for the EXACT active variant key (covering
+        // `#include`-expanded WGSL `discard`, `SV_Target0` float output presence, native
+        // geometry/tessellation stages, `framebuffer_fetch`, and `SV_VertexID`-only verification
+        // for `ProceduralTriangle3`).
+        let linear = color_space == 1;
+        let fast_key = (
+            pass_index,
+            self.shader_state.keyword_set,
+            pack_variant_flags(linear, InstancingMode::None, false),
+        );
+        let cached_variant = if keywords_changed_in_batch || global_keywords_changed || uav_changed
+        {
+            None
+        } else if self.shader_state.uav_textures == [0; 8] {
+            mat.variants_no_uav.get(&fast_key).copied()
+        } else {
+            let uav_key = self.active_uav_format_key();
+            if uav_key == [None; 8] {
+                mat.variants_no_uav.get(&fast_key).copied()
+            } else {
+                let key = (
+                    pass_index,
+                    self.shader_state.keyword_set,
+                    linear,
+                    InstancingMode::None,
+                    false,
+                    uav_key,
+                );
+                mat.variants.get(&key).copied().or_else(|| {
+                    let v @ (Some(id), false) = mat.variants_no_uav.get(&fast_key).copied()? else {
+                        return None;
+                    };
+                    self.shaders
+                        .compiled
+                        .program(id)
+                        .storage_textures
+                        .is_empty()
+                        .then_some(v)
+                })
+            }
+        };
+
+        if let Some((id_opt, errored)) = cached_variant {
+            if errored {
+                return false;
+            }
+            let Some(id) = id_opt else {
+                return false;
+            };
+            let gpu = self.shaders.compiled.program_gpu(id);
+            if gpu.fragment_meta.has_discard
+                || (gpu.fragment_meta.outputs & 1) == 0
+                || gpu.fragment_meta.output_kinds[0] != Some(crate::pipelines::OutputKind::Float)
+                || gpu.native_stages.is_some()
+                || gpu.program.framebuffer_fetch != 0
+            {
+                return false;
+            }
+            if coverage == resources::FullscreenMeshCoverage::ProceduralTriangle3
+                && gpu.vertex_inputs
+            {
+                return false;
+            }
+            return true;
+        }
+
+        // On frame 1 (`frame_number == 0`), both offscreen and direct-to-swapchain clear the
+        // screen to transparent black (`previous_screen()` is `None`), so an uncompiled blit pass
+        // that passed all static source/state/geometry checks is safe on frame 1 and gets its
+        // compiled `ProgramGpu` verified from frame 2 onward. On subsequent frames (or whenever
+        // keywords/color space switch to an uncompiled variant), require a verified compiled
+        // variant so a shader with `#include`-hidden `discard` or unexpected vertex inputs falls
+        // back for 1 frame instead of overwriting prior pixels.
+        self.frame.frame_number == 0
     }
 
     /// Ensures the shared screen depth/stencil buffer matches `(width, height)`.
@@ -1045,8 +1703,13 @@ impl UnityRenderer {
             if !self.targets.screen_touched {
                 if self.targets.direct_swapchain.is_some() {
                     // Direct-to-swapchain frames are guaranteed by `plan_direct_swapchain` to
-                    // start with a full-screen color clear, so no previous-frame seed is needed.
+                    // start with either a fullscreen color clear or a fullscreen opaque overwrite
+                    // (e.g. URP `FinalBlitPass`), so no previous-frame seed is needed. Start with
+                    // `LoadOp::Clear(TRANSPARENT)` so tile-based GPUs avoid loading stale swapchain
+                    // contents from DRAM and border pixels can never leak stale garbage; an
+                    // explicit fullscreen `Command::Clear(COLOR)` overwrites `pass.color_load`.
                     pass.seed = None;
+                    pass.color_load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
                     // A freshly allocated `screen_depth` (first frame or after resize) starts
                     // zeroed in wgpu, which is the near plane on non-reversed-Z GLES. Clear it
                     // to the far plane once so a COLOR-only clear camera matches offscreen parity.
