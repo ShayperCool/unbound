@@ -884,6 +884,8 @@ pub struct NativeCacheTrimStats {
     pub cleared_bundle_block_cache_bytes: usize,
     pub cleared_udocpack_bytes: usize,
     pub cleared_prefetch_bytes: usize,
+    pub cleared_font_bytes: usize,
+    pub cleared_font_faces: usize,
     pub cleared_subdoc_cache: bool,
     pub cleared_editor_resources: bool,
 }
@@ -949,6 +951,16 @@ fn trim_native_caches_inner(clear_udocpack_full: bool) -> NativeCacheTrimStats {
     if let Some(loader) = DOCUMENT_LOADER.get() {
         loader.invalidate(None);
     }
+    let font_budget = if clear_udocpack_full {
+        unbound_mobile_runtime::fonts::LOW_MEMORY_FONT_CACHE_MAX_BYTES
+    } else {
+        unbound_mobile_runtime::fonts::DEFAULT_MOBILE_FONT_CACHE_MAX_BYTES
+    };
+    let (evicted_font_faces, cleared_font_bytes) =
+        unbound_mobile_runtime::fonts::evict_rehydratable_lru_to_budget(font_budget);
+    stats.cleared_font_faces = evicted_font_faces;
+    stats.cleared_font_bytes = cleared_font_bytes;
+    stats.freed_bytes = stats.freed_bytes.saturating_add(cleared_font_bytes);
     stats.cleared_editor_resources = unbound_mobile_runtime::editor_resources::clear_cache();
     purge_native_allocator();
     stats
@@ -957,9 +969,37 @@ fn trim_native_caches_inner(clear_udocpack_full: bool) -> NativeCacheTrimStats {
 /// Android Bionic `<malloc.h>` `mallopt` option to configure unused-page decay (`-1`, `0`, `1`).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) const ANDROID_M_DECAY_TIME: i32 = -100;
-/// Android Bionic `<malloc.h>` `mallopt` option to immediately purge unused allocator pages.
+/// Android Bionic `<malloc.h>` `mallopt` option to immediately purge unused primary allocator pages.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) const ANDROID_M_PURGE: i32 = -101;
+/// Android 13+ (API 33+) Bionic `<malloc.h>` `mallopt` option to purge BOTH Scudo primary and
+/// secondary caches back to the OS. Falls back to [`ANDROID_M_PURGE`] on API < 33.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const ANDROID_M_PURGE_ALL: i32 = -104;
+
+/// Outcome of an Android `mallopt` allocator purge attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) enum AllocatorPurgeResult {
+    PurgeAll,
+    PurgePrimaryOnly,
+    Unavailable,
+}
+
+/// Tries `M_PURGE_ALL` (`-104`) first to release both Scudo primary and secondary caches, falling
+/// back to `M_PURGE` (`-101`) when `M_PURGE_ALL` is unsupported (Android API < 33).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn purge_android_allocator_with(
+    mut mallopt: impl FnMut(i32, i32) -> bool,
+) -> AllocatorPurgeResult {
+    if mallopt(ANDROID_M_PURGE_ALL, 0) {
+        AllocatorPurgeResult::PurgeAll
+    } else if mallopt(ANDROID_M_PURGE, 0) {
+        AllocatorPurgeResult::PurgePrimaryOnly
+    } else {
+        AllocatorPurgeResult::Unavailable
+    }
+}
 
 #[cfg(target_os = "android")]
 fn invoke_android_mallopt(option: std::ffi::c_int, value: std::ffi::c_int) -> bool {
@@ -994,10 +1034,14 @@ pub(crate) fn configure_native_allocator() {
 }
 
 /// Minimum interval (ms) between allocator purges triggered by `bundle-close` so bulk
-/// `AssetBundle.UnloadAllAssetBundles` loops do not invoke `mallopt(M_PURGE)` per bundle while
+/// `AssetBundle.UnloadAllAssetBundles` loops do not invoke `mallopt(M_PURGE_ALL)` per bundle while
 /// explicit individual/periodic bundle unloads still return dirty Scudo/glibc pages to the OS
 /// without waiting for a full `trim-native-caches` wipe.
 const BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS: u64 = 250;
+/// Minimum interval (ms) between allocator purges triggered after `bundle-open` bursts so
+/// transient UnityFS decompression arenas (`scudo:secondary`) are returned to Android promptly
+/// without stalling sequential bundle opens.
+const BUNDLE_OPEN_PURGE_MIN_INTERVAL_MS: u64 = 5_000;
 
 struct BundleClosePurgeThrottle {
     last_purge_ms: std::sync::atomic::AtomicU64,
@@ -1046,6 +1090,7 @@ impl BundleClosePurgeThrottle {
 }
 
 static BUNDLE_CLOSE_PURGE_THROTTLE: BundleClosePurgeThrottle = BundleClosePurgeThrottle::new();
+static BUNDLE_OPEN_PURGE_THROTTLE: BundleClosePurgeThrottle = BundleClosePurgeThrottle::new();
 
 fn monotonic_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -1055,12 +1100,29 @@ fn monotonic_ms() -> u64 {
 
 /// Asks the platform allocator to return freed pages promptly to the OS after bulk native cache
 /// eviction or memory-pressure cleanup so Android Scudo / Linux glibc RSS/PSS drops immediately
-/// instead of retaining freed pages in thread/secondary caches.
+/// instead of retaining freed pages in primary/secondary caches.
 pub(crate) fn purge_native_allocator() {
-    BUNDLE_CLOSE_PURGE_THROTTLE.record_purge(monotonic_ms());
+    let now = monotonic_ms();
+    BUNDLE_CLOSE_PURGE_THROTTLE.record_purge(now);
+    BUNDLE_OPEN_PURGE_THROTTLE.record_purge(now);
     #[cfg(target_os = "android")]
     {
-        let _ = invoke_android_mallopt(ANDROID_M_PURGE, 0);
+        static LOGGED_PURGE_MODE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let result = purge_android_allocator_with(invoke_android_mallopt);
+        if !LOGGED_PURGE_MODE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            match result {
+                AllocatorPurgeResult::PurgeAll => crate::android_log_info(
+                    "Unbound: Android Scudo allocator purge enabled via M_PURGE_ALL (-104)",
+                ),
+                AllocatorPurgeResult::PurgePrimaryOnly => crate::android_log_info(
+                    "Unbound: Android allocator M_PURGE_ALL (-104) unsupported; falling back to M_PURGE (-101)",
+                ),
+                AllocatorPurgeResult::Unavailable => crate::android_log_warn(
+                    "Unbound: Android mallopt allocator purge unavailable on this OS",
+                ),
+            }
+        }
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -1075,10 +1137,20 @@ pub(crate) fn purge_native_allocator() {
 
 /// Reclaims dirty allocator pages after an explicit `bundle-close` (`AssetBundle.Unload(true)`),
 /// throttled to at most once per [`BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS`] so bulk bundle unloads do
-/// not stall on repeated `mallopt(M_PURGE)` calls.
+/// not stall on repeated `mallopt(M_PURGE_ALL)` calls.
 pub(crate) fn maybe_purge_after_bundle_close() -> bool {
     if !BUNDLE_CLOSE_PURGE_THROTTLE.try_acquire(monotonic_ms(), BUNDLE_CLOSE_PURGE_MIN_INTERVAL_MS)
     {
+        return false;
+    }
+    purge_native_allocator();
+    true
+}
+
+/// Reclaims transient UnityFS decompression pages after `bundle-open`, throttled to at most once
+/// per [`BUNDLE_OPEN_PURGE_MIN_INTERVAL_MS`] so bulk bundle bursts do not stall.
+pub(crate) fn maybe_purge_after_bundle_open() -> bool {
+    if !BUNDLE_OPEN_PURGE_THROTTLE.try_acquire(monotonic_ms(), BUNDLE_OPEN_PURGE_MIN_INTERVAL_MS) {
         return false;
     }
     purge_native_allocator();
@@ -1092,8 +1164,15 @@ fn bundle_close_request_has_id(req: &str) -> bool {
         .is_some_and(|id| id != 0)
 }
 
-pub(crate) fn trim_caches_rpc_reply() -> String {
-    let stats = trim_native_caches_inner(false);
+fn trim_caches_request_is_full(req: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(req)
+        .ok()
+        .and_then(|v| v.get("full").and_then(|x| x.as_bool()))
+        .unwrap_or(false)
+}
+
+pub(crate) fn trim_caches_rpc_reply_for_request(req: &str) -> String {
+    let stats = trim_native_caches_inner(trim_caches_request_is_full(req));
     let remaining_block_cache_bytes = stats
         .cleared_bundle_block_cache_bytes
         .saturating_sub(stats.cleared_open_bundle_bytes);
@@ -1104,10 +1183,16 @@ pub(crate) fn trim_caches_rpc_reply() -> String {
         "udocpackBytes": stats.cleared_udocpack_bytes,
         "umeshBytes": stats.cleared_umesh_bytes,
         "spriteTexelBytes": stats.cleared_sprite_texel_bytes,
+        "fontBytes": stats.cleared_font_bytes,
+        "fontFaces": stats.cleared_font_faces,
         "clearedSubdocCache": stats.cleared_subdoc_cache,
         "clearedEditorResources": stats.cleared_editor_resources,
     })
     .to_string()
+}
+
+pub(crate) fn trim_caches_rpc_reply() -> String {
+    trim_caches_rpc_reply_for_request("{}")
 }
 
 fn load_android_subdoc_standalone(file_id: i64, target: &str) -> anyhow::Result<Vec<u8>> {
@@ -2841,6 +2926,7 @@ pub unsafe extern "C" fn unbound_android_call(
             }
             match crate::bundles::open_request(&req_str, data_dir.as_deref()) {
                 Ok(reply) => {
+                    let _ = maybe_purge_after_bundle_open();
                     unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
                     0
                 }
@@ -2866,8 +2952,13 @@ pub unsafe extern "C" fn unbound_android_call(
             }
         },
         "bundle-trim-caches" | "trim-native-caches" => {
-            let reply = trim_caches_rpc_reply();
+            let reply = trim_caches_rpc_reply_for_request(&req_str);
             unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+            0
+        }
+        "purge-native-allocator" => {
+            purge_native_allocator();
+            unsafe { *out_buf = NativeBuffer::from_vec(b"{}".to_vec()) };
             0
         }
         "scene-prefetch" => match handle_android_scene_prefetch(&req_str) {
@@ -4887,10 +4978,11 @@ pub(crate) fn encode_start_player_config_binary(
 const MAX_GC_HEAP_HARD_LIMIT_OVERRIDE_MB: u64 = 16 * 1024;
 
 /// Balanced default `System.GC.ConserveMemory` (`0..=9`) for Android CoreCLR hosts:
-/// level `5` encourages timely managed heap decommit without triggering aggressive mid-frame
-/// SOH/LOH compactions (level `9`) that stall frame times.
+/// level `7` tightens managed heap fragmentation/decommit targets (30% vs 50% at level `5`) to
+/// curb steady-state `[anon]` CoreCLR region growth without triggering level-9 mid-frame stalls
+/// or imposing a fatal hard heap ceiling.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const DEFAULT_MOBILE_GC_CONSERVE_MEMORY: u8 = 5;
+const DEFAULT_MOBILE_GC_CONSERVE_MEMORY: u8 = 7;
 
 /// Soft memory-load threshold (`System.GC.HighMemoryPercent`, `1..=99`) for Android CoreCLR hosts:
 /// level `50` triggers proactive GC and segment decommit under memory pressure without imposing a
@@ -5011,7 +5103,7 @@ fn build_coreclr_host_properties(
         ),
         // Tune CoreCLR GC for mobile memory budgets using soft pressure controls:
         // Workstation GC (single heap), release unused GC segments back to Android OS
-        // (`RetainVM=false`), balanced memory conservation (`ConserveMemory=5` by default,
+        // (`RetainVM=false`), proactive memory conservation (`ConserveMemory=7` by default,
         // overridable via `UNBOUND_GC_CONSERVE_MEMORY` or `DOTNET_GCConserveMemory`), and a soft
         // high-memory pressure threshold (`HighMemoryPercent=50`, overridable via
         // `DOTNET_GCHighMemoryPercent`) — without a tight hard limit that would cause false OOM
@@ -8647,7 +8739,7 @@ no colon here
         );
         assert_eq!(
             find_prop(&defaults, "System.GC.ConserveMemory").as_deref(),
-            Some("5")
+            Some("7")
         );
         assert_eq!(
             find_prop(&defaults, "System.GC.HighMemoryPercent").as_deref(),
@@ -8708,8 +8800,8 @@ no colon here
             Some("7")
         );
 
-        // ConserveMemory allows full 0..=9 range and falls back to 5 on invalid values.
-        for valid in ["0", "1", "5", "9"] {
+        // ConserveMemory allows full 0..=9 range and falls back to 7 on invalid values.
+        for valid in ["0", "1", "5", "7", "9"] {
             let (props, _, _, invalid_c) = build_coreclr_host_properties(
                 "tpa".into(),
                 "/managed",
@@ -8739,8 +8831,8 @@ no colon here
             );
             assert_eq!(
                 find_prop(&props, "System.GC.ConserveMemory").as_deref(),
-                Some("5"),
-                "invalid ConserveMemory `{bad}` must fall back to default 5"
+                Some("7"),
+                "invalid ConserveMemory `{bad}` must fall back to default 7"
             );
         }
 
@@ -8970,8 +9062,8 @@ no colon here
         assert!(!invalid_mb && !invalid_pct && !invalid_conserve);
         assert_eq!(
             find(&default_props, "System.GC.ConserveMemory").as_deref(),
-            Some("5"),
-            "Android must default System.GC.ConserveMemory to 5"
+            Some("7"),
+            "Android must default System.GC.ConserveMemory to 7"
         );
         assert_eq!(
             find(&default_props, "System.GC.HighMemoryPercent").as_deref(),
@@ -10658,5 +10750,62 @@ no colon here
 
         register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn android_allocator_purge_prefers_m_purge_all_and_falls_back_to_m_purge() {
+        // 1) Android 13+ (API 33+): M_PURGE_ALL (-104) succeeds in a single call.
+        let mut calls = Vec::new();
+        let res_all = purge_android_allocator_with(|opt, val| {
+            calls.push((opt, val));
+            opt == ANDROID_M_PURGE_ALL
+        });
+        assert_eq!(res_all, AllocatorPurgeResult::PurgeAll);
+        assert_eq!(calls, vec![(ANDROID_M_PURGE_ALL, 0)]);
+
+        // 2) Android API < 33: M_PURGE_ALL returns false, must fall back to M_PURGE (-101).
+        let mut fallback_calls = Vec::new();
+        let res_primary = purge_android_allocator_with(|opt, val| {
+            fallback_calls.push((opt, val));
+            opt == ANDROID_M_PURGE
+        });
+        assert_eq!(res_primary, AllocatorPurgeResult::PurgePrimaryOnly);
+        assert_eq!(
+            fallback_calls,
+            vec![(ANDROID_M_PURGE_ALL, 0), (ANDROID_M_PURGE, 0)]
+        );
+
+        // 3) Control: if both mallopt options fail, report Unavailable without panicking.
+        let mut failed_calls = Vec::new();
+        let res_none = purge_android_allocator_with(|opt, val| {
+            failed_calls.push((opt, val));
+            false
+        });
+        assert_eq!(res_none, AllocatorPurgeResult::Unavailable);
+        assert_eq!(
+            failed_calls,
+            vec![(ANDROID_M_PURGE_ALL, 0), (ANDROID_M_PURGE, 0)]
+        );
+    }
+
+    #[test]
+    fn bundle_open_purge_throttle_and_trim_rpc_full_flag_work() {
+        // Verify bundle-open purge throttle enforces the 5s cooldown and respects explicit purges.
+        let throttle = BundleClosePurgeThrottle::new();
+        assert!(throttle.try_acquire(1_000, BUNDLE_OPEN_PURGE_MIN_INTERVAL_MS));
+        assert!(!throttle.try_acquire(3_500, BUNDLE_OPEN_PURGE_MIN_INTERVAL_MS));
+        assert!(throttle.try_acquire(6_000, BUNDLE_OPEN_PURGE_MIN_INTERVAL_MS));
+        throttle.record_purge(7_000);
+        assert!(!throttle.try_acquire(11_999, BUNDLE_OPEN_PURGE_MIN_INTERVAL_MS));
+        assert!(throttle.try_acquire(12_000, BUNDLE_OPEN_PURGE_MIN_INTERVAL_MS));
+
+        // Verify trim RPC parses optional `full` flag and includes `fontBytes` / `fontFaces`.
+        assert!(!trim_caches_request_is_full("{}"));
+        assert!(!trim_caches_request_is_full(r#"{"full":false}"#));
+        assert!(trim_caches_request_is_full(r#"{"full":true}"#));
+        let reply: serde_json::Value =
+            serde_json::from_str(&trim_caches_rpc_reply_for_request(r#"{"full":true}"#)).unwrap();
+        assert!(reply.get("fontBytes").and_then(|v| v.as_u64()).is_some());
+        assert!(reply.get("fontFaces").and_then(|v| v.as_u64()).is_some());
     }
 }

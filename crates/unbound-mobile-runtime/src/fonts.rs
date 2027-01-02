@@ -96,6 +96,9 @@ struct FontRegistry {
     ref_counts: HashMap<u64, usize>,
     data_cache: HashMap<(u64, u64, usize, u32), u64>,
     path_cache: HashMap<(PathBuf, u32), (u64, u128, u64)>,
+    /// File-backed faces evicted by LRU budget trimming so subsequent glyph/metrics lookups on
+    /// an existing handle transparently reload from disk instead of failing.
+    evicted_paths: HashMap<u64, (PathBuf, u32, String)>,
 }
 
 fn file_stamp(path: &Path) -> Option<(u64, u128)> {
@@ -155,7 +158,9 @@ impl FontRegistry {
         }
         let handle = loop {
             self.next_handle = self.next_handle.wrapping_add(1).max(1);
-            if !self.faces.contains_key(&self.next_handle) {
+            if !self.faces.contains_key(&self.next_handle)
+                && !self.evicted_paths.contains_key(&self.next_handle)
+            {
                 break self.next_handle;
             }
         };
@@ -172,7 +177,18 @@ impl FontRegistry {
 
     fn release(&mut self, handle: u64) -> bool {
         if !self.faces.contains_key(&handle) {
-            return false;
+            if !self.evicted_paths.contains_key(&handle) {
+                return false;
+            }
+            if let Some(count) = self.ref_counts.get_mut(&handle)
+                && *count > 1
+            {
+                *count -= 1;
+                return true;
+            }
+            self.ref_counts.remove(&handle);
+            self.evicted_paths.remove(&handle);
+            return true;
         }
         if let Some(count) = self.ref_counts.get_mut(&handle)
             && *count > 1
@@ -184,6 +200,7 @@ impl FontRegistry {
             return false;
         };
         self.ref_counts.remove(&handle);
+        self.evicted_paths.remove(&handle);
         if self.data_cache.get(&removed.data_key).copied() == Some(handle) {
             self.data_cache.remove(&removed.data_key);
         }
@@ -197,6 +214,7 @@ impl FontRegistry {
         self.ref_counts.clear();
         self.data_cache.clear();
         self.path_cache.clear();
+        self.evicted_paths.clear();
         count
     }
 
@@ -208,29 +226,54 @@ impl FontRegistry {
         self.faces.values().map(|f| f.data().len()).sum()
     }
 
-    fn evict_lru_to_budget(&mut self, max_bytes: usize) -> usize {
+    fn path_for_handle(&self, handle: u64) -> Option<(PathBuf, u32)> {
+        self.path_cache
+            .iter()
+            .find_map(|((path, face_index), &(_, _, h))| {
+                (h == handle).then(|| (path.clone(), *face_index))
+            })
+    }
+
+    fn evict_lru_to_budget_inner(
+        &mut self,
+        max_bytes: usize,
+        file_backed_only: bool,
+    ) -> (usize, usize) {
         let mut total_bytes = self.loaded_font_bytes();
         if total_bytes <= max_bytes {
-            return 0;
+            return (0, 0);
         }
         let mut candidates: Vec<(u64, u64, usize)> = self
             .faces
             .iter()
-            .map(|(&h, f)| (f.last_used.load(Ordering::Relaxed), h, f.data().len()))
+            .filter_map(|(&h, f)| {
+                if file_backed_only && self.path_for_handle(h).is_none() {
+                    return None;
+                }
+                Some((f.last_used.load(Ordering::Relaxed), h, f.data().len()))
+            })
             .collect();
         candidates.sort_unstable_by_key(|&(used, h, _)| (used, h));
 
         let mut evicted = 0usize;
+        let mut freed_bytes = 0usize;
         for (_, handle, len) in candidates {
             if total_bytes <= max_bytes {
                 break;
             }
+            let path_info = self.path_for_handle(handle);
             if let Some(removed) = self.faces.remove(&handle) {
-                self.ref_counts.remove(&handle);
+                if let Some((path, face_index)) = path_info {
+                    self.evicted_paths
+                        .insert(handle, (path, face_index, removed.family.clone()));
+                } else {
+                    self.ref_counts.remove(&handle);
+                }
                 if self.data_cache.get(&removed.data_key).copied() == Some(handle) {
                     self.data_cache.remove(&removed.data_key);
                 }
                 total_bytes = total_bytes.saturating_sub(len);
+                freed_bytes = freed_bytes.saturating_add(len);
                 evicted += 1;
             }
         }
@@ -238,7 +281,47 @@ impl FontRegistry {
             self.path_cache
                 .retain(|_, (_, _, h)| self.faces.contains_key(h));
         }
-        evicted
+        (evicted, freed_bytes)
+    }
+
+    fn evict_lru_to_budget(&mut self, max_bytes: usize) -> usize {
+        self.evict_lru_to_budget_inner(max_bytes, false).0
+    }
+
+    fn evict_rehydratable_lru_to_budget(&mut self, max_bytes: usize) -> (usize, usize) {
+        self.evict_lru_to_budget_inner(max_bytes, true)
+    }
+
+    fn rehydrate_loaded(
+        &mut self,
+        handle: u64,
+        loaded: Arc<LoadedFont>,
+        path: PathBuf,
+        face_index: u32,
+        stamp: Option<(u64, u128)>,
+    ) -> Arc<LoadedFont> {
+        if let Some(existing) = self.faces.get(&handle) {
+            existing.touch();
+            return existing.clone();
+        }
+        // If another live handle already holds identical font bytes, share its `Arc<LoadedFont>`
+        // rather than keeping duplicate font tables resident in memory.
+        let shared = self
+            .data_cache
+            .get(&loaded.data_key)
+            .and_then(|&other| self.faces.get(&other))
+            .filter(|existing| existing.data() == loaded.data())
+            .cloned()
+            .unwrap_or(loaded);
+        shared.touch();
+        self.evicted_paths.remove(&handle);
+        self.data_cache.entry(shared.data_key).or_insert(handle);
+        if let Some((len, mtime_ns)) = stamp {
+            self.path_cache
+                .insert((path, face_index), (len, mtime_ns, handle));
+        }
+        self.faces.insert(handle, shared.clone());
+        shared
     }
 }
 
@@ -519,6 +602,11 @@ pub fn release_all() -> usize {
         .release_all()
 }
 
+/// Default resident byte budget for file-backed mobile font faces during routine cache trims.
+pub const DEFAULT_MOBILE_FONT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Tighter resident byte budget used during OS `LowMemory` / `TrimMemory` or full cache trims.
+pub const LOW_MEMORY_FONT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// Evicts least-recently-used font faces until total resident font byte storage is at or below
 /// `max_bytes`. Returns how many faces were evicted.
 pub fn evict_lru_to_budget(max_bytes: usize) -> usize {
@@ -526,6 +614,16 @@ pub fn evict_lru_to_budget(max_bytes: usize) -> usize {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .evict_lru_to_budget(max_bytes)
+}
+
+/// Evicts least-recently-used file-backed font faces (which transparently reload from disk if a
+/// retained handle is queried again) until total resident font byte storage is at or below
+/// `max_bytes`. Returns `(evicted_faces, freed_bytes)`.
+pub fn evict_rehydratable_lru_to_budget(max_bytes: usize) -> (usize, usize) {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evict_rehydratable_lru_to_budget(max_bytes)
 }
 
 /// Returns the number of currently registered font faces in the mobile font registry.
@@ -925,6 +1023,21 @@ pub fn handle_font_call(
             ))
         }
         "font-release-all" => Some(Ok(release_all().to_string())),
+        "font-evict-lru" => {
+            let max_bytes = serde_json::from_str::<Value>(request)
+                .ok()
+                .and_then(|v| v.get("maxBytes").and_then(Value::as_u64))
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(DEFAULT_MOBILE_FONT_CACHE_MAX_BYTES);
+            let (evicted_faces, freed_bytes) = evict_rehydratable_lru_to_budget(max_bytes);
+            Some(Ok(json!({
+                "evictedFaces": evicted_faces,
+                "freedBytes": freed_bytes,
+                "residentBytes": loaded_font_bytes(),
+                "residentFaces": loaded_font_count(),
+            })
+            .to_string()))
+        }
         "font-face" => {
             let handle = serde_json::from_str::<Value>(request)
                 .ok()
@@ -1012,14 +1125,21 @@ pub fn handle_font_call(
 }
 
 fn get_face(handle: u64) -> Option<Arc<LoadedFont>> {
-    let face = registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .faces
-        .get(&handle)
-        .cloned()?;
-    face.touch();
-    Some(face)
+    let evicted = {
+        let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(face) = reg.faces.get(&handle) {
+            face.touch();
+            return Some(face.clone());
+        }
+        reg.evicted_paths.get(&handle).cloned()
+    };
+    let (path, face_index, family_hint) = evicted?;
+    let stamp = file_stamp(&path);
+    let bytes = std::fs::read(&path).ok()?;
+    let data_key = hash_font_data_key(&bytes, face_index);
+    let loaded = parse_loaded_font(bytes, face_index, data_key, family_hint)?;
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    Some(reg.rehydrate_loaded(handle, loaded, path, face_index, stamp))
 }
 
 pub fn describe(handle: u64) -> Result<Value, String> {
@@ -2280,5 +2400,90 @@ mod tests {
         );
         assert!(handle_font_call_binary("font-unknown-bin", &[], |_| None, |_| None).is_none());
         assert!(release(handle));
+    }
+
+    #[test]
+    fn evict_rehydratable_lru_evicts_file_fonts_preserves_embedded_and_rehydrates() {
+        let font_a_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/fontfeatures/Assets/Fonts/Controlled.ttf");
+        let font_b_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/fontsingles/Assets/Fonts/Singles.ttf");
+        let bytes_a = std::fs::read(&font_a_path).expect("read Controlled.ttf");
+        let bytes_b = std::fs::read(&font_b_path).expect("read Singles.ttf");
+
+        // 1) Isolated registry check: embedded-only faces are never dropped by
+        // `evict_rehydratable_lru_to_budget`, while file-backed faces are evicted and recorded
+        // for transparent re-hydration.
+        let mut reg = FontRegistry::default();
+        let stamp_a = file_stamp(&font_a_path).expect("stamp A");
+        let key_a = hash_font_data_key(&bytes_a, 0);
+        let loaded_a = parse_loaded_font(bytes_a.clone(), 0, key_a, "Controlled".to_string())
+            .expect("parse A");
+        let (h_file, _) = reg.insert_or_reuse(loaded_a, Some((font_a_path.clone(), 0, stamp_a)));
+
+        let key_b = hash_font_data_key(&bytes_b, 0);
+        let loaded_b =
+            parse_loaded_font(bytes_b.clone(), 0, key_b, "Embedded".to_string()).expect("parse B");
+        let (h_embedded, _) = reg.insert_or_reuse(loaded_b, None);
+
+        let (evicted, freed) = reg.evict_rehydratable_lru_to_budget(0);
+        assert_eq!(evicted, 1, "only file-backed face may be evicted");
+        assert_eq!(freed, bytes_a.len());
+        assert!(
+            !reg.faces.contains_key(&h_file),
+            "file-backed face must be dropped from resident faces"
+        );
+        assert!(
+            reg.evicted_paths.contains_key(&h_file),
+            "evicted file-backed handle must remain registered for re-hydration"
+        );
+        assert!(
+            reg.faces.contains_key(&h_embedded),
+            "embedded memory-only font must remain resident so retained handles never break"
+        );
+        // Releasing an evicted file-backed handle must clean up its re-hydration metadata cleanly.
+        assert!(reg.release(h_file));
+        assert!(!reg.evicted_paths.contains_key(&h_file));
+        assert!(!reg.release(h_file));
+
+        // 2) End-to-end public RPC check: open a unique temp file-backed font, evict via
+        // `font-evict-lru`, verify `describe(handle)` transparently re-hydrates it, then release.
+        let mut unique_file_bytes = bytes_a.clone();
+        unique_file_bytes.extend_from_slice(b"REHYDRATE1");
+        let tmp_path = std::env::temp_dir().join(format!(
+            "unbound_mobile_font_rehydrate_test_{}.ttf",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &unique_file_bytes).expect("write temp font");
+
+        let opened = open(
+            &json!({ "file": tmp_path.to_string_lossy() }).to_string(),
+            |_| None,
+            |_| None,
+        )
+        .expect("open temp file font");
+        let handle = opened["handle"].as_u64().expect("handle");
+        let before_desc = describe(handle).expect("describe before eviction");
+
+        let evict_json =
+            handle_font_call("font-evict-lru", r#"{"maxBytes":0}"#, |_| None, |_| None)
+                .expect("font-evict-lru handled")
+                .expect("font-evict-lru ok");
+        let evict_val: Value = serde_json::from_str(&evict_json).expect("evict json");
+        assert!(
+            evict_val["evictedFaces"].as_u64().unwrap_or(0) >= 1,
+            "expected font-evict-lru to evict at least our temp file-backed font"
+        );
+        assert!(
+            evict_val["freedBytes"].as_u64().unwrap_or(0) >= unique_file_bytes.len() as u64,
+            "expected font-evict-lru to report freed bytes"
+        );
+
+        let after_desc = describe(handle).expect("evicted file-backed handle must re-hydrate");
+        assert_eq!(after_desc["unitsPerEm"], before_desc["unitsPerEm"]);
+        assert_eq!(after_desc["glyphCount"], before_desc["glyphCount"]);
+
+        assert!(release(handle));
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
