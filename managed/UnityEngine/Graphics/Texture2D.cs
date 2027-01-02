@@ -1192,24 +1192,31 @@ namespace UnityEngine
         unsafe void UploadHdr()
         {
             m_GpuMipCount = m_MipCount;
-            var pixels = UploadHdrChain();
-            fixed (Color* p = pixels)
+            var pixels = UploadHdrChain(out int count);
+            try
             {
-                var packet = new TexturePacket
+                fixed (Color* p = pixels)
                 {
-                    Width = m_Width,
-                    Height = m_Height,
-                    Format = PixelFormats.GpuFloatFormat(m_Format),
-                    MipCount = m_MipCount,
-                    Data = (byte*)p,
-                    DataLength = pixels.Length * 16,
-                    FilterMode = (int)filterMode,
-                    WrapU = (int)wrapModeU,
-                    WrapV = (int)wrapModeV,
-                    WrapW = (int)wrapModeW,
-                    AnisoLevel = anisoLevel,
-                };
-                UploadTexture(&packet);
+                    var packet = new TexturePacket
+                    {
+                        Width = m_Width,
+                        Height = m_Height,
+                        Format = PixelFormats.GpuFloatFormat(m_Format),
+                        MipCount = m_MipCount,
+                        Data = (byte*)p,
+                        DataLength = count * 16,
+                        FilterMode = (int)filterMode,
+                        WrapU = (int)wrapModeU,
+                        WrapV = (int)wrapModeV,
+                        WrapW = (int)wrapModeW,
+                        AnisoLevel = anisoLevel,
+                    };
+                    UploadTexture(&packet);
+                }
+            }
+            finally
+            {
+                TrimUploadHdrScratch();
             }
         }
 
@@ -1350,27 +1357,35 @@ namespace UnityEngine
         unsafe void UploadPixels()
         {
             m_GpuMipCount = m_MipCount;
-            var pixels = UploadByteChain();
-            int format = GpuByteFormat();
-            int bytes = PixelFormats.GpuTexelBytes(format);
-            if (bytes < 4)
+            var pixels = UploadByteChain(out int count);
+            try
             {
-                // Reused across uploads (textures applied every frame).
-                if (m_GpuTexels?.Length != pixels.Length * bytes) m_GpuTexels = new byte[pixels.Length * bytes];
-                PixelFormats.GpuTexels(format, pixels, m_GpuTexels);
-                fixed (byte* t = m_GpuTexels) UploadByteTexels(format, t, m_GpuTexels.Length);
-                return;
+                int format = GpuByteFormat();
+                int bytes = PixelFormats.GpuTexelBytes(format);
+                if (bytes < 4)
+                {
+                    // Reused across uploads (textures applied every frame).
+                    int byteLen = count * bytes;
+                    if (m_GpuTexels?.Length != byteLen) m_GpuTexels = new byte[byteLen];
+                    PixelFormats.GpuTexels(format, pixels.AsSpan(0, count), m_GpuTexels);
+                    fixed (byte* t = m_GpuTexels) UploadByteTexels(format, t, byteLen);
+                    return;
+                }
+                if (m_Format is TextureFormat.R8 or TextureFormat.RG16)
+                {
+                    // Reused across uploads so R8/RG16 sRGB fallback Apply() does not allocate.
+                    int byteLen = count * 4;
+                    if (m_GpuTexels?.Length != byteLen) m_GpuTexels = new byte[byteLen];
+                    PixelFormats.GpuRgbaFallbackTexels(m_Format, format, pixels.AsSpan(0, count), m_GpuTexels);
+                    fixed (byte* t = m_GpuTexels) UploadByteTexels(format, t, byteLen);
+                    return;
+                }
+                fixed (Color32* p = pixels) UploadByteTexels(format, (byte*)p, count * 4);
             }
-            if (m_Format is TextureFormat.R8 or TextureFormat.RG16)
+            finally
             {
-                // Reused across uploads so R8/RG16 sRGB fallback Apply() does not allocate.
-                int byteLen = pixels.Length * 4;
-                if (m_GpuTexels?.Length != byteLen) m_GpuTexels = new byte[byteLen];
-                PixelFormats.GpuRgbaFallbackTexels(m_Format, format, pixels, m_GpuTexels);
-                fixed (byte* t = m_GpuTexels) UploadByteTexels(format, t, byteLen);
-                return;
+                TrimUploadByteScratch();
             }
-            fixed (Color32* p = pixels) UploadByteTexels(format, (byte*)p, pixels.Length * 4);
         }
 
         unsafe void UploadByteTexels(int format, byte* data, int length)

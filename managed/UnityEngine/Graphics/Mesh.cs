@@ -2690,49 +2690,115 @@ namespace UnityEngine
             EnsureModelLoaded();
             EnsureNativeSkinReadback();
             var uv = m_UVs[0];
-            if (uv == null || m_Normals == null) return;
-            bool canPartial = CanPreserveDeformedOnly(m_Vertices.Length);
-            var tan1 = new Vector3[m_Vertices.Length];
-            var tan2 = new Vector3[m_Vertices.Length];
-            foreach (var s in m_SubMeshes)
+            var normals = m_Normals;
+            if (uv == null || normals == null) return;
+            int count = m_Vertices.Length;
+            bool canPartial = CanPreserveDeformedOnly(count);
+            Vector4[] tangents;
+            if (count == 0)
             {
-                if (s.Topology != MeshTopology.Triangles) continue;
-                for (int i = 0; i + 2 < s.Indices.Length; i += 3)
-                {
-                    int a = s.Indices[i] + s.BaseVertex, b = s.Indices[i + 1] + s.BaseVertex, c = s.Indices[i + 2] + s.BaseVertex;
-                    Vector3 e1 = m_Vertices[b] - m_Vertices[a], e2 = m_Vertices[c] - m_Vertices[a];
-                    float s1 = uv[b].x - uv[a].x, s2 = uv[c].x - uv[a].x, t1 = uv[b].y - uv[a].y, t2 = uv[c].y - uv[a].y;
-                    float r = s1 * t2 - s2 * t1;
-                    r = Mathf.Approximately(r, 0f) ? 0f : 1f / r;
-                    var sdir = (e1 * t2 - e2 * t1) * r;
-                    var tdir = (e2 * s1 - e1 * s2) * r;
-                    tan1[a] += sdir; tan1[b] += sdir; tan1[c] += sdir;
-                    tan2[a] += tdir; tan2[b] += tdir; tan2[c] += tdir;
-                }
+                tangents = Array.Empty<Vector4>();
             }
-            var tangents = new Vector4[m_Vertices.Length];
-            for (int i = 0; i < tangents.Length; i++)
+            else
             {
-                var n = m_Normals[i];
-                var t = (tan1[i] - n * Vector3.Dot(n, tan1[i])).normalized;
-                float w;
-                if (t == Vector3.zero)
+                // Reuse the existing tangents array (or cached buffer) to avoid per-frame heap
+                // allocations on dynamic procedural meshes.
+                tangents = ReuseOrAllocate(m_Tangents, ref m_CachedTangents, count);
+                var verts = m_Vertices;
+                int subCount = m_SubMeshes.Count;
+                int firstTri = -1, lastTri = -1;
+                for (int sIdx = 0; sIdx < subCount; sIdx++)
                 {
-                    // No direction from the UVs (degenerate or zero) or one along the normal:
-                    // the axis of the normal's smallest component made perpendicular to it, the
-                    // handedness from cross(normal, tangent) (measured on the 6000.0 Editor).
-                    float ax = Mathf.Abs(n.x), ay = Mathf.Abs(n.y), az = Mathf.Abs(n.z);
-                    var axis = ax <= ay && ax <= az ? Vector3.right : ay <= az ? Vector3.up : Vector3.forward;
-                    t = (axis - n * Vector3.Dot(n, axis)).normalized;
-                    if (t == Vector3.zero) t = axis;
-                    var c = Vector3.Cross(n, t);
-                    w = c.x + c.y + c.z > 0f ? 1f : -1f;
+                    if (m_SubMeshes[sIdx].Topology == MeshTopology.Triangles)
+                    {
+                        if (firstTri < 0) firstTri = sIdx;
+                        lastTri = sIdx;
+                    }
                 }
-                else
+                bool usedNative = false;
+                if (SkinningNative.HasRecalculateTangents)
                 {
-                    w = Vector3.Dot(Vector3.Cross(n, tan1[i]), tan2[i]) < 0f ? -1f : 1f;
+                    if (lastTri < 0)
+                    {
+                        usedNative = SkinningNative.TryRecalculateTangentsSubmesh(
+                            count, verts, normals, uv, null, 0, tangents, clear: true, normalize: true);
+                    }
+                    else
+                    {
+                        usedNative = true;
+                        for (int sIdx = firstTri; sIdx <= lastTri; sIdx++)
+                        {
+                            var s = m_SubMeshes[sIdx];
+                            if (s.Topology != MeshTopology.Triangles) continue;
+                            if (!SkinningNative.TryRecalculateTangentsSubmesh(
+                                count,
+                                verts,
+                                normals,
+                                uv,
+                                s.Indices,
+                                s.BaseVertex,
+                                tangents,
+                                clear: sIdx == firstTri,
+                                normalize: sIdx == lastTri))
+                            {
+                                usedNative = false;
+                                break;
+                            }
+                        }
+                    }
                 }
-                tangents[i] = new Vector4(t.x, t.y, t.z, w);
+                if (!usedNative)
+                {
+                    var tan1 = new Vector3[count];
+                    var tan2 = new Vector3[count];
+                    if (lastTri >= 0)
+                    {
+                        for (int sIdx = firstTri; sIdx <= lastTri; sIdx++)
+                        {
+                            var s = m_SubMeshes[sIdx];
+                            if (s.Topology != MeshTopology.Triangles) continue;
+                            var indices = s.Indices;
+                            int baseVertex = s.BaseVertex;
+                            int idxLen = indices.Length;
+                            for (int i = 0; i + 2 < idxLen; i += 3)
+                            {
+                                int a = indices[i] + baseVertex, b = indices[i + 1] + baseVertex, c = indices[i + 2] + baseVertex;
+                                if ((uint)a >= (uint)count || (uint)b >= (uint)count || (uint)c >= (uint)count) continue;
+                                Vector3 e1 = verts[b] - verts[a], e2 = verts[c] - verts[a];
+                                float s1 = uv[b].x - uv[a].x, s2 = uv[c].x - uv[a].x, t1 = uv[b].y - uv[a].y, t2 = uv[c].y - uv[a].y;
+                                float r = s1 * t2 - s2 * t1;
+                                r = Mathf.Approximately(r, 0f) ? 0f : 1f / r;
+                                var sdir = (e1 * t2 - e2 * t1) * r;
+                                var tdir = (e2 * s1 - e1 * s2) * r;
+                                tan1[a] += sdir; tan1[b] += sdir; tan1[c] += sdir;
+                                tan2[a] += tdir; tan2[b] += tdir; tan2[c] += tdir;
+                            }
+                        }
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        var n = normals[i];
+                        var t = (tan1[i] - n * Vector3.Dot(n, tan1[i])).normalized;
+                        float w;
+                        if (t == Vector3.zero)
+                        {
+                            // No direction from the UVs (degenerate or zero) or one along the normal:
+                            // the axis of the normal's smallest component made perpendicular to it, the
+                            // handedness from cross(normal, tangent) (measured on the 6000.0 Editor).
+                            float ax = Mathf.Abs(n.x), ay = Mathf.Abs(n.y), az = Mathf.Abs(n.z);
+                            var axis = ax <= ay && ax <= az ? Vector3.right : ay <= az ? Vector3.up : Vector3.forward;
+                            t = (axis - n * Vector3.Dot(n, axis)).normalized;
+                            if (t == Vector3.zero) t = axis;
+                            var c = Vector3.Cross(n, t);
+                            w = c.x + c.y + c.z > 0f ? 1f : -1f;
+                        }
+                        else
+                        {
+                            w = Vector3.Dot(Vector3.Cross(n, tan1[i]), tan2[i]) < 0f ? -1f : 1f;
+                        }
+                        tangents[i] = new Vector4(t.x, t.y, t.z, w);
+                    }
+                }
             }
             m_Tangents = tangents;
             InvalidatePackedChannel(VertexAttribute.Tangent);
@@ -3425,21 +3491,42 @@ namespace UnityEngine
             m_FullUploadedVertexCount = count;
             int submeshCount = m_SubMeshes.Count, indexTotal = 0;
             for (int i = 0; i < submeshCount; i++) indexTotal += SyncedIndexCount(i);
-            if (s_UploadIndices == null || s_UploadIndices.Length < indexTotal) s_UploadIndices = new uint[Math.Max(indexTotal, (s_UploadIndices?.Length ?? 64) * 2)];
             if (s_UploadSubmeshes == null || s_UploadSubmeshes.Length < submeshCount) s_UploadSubmeshes = new SubMeshPacket[Math.Max(submeshCount, 4)];
-            var indexArray = s_UploadIndices;
             var subs = s_UploadSubmeshes;
-            int written = 0;
             if (m_UploadedStarts == null || m_UploadedStarts.Length < submeshCount + 1) m_UploadedStarts = new uint[Math.Max(submeshCount + 1, 4)];
             m_UploadedStartsCount = submeshCount + 1;
             m_UploadedStarts[0] = 0;
-            for (int i = 0; i < submeshCount; i++)
+            int[] directSingleIndices = null;
+            uint[] indexArray = null;
+            if (submeshCount == 1)
             {
-                var s = m_SubMeshes[i];
-                int n = SyncedIndexCount(i);
-                subs[i] = new SubMeshPacket { IndexStart = written, IndexCount = n, Topology = (int)s.Topology, BaseVertex = s.BaseVertex };
-                for (int k = 0; k < n; k++) indexArray[written++] = (uint)s.Indices[k];
-                m_UploadedStarts[i + 1] = m_UploadedStarts[i] + UploadedIndexCount(i);
+                var s0 = m_SubMeshes[0];
+                int n0 = SyncedIndexCount(0);
+                if (n0 > 0 && (s0.Indices == null || s0.Indices.Length < n0))
+                    throw new InvalidOperationException($"SubMesh 0 index buffer length ({s0.Indices?.Length ?? 0}) is smaller than synced index count ({n0}).");
+                subs[0] = new SubMeshPacket { IndexStart = 0, IndexCount = n0, Topology = (int)s0.Topology, BaseVertex = s0.BaseVertex };
+                m_UploadedStarts[1] = UploadedIndexCount(0);
+                directSingleIndices = s0.Indices;
+            }
+            else if (submeshCount > 1)
+            {
+                if (s_UploadIndices == null || s_UploadIndices.Length < indexTotal)
+                    s_UploadIndices = new uint[Math.Max(indexTotal, (s_UploadIndices?.Length ?? 64) * 2)];
+                indexArray = s_UploadIndices;
+                int written = 0;
+                for (int i = 0; i < submeshCount; i++)
+                {
+                    var s = m_SubMeshes[i];
+                    int n = SyncedIndexCount(i);
+                    subs[i] = new SubMeshPacket { IndexStart = written, IndexCount = n, Topology = (int)s.Topology, BaseVertex = s.BaseVertex };
+                    if (n > 0)
+                    {
+                        System.Runtime.InteropServices.MemoryMarshal.Cast<int, uint>(s.Indices.AsSpan(0, n))
+                            .CopyTo(indexArray.AsSpan(written, n));
+                        written += n;
+                    }
+                    m_UploadedStarts[i + 1] = m_UploadedStarts[i] + UploadedIndexCount(i);
+                }
             }
             fixed (Vector3* positions = m_Vertices)
             fixed (Vector3* normals = m_Normals)
@@ -3453,9 +3540,11 @@ namespace UnityEngine
             fixed (Vector4* uv5 = m_UVs[5])
             fixed (Vector4* uv6 = m_UVs[6])
             fixed (Vector4* uv7 = m_UVs[7])
-            fixed (uint* idx = indexArray)
+            fixed (int* directIdx = directSingleIndices)
+            fixed (uint* copiedIdx = indexArray)
             fixed (SubMeshPacket* sub = subs)
             {
+                uint* idx = directSingleIndices != null ? (uint*)directIdx : copiedIdx;
                 var packet = new MeshPacket
                 {
                     VertexCount = count,

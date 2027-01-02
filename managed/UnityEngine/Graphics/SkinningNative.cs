@@ -171,7 +171,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct SkinningApi
     {
-        internal const uint CurrentVersion = 4;
+        internal const uint CurrentVersion = 5;
 
         internal uint Version;
         internal uint BoneWeightSize;
@@ -209,6 +209,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<void> ResetRetained;
         internal delegate* unmanaged[Cdecl]<NativeBoneAssemblyJob*, uint, int, int, int> AssembleBoneMatricesBatch;
         internal delegate* unmanaged[Cdecl]<uint, Vector3*, int*, uint, int, Vector3*, uint, int> RecalculateNormalsSubmesh;
+        internal delegate* unmanaged[Cdecl]<uint, Vector3*, Vector3*, Vector4*, int*, uint, int, Vector4*, uint, int> RecalculateTangentsSubmesh;
     }
 
     /// <summary>Managed representation of one resolved active blend-shape contribution prior to pinning.</summary>
@@ -265,6 +266,7 @@ namespace Unbound.Runtime
         internal static bool HasTransformVertices => Enabled && s_Api->TransformVertices != null;
         internal static bool HasBoneAssemblyBatch => Enabled && s_Api->AssembleBoneMatricesBatch != null;
         internal static bool HasRecalculateNormals => Enabled && s_Api->RecalculateNormalsSubmesh != null;
+        internal static bool HasRecalculateTangents => Enabled && s_Api->RecalculateTangentsSubmesh != null;
 
         internal static void Install(void* table)
         {
@@ -1052,6 +1054,47 @@ namespace Unbound.Runtime
             {
                 return api->RecalculateNormalsSubmesh(
                     (uint)vertexCount, pPos, pIdx, idxLen, baseVertex, pNorm, flags) != 0;
+            }
+        }
+
+        internal static bool TryRecalculateTangentsSubmesh(
+            int vertexCount,
+            Vector3[] positions,
+            Vector3[] normals,
+            Vector4[] uvs,
+            int[] indices,
+            int baseVertex,
+            Vector4[] outTangents,
+            bool clear,
+            bool normalize)
+        {
+            var api = s_Api;
+            if (!Enabled || api == null || api->RecalculateTangentsSubmesh == null)
+                return false;
+            if (vertexCount <= 0)
+                return true;
+            if (positions == null
+                || normals == null
+                || uvs == null
+                || outTangents == null
+                || ReferenceEquals(uvs, outTangents)
+                || positions.Length < vertexCount
+                || normals.Length < vertexCount
+                || uvs.Length < vertexCount
+                || outTangents.Length < vertexCount)
+                return false;
+            uint flags = (clear ? RecalcNormalsFlagClear : 0u)
+                | (normalize ? RecalcNormalsFlagNormalize : 0u)
+                | (ForceSingleThread ? RecalcNormalsFlagForceSingleThread : 0u);
+            uint idxLen = indices != null ? (uint)indices.Length : 0u;
+            fixed (Vector3* pPos = positions)
+            fixed (Vector3* pNorm = normals)
+            fixed (Vector4* pUv = uvs)
+            fixed (Vector4* pTan = outTangents)
+            fixed (int* pIdx = indices)
+            {
+                return api->RecalculateTangentsSubmesh(
+                    (uint)vertexCount, pPos, pNorm, pUv, pIdx, idxLen, baseVertex, pTan, flags) != 0;
             }
         }
 

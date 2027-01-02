@@ -1001,6 +1001,242 @@ fn recalculate_normals_handles_multi_submesh_base_vertex_degenerate_nan_oob_and_
 }
 
 #[test]
+fn recalculate_tangents_handles_multi_submesh_base_vertex_degenerate_nan_oob_fallback_and_parallel_parity()
+ {
+    // 1. Multi-submesh with base_vertex, +1 and -1 UV handedness, degenerate zero-UV face,
+    //    zero-length normal, normal parallel to +X, NaN vertex, and OOB indices.
+    let positions = vec![
+        // Tri 0 (0,1,2): +Z normal, right-handed UVs -> tangent (+1, 0, 0, +1)
+        [0.0_f32, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        // Tri 1 via base_vertex=3 (indices 0,1,2 -> verts 3,4,5): +Z normal, mirrored V -> handedness -1
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        // Vert 6: untouched by any valid triangle, normal = (1, 0, 0) -> fallback perpendicular to +X
+        [0.0, 0.0, 0.0],
+        // Vert 7: degenerate zero-UV triangle (7,8,9), normal = (0, 0, 0) -> fallback (1, 0, 0, 1)
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        // Vert 10: NaN position in triangle (10,11,12) -> fallback tangent
+        [f32::NAN, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    let normals = vec![
+        [0.0_f32, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let uvs = vec![
+        // Tri 0: standard UV (du1=1, dv1=0; du2=0, dv2=1) -> det = +1, tan1=(1,0,0), tan2=(0,1,0), cross(N,T)=(0,1,0) -> dot>0 -> w=-1 or +1 matching Unity!
+        // Note: Unity convention: w = dot(cross(n, t), tan2) < 0 ? -1 : 1.
+        // Here cross((0,0,1), (1,0,0)) = (0,1,0), dot((0,1,0), (0,1,0)) = +1 >= 0 -> w = +1.
+        [0.0_f32, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        // Tri 1: mirrored V (dv2 = -1) -> det = -1, tan1=(1,0,0), tan2=(0,-1,0), dot((0,1,0),(0,-1,0))=-1 < 0 -> w = -1.
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        // Degenerate zero-UV triangle (all identical UVs)
+        [0.5, 0.5, 0.0, 0.0],
+        [0.5, 0.5, 0.0, 0.0],
+        [0.5, 0.5, 0.0, 0.0],
+        // NaN triangle
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+    ];
+    let sub0 = [0i32, 1, 2, 7, 8, 9, 10, 11, 12, -3, 0, 1, 0, 1, 999];
+    let sub1 = [0i32, 1, 2]; // base_vertex = 3 -> verts 3, 4, 5
+
+    let mut out = vec![[99.0_f32; 4]; positions.len()];
+    assert!(unsafe {
+        recalculate_tangents_submesh(
+            positions.len() as u32,
+            positions.as_ptr(),
+            normals.as_ptr(),
+            uvs.as_ptr(),
+            sub0.as_ptr(),
+            sub0.len() as u32,
+            0,
+            out.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR,
+        )
+    });
+    assert!(unsafe {
+        recalculate_tangents_submesh(
+            positions.len() as u32,
+            positions.as_ptr(),
+            normals.as_ptr(),
+            uvs.as_ptr(),
+            sub1.as_ptr(),
+            sub1.len() as u32,
+            3,
+            out.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_NORMALIZE,
+        )
+    });
+
+    for v in 0..3 {
+        assert!((out[v][0] - 1.0).abs() < 1e-6);
+        assert!(out[v][1].abs() < 1e-6);
+        assert!(out[v][2].abs() < 1e-6);
+        assert_eq!(out[v][3], 1.0);
+    }
+    for v in 3..6 {
+        assert!((out[v][0] - 1.0).abs() < 1e-6);
+        assert!(out[v][1].abs() < 1e-6);
+        assert!(out[v][2].abs() < 1e-6);
+        assert_eq!(out[v][3], -1.0);
+    }
+    // Vert 6: normal = (1,0,0), smallest component is y -> axis (0,1,0), cross((1,0,0),(0,1,0))=(0,0,1) -> w = +1
+    assert!(out[6][0].abs() < 1e-6);
+    assert!((out[6][1] - 1.0).abs() < 1e-6);
+    assert!(out[6][2].abs() < 1e-6);
+    assert_eq!(out[6][3], 1.0);
+    // Vert 7: zero normal, smallest component is x -> axis (1,0,0), cross=(0,0,0) -> w = -1
+    assert_eq!(out[7], [1.0, 0.0, 0.0, -1.0]);
+    // Vert 10..12: NaN position -> finite fallback tangent, never NaN
+    for v in 10..13 {
+        assert!(
+            out[v].iter().all(|x| x.is_finite()),
+            "vert {v} tangent must be finite: {:?}",
+            out[v]
+        );
+    }
+
+    // 2. Large mesh (>= PARALLEL_VERTEX_THRESHOLD) parallel vs single-thread bit-exact parity.
+    let grid = 72usize; // 5184 vertices (> 4096 threshold)
+    let mut big_pos = Vec::with_capacity(grid * grid);
+    let mut big_norm = Vec::with_capacity(grid * grid);
+    let mut big_uv = Vec::with_capacity(grid * grid);
+    for y in 0..grid {
+        for x in 0..grid {
+            let fx = x as f32 * 0.1;
+            let fy = y as f32 * 0.1;
+            big_pos.push([fx, fy, (fx * 1.3).sin() * (fy * 0.9).cos()]);
+            let nx = -(fx * 1.3).cos() * 1.3 * (fy * 0.9).cos();
+            let ny = (fx * 1.3).sin() * (fy * 0.9).sin() * 0.9;
+            let nz = 1.0_f32;
+            let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+            big_norm.push([nx * inv, ny * inv, nz * inv]);
+            big_uv.push([
+                x as f32 / (grid - 1) as f32,
+                y as f32 / (grid - 1) as f32,
+                0.0,
+                0.0,
+            ]);
+        }
+    }
+    let mut big_idx = Vec::with_capacity((grid - 1) * (grid - 1) * 6);
+    for y in 0..(grid - 1) {
+        for x in 0..(grid - 1) {
+            let i0 = (y * grid + x) as i32;
+            let i1 = i0 + 1;
+            let i2 = i0 + grid as i32;
+            let i3 = i2 + 1;
+            big_idx.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+    let mut out_par = vec![[0.0_f32; 4]; big_pos.len()];
+    let mut out_seq = vec![[0.0_f32; 4]; big_pos.len()];
+    assert!(unsafe {
+        recalculate_tangents_submesh(
+            big_pos.len() as u32,
+            big_pos.as_ptr(),
+            big_norm.as_ptr(),
+            big_uv.as_ptr(),
+            big_idx.as_ptr(),
+            big_idx.len() as u32,
+            0,
+            out_par.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR | RECALC_NORMALS_FLAG_NORMALIZE,
+        )
+    });
+    assert!(unsafe {
+        recalculate_tangents_submesh(
+            big_pos.len() as u32,
+            big_pos.as_ptr(),
+            big_norm.as_ptr(),
+            big_uv.as_ptr(),
+            big_idx.as_ptr(),
+            big_idx.len() as u32,
+            0,
+            out_seq.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR
+                | RECALC_NORMALS_FLAG_NORMALIZE
+                | RECALC_NORMALS_FLAG_FORCE_SINGLE_THREAD,
+        )
+    });
+    assert_eq!(
+        out_par, out_seq,
+        "parallel and single-thread tangents must be bit-identical"
+    );
+
+    // 3. Aliasing (`uv0 == out_tangents`) and null-pointer error paths must return false
+    // without mutating `out_tangents`.
+    let mut alias_uv = vec![[1.0_f32, 2.0, 3.0, 4.0]; 3];
+    let p3 = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let n3 = [[0.0_f32, 0.0, 1.0]; 3];
+    let tri_idx = [0i32, 1, 2];
+    assert!(!unsafe {
+        recalculate_tangents_submesh(
+            3,
+            p3.as_ptr(),
+            n3.as_ptr(),
+            alias_uv.as_ptr(),
+            tri_idx.as_ptr(),
+            3,
+            0,
+            alias_uv.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR | RECALC_NORMALS_FLAG_NORMALIZE,
+        )
+    });
+    assert_eq!(alias_uv, vec![[1.0_f32, 2.0, 3.0, 4.0]; 3]);
+    assert!(!unsafe {
+        recalculate_tangents_submesh(
+            3,
+            p3.as_ptr(),
+            std::ptr::null(),
+            alias_uv.as_ptr(),
+            tri_idx.as_ptr(),
+            3,
+            0,
+            alias_uv.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR | RECALC_NORMALS_FLAG_NORMALIZE,
+        )
+    });
+    assert!(!unsafe {
+        recalculate_tangents_submesh(
+            3,
+            std::ptr::null(),
+            n3.as_ptr(),
+            alias_uv.as_ptr(),
+            tri_idx.as_ptr(),
+            3,
+            0,
+            alias_uv.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR,
+        )
+    });
+}
+
+#[test]
 fn retained_deformed_snapshot_double_buffers_recycles_and_survives_output_destroy() {
     let _guard = super::retained::test_global_lock();
     let positions = [[1.0_f32, 2.0, 3.0], [4.0, 5.0, 6.0]];

@@ -626,48 +626,273 @@ namespace UnityEngine
             return data;
         }
 
+        static bool TryCanonicalSwarMasks(TextureFormat format, out uint andMask, out uint orMask)
+        {
+            switch (format)
+            {
+                case TextureFormat.RGBA32:
+                case TextureFormat.ARGB32:
+                case TextureFormat.BGRA32:
+                    andMask = 0xFFFFFFFFu;
+                    orMask = 0u;
+                    return true;
+                case TextureFormat.RGB24:
+                    andMask = 0x00FFFFFFu;
+                    orMask = 0xFF000000u;
+                    return true;
+                case TextureFormat.Alpha8:
+                    andMask = 0xFF000000u;
+                    orMask = 0x00FFFFFFu;
+                    return true;
+                case TextureFormat.R8:
+                    andMask = 0x000000FFu;
+                    orMask = 0xFF000000u;
+                    return true;
+                case TextureFormat.RG16:
+                    andMask = 0x0000FFFFu;
+                    orMask = 0xFF000000u;
+                    return true;
+                default:
+                    andMask = 0u;
+                    orMask = 0u;
+                    return false;
+            }
+        }
+
+        static unsafe void DownsampleByte2x2Swar(Color32[] srcArr, Color32[] dstArr, int sw, int w, int h, uint andMask, uint orMask)
+        {
+            fixed (Color32* pSrc = srcArr)
+            fixed (Color32* pDst = dstArr)
+            {
+                uint* src = (uint*)pSrc;
+                uint* dst = (uint*)pDst;
+                bool identity = andMask == 0xFFFFFFFFu && orMask == 0u;
+                for (int y = 0; y < h; y++)
+                {
+                    uint* r0 = src + (y * 2) * sw;
+                    uint* r1 = r0 + sw;
+                    uint* outRow = dst + y * w;
+                    if (identity)
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            int sx = x * 2;
+                            uint a = r0[sx], b = r0[sx + 1];
+                            uint d = r1[sx], e = r1[sx + 1];
+                            uint top = (a & b) + (((a ^ b) & 0xFEFEFEFEu) >> 1);
+                            uint bot = (d & e) + (((d ^ e) & 0xFEFEFEFEu) >> 1);
+                            outRow[x] = (top & bot) + (((top ^ bot) & 0xFEFEFEFEu) >> 1);
+                        }
+                    }
+                    else
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            int sx = x * 2;
+                            uint a = r0[sx], b = r0[sx + 1];
+                            uint d = r1[sx], e = r1[sx + 1];
+                            uint top = (a & b) + (((a ^ b) & 0xFEFEFEFEu) >> 1);
+                            uint bot = (d & e) + (((d ^ e) & 0xFEFEFEFEu) >> 1);
+                            uint avg = (top & bot) + (((top ^ bot) & 0xFEFEFEFEu) >> 1);
+                            outRow[x] = (avg & andMask) | orMask;
+                        }
+                    }
+                }
+            }
+        }
+
+        static unsafe void DownsampleByte2x1Swar(Color32[] srcArr, Color32[] dstArr, int sw, int w, int h, uint andMask, uint orMask)
+        {
+            fixed (Color32* pSrc = srcArr)
+            fixed (Color32* pDst = dstArr)
+            {
+                uint* src = (uint*)pSrc;
+                uint* dst = (uint*)pDst;
+                for (int y = 0; y < h; y++)
+                {
+                    uint* r0 = src + y * sw;
+                    uint* outRow = dst + y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int sx = x * 2;
+                        uint a = r0[sx], b = r0[sx + 1];
+                        uint avg = (a & b) + (((a ^ b) & 0xFEFEFEFEu) >> 1);
+                        outRow[x] = (avg & andMask) | orMask;
+                    }
+                }
+            }
+        }
+
+        static unsafe void DownsampleByte1x2Swar(Color32[] srcArr, Color32[] dstArr, int sw, int w, int h, uint andMask, uint orMask)
+        {
+            fixed (Color32* pSrc = srcArr)
+            fixed (Color32* pDst = dstArr)
+            {
+                uint* src = (uint*)pSrc;
+                uint* dst = (uint*)pDst;
+                for (int y = 0; y < h; y++)
+                {
+                    uint* r0 = src + (y * 2) * sw;
+                    uint* r1 = r0 + sw;
+                    uint* outRow = dst + y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        uint a = r0[x], d = r1[x];
+                        uint avg = (a & d) + (((a ^ d) & 0xFEFEFEFEu) >> 1);
+                        outRow[x] = (avg & andMask) | orMask;
+                    }
+                }
+            }
+        }
+
         /// <summary>Unity generates each level by bilinearly sampling the previous one at the new
         /// texel centers. Byte results truncate after each axis, including NPOT dimensions
         /// (resources mips probe).</summary>
         void GenerateMipChain()
         {
+            if (UseFloatCells)
+            {
+                for (int mip = 1; mip < m_MipCount; mip++)
+                {
+                    int w = MipWidth(mip), h = MipHeight(mip);
+                    for (int y = 0; y < h; y++)
+                        for (int x = 0; x < w; x++)
+                            Write(mip, y * w + x, Bilinear((x + 0.5f) / w, (y + 0.5f) / h, mip - 1, true));
+                }
+                return;
+            }
+
+            uint andMask = 0, orMask = 0;
+            bool canSwar = !CellStore && BitConverter.IsLittleEndian
+                && TryCanonicalSwarMasks(m_Format, out andMask, out orMask);
+            bool directByteArrays = !CellStore;
+
             for (int mip = 1; mip < m_MipCount; mip++)
             {
                 int w = MipWidth(mip), h = MipHeight(mip);
-                for (int y = 0; y < h; y++)
-                    for (int x = 0; x < w; x++)
+                int sw = MipWidth(mip - 1), sh = MipHeight(mip - 1);
+                if (canSwar)
+                {
+                    var src = ByteLevel(mip - 1);
+                    var dst = ByteLevel(mip);
+                    if (sw == w * 2 && sh == h * 2)
                     {
-                        var c = Bilinear((x + 0.5f) / w, (y + 0.5f) / h, mip - 1, true);
-                        if (UseFloatCells) Write(mip, y * w + x, c);
-                        else
+                        DownsampleByte2x2Swar(src, dst, sw, w, h, andMask, orMask);
+                        continue;
+                    }
+                    if (sw == w * 2 && sh == h)
+                    {
+                        DownsampleByte2x1Swar(src, dst, sw, w, h, andMask, orMask);
+                        continue;
+                    }
+                    if (sw == w && sh == h * 2)
+                    {
+                        DownsampleByte1x2Swar(src, dst, sw, w, h, andMask, orMask);
+                        continue;
+                    }
+                }
+                if (directByteArrays)
+                {
+                    var src = ByteLevel(mip - 1);
+                    var dst = ByteLevel(mip);
+                    for (int y = 0; y < h; y++)
+                    {
+                        float sy = (y + 0.5f) * sh / h - 0.5f;
+                        int iy = (int)Math.Floor(sy);
+                        float fy = sy - iy;
+                        int row0 = Math.Clamp(iy, 0, sh - 1) * sw;
+                        int row1 = Math.Clamp(iy + 1, 0, sh - 1) * sw;
+                        int outRow = y * w;
+                        for (int x = 0; x < w; x++)
                         {
-                            int sw = MipWidth(mip - 1), sh = MipHeight(mip - 1);
-                            float sx = (x + 0.5f) * sw / w - 0.5f, sy = (y + 0.5f) * sh / h - 0.5f;
-                            int ix = (int)Math.Floor(sx), iy = (int)Math.Floor(sy);
-                            float fx = sx - ix, fy = sy - iy;
-                            var a = Cell(mip - 1, Math.Clamp(iy, 0, sh - 1) * sw + Math.Clamp(ix, 0, sw - 1));
-                            var b = Cell(mip - 1, Math.Clamp(iy, 0, sh - 1) * sw + Math.Clamp(ix + 1, 0, sw - 1));
-                            var d = Cell(mip - 1, Math.Clamp(iy + 1, 0, sh - 1) * sw + Math.Clamp(ix, 0, sw - 1));
-                            var e = Cell(mip - 1, Math.Clamp(iy + 1, 0, sh - 1) * sw + Math.Clamp(ix + 1, 0, sw - 1));
-                            byte Filter(byte av, byte bv, byte dv, byte ev)
-                            {
-                                int top = (int)Math.Floor(av + (bv - av) * fx);
-                                int bottom = (int)Math.Floor(dv + (ev - dv) * fx);
-                                return (byte)Math.Clamp((int)Math.Floor(top + (bottom - top) * fy), 0, 255);
-                            }
-                            SetCell(mip, y * w + x, Texture2DTexels.Canonical(m_Format, new Color32(Filter(a.r, b.r, d.r, e.r), Filter(a.g, b.g, d.g, e.g),
-                                Filter(a.b, b.b, d.b, e.b), Filter(a.a, b.a, d.a, e.a))));
+                            float sx = (x + 0.5f) * sw / w - 0.5f;
+                            int ix = (int)Math.Floor(sx);
+                            float fx = sx - ix;
+                            int x0 = Math.Clamp(ix, 0, sw - 1);
+                            int x1 = Math.Clamp(ix + 1, 0, sw - 1);
+                            var a = src[row0 + x0];
+                            var b = src[row0 + x1];
+                            var d = src[row1 + x0];
+                            var e = src[row1 + x1];
+                            dst[outRow + x] = Texture2DTexels.Canonical(m_Format, new Color32(
+                                FilterByte(a.r, b.r, d.r, e.r, fx, fy),
+                                FilterByte(a.g, b.g, d.g, e.g, fx, fy),
+                                FilterByte(a.b, b.b, d.b, e.b, fx, fy),
+                                FilterByte(a.a, b.a, d.a, e.a, fx, fy)));
                         }
                     }
+                }
+                else
+                {
+                    for (int y = 0; y < h; y++)
+                    {
+                        float sy = (y + 0.5f) * sh / h - 0.5f;
+                        int iy = (int)Math.Floor(sy);
+                        float fy = sy - iy;
+                        int row0 = Math.Clamp(iy, 0, sh - 1) * sw;
+                        int row1 = Math.Clamp(iy + 1, 0, sh - 1) * sw;
+                        int outRow = y * w;
+                        for (int x = 0; x < w; x++)
+                        {
+                            float sx = (x + 0.5f) * sw / w - 0.5f;
+                            int ix = (int)Math.Floor(sx);
+                            float fx = sx - ix;
+                            int x0 = Math.Clamp(ix, 0, sw - 1);
+                            int x1 = Math.Clamp(ix + 1, 0, sw - 1);
+                            var a = Cell(mip - 1, row0 + x0);
+                            var b = Cell(mip - 1, row0 + x1);
+                            var d = Cell(mip - 1, row1 + x0);
+                            var e = Cell(mip - 1, row1 + x1);
+                            SetCell(mip, outRow + x, Texture2DTexels.Canonical(m_Format, new Color32(
+                                FilterByte(a.r, b.r, d.r, e.r, fx, fy),
+                                FilterByte(a.g, b.g, d.g, e.g, fx, fy),
+                                FilterByte(a.b, b.b, d.b, e.b, fx, fy),
+                                FilterByte(a.a, b.a, d.a, e.a, fx, fy))));
+                        }
+                    }
+                }
+            }
+
+            static byte FilterByte(byte av, byte bv, byte dv, byte ev, float fx, float fy)
+            {
+                int top = (int)Math.Floor(av + (bv - av) * fx);
+                int bottom = (int)Math.Floor(dv + (ev - dv) * fx);
+                return (byte)Math.Clamp((int)Math.Floor(top + (bottom - top) * fy), 0, 255);
             }
         }
 
-        Color32[] UploadByteChain()
+        // Shared thread-static upload staging buffers capped at 4 MiB each so dynamic Apply()
+        // allocates 0 bytes in steady state without retaining per-texture duplicate mip chains.
+        const int MaxRetainedUploadByteTexels = 1 << 20; // 4 MiB (Color32)
+        const int MaxRetainedUploadHdrTexels = 1 << 18;  // 4 MiB (Color)
+        [ThreadStatic] internal static Color32[] s_UploadByteScratch;
+        [ThreadStatic] internal static Color[] s_UploadHdrScratch;
+
+        static void TrimUploadByteScratch()
         {
-            if (m_MipCount == 1 && !CellStore) return m_Pixels;
-            int count = 0;
-            for (int mip = 0; mip < m_MipCount; mip++) count += MipWidth(mip) * MipHeight(mip);
-            var result = new Color32[count];
+            if (s_UploadByteScratch != null && s_UploadByteScratch.Length > MaxRetainedUploadByteTexels)
+                s_UploadByteScratch = null;
+        }
+
+        static void TrimUploadHdrScratch()
+        {
+            if (s_UploadHdrScratch != null && s_UploadHdrScratch.Length > MaxRetainedUploadHdrTexels)
+                s_UploadHdrScratch = null;
+        }
+
+        Color32[] UploadByteChain(out int count)
+        {
+            if (m_MipCount == 1 && !CellStore)
+            {
+                count = m_Pixels.Length;
+                return m_Pixels;
+            }
+            int total = 0;
+            for (int mip = 0; mip < m_MipCount; mip++) total += MipWidth(mip) * MipHeight(mip);
+            count = total;
+            var result = s_UploadByteScratch;
+            if (result == null || result.Length < total)
+                s_UploadByteScratch = result = new Color32[total];
             int at = 0;
             for (int mip = 0; mip < m_MipCount; mip++)
             {
@@ -680,12 +905,19 @@ namespace UnityEngine
             return result;
         }
 
-        Color[] UploadHdrChain()
+        Color[] UploadHdrChain(out int count)
         {
-            if (m_MipCount == 1 && !CellStore && FloatChannels >= 3) return m_Hdr;
-            int count = 0;
-            for (int mip = 0; mip < m_MipCount; mip++) count += MipWidth(mip) * MipHeight(mip);
-            var result = new Color[count];
+            if (m_MipCount == 1 && !CellStore && FloatChannels >= 3)
+            {
+                count = m_Hdr.Length;
+                return m_Hdr;
+            }
+            int total = 0;
+            for (int mip = 0; mip < m_MipCount; mip++) total += MipWidth(mip) * MipHeight(mip);
+            count = total;
+            var result = s_UploadHdrScratch;
+            if (result == null || result.Length < total)
+                s_UploadHdrScratch = result = new Color[total];
             int at = 0;
             for (int mip = 0; mip < m_MipCount; mip++)
                 for (int i = 0, n = MipWidth(mip) * MipHeight(mip); i < n; i++)

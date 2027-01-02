@@ -232,6 +232,8 @@ namespace UnityEngine.Tests
                 Assert.False(SkinningNative.TryApplyBlendShapes(1, pos, null, null, new ManagedBlendShapeTerm[1], 1));
                 Assert.False(SkinningNative.TryTransformVertices(1, identity, pos, pos, null, null, null, null, out _));
                 Assert.False(SkinningNative.TryRecalculateNormalsSubmesh(1, pos, new[] { 0, 0, 0 }, 0, pos, true, true));
+                Assert.False(SkinningNative.HasRecalculateTangents);
+                Assert.False(SkinningNative.TryRecalculateTangentsSubmesh(1, pos, pos, new[] { Vector4.zero }, new[] { 0, 0, 0 }, 0, new[] { Vector4.zero }, true, true));
             }
             finally
             {

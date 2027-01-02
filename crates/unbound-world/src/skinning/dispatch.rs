@@ -860,3 +860,300 @@ pub unsafe fn recalculate_normals_submesh(
 
     true
 }
+
+/// Unity's `Mathf.Epsilon * 8` (`float.Epsilon * 8`, i.e., `f32::from_bits(8)`) used in
+/// `Mathf.Approximately(r, 0f)` during `Mesh.RecalculateTangents`.
+const MATHF_APPROX_ZERO_EPSILON: f32 = f32::from_bits(1) * 8.0;
+
+/// Cap retained per-thread tangent accumulator scratch (131,072 verts * 24 bytes = 3 MiB) so
+/// one-off huge meshes do not pin memory permanently while typical dynamic meshes stay zero-alloc.
+const MAX_RETAINED_TANGENT_SCRATCH_VERTS: usize = 131_072;
+
+thread_local! {
+    static TANGENT_ACCUM: std::cell::RefCell<Vec<[f32; 6]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline(always)]
+fn approx_zero(r: f32) -> bool {
+    let ar = r.abs();
+    ar < (1e-6_f32 * ar).max(MATHF_APPROX_ZERO_EPSILON)
+}
+
+#[inline(always)]
+fn buffers_overlap(a: usize, a_bytes: usize, b: usize, b_bytes: usize) -> bool {
+    let Some(a_end) = a.checked_add(a_bytes) else {
+        return true;
+    };
+    let Some(b_end) = b.checked_add(b_bytes) else {
+        return true;
+    };
+    a < b_end && b < a_end
+}
+
+#[inline]
+fn finalize_tangents_slice(
+    accum: &[[f32; 6]],
+    normals: &[[f32; 3]],
+    out_tangents: &mut [[f32; 4]],
+) {
+    debug_assert_eq!(accum.len(), normals.len());
+    debug_assert_eq!(accum.len(), out_tangents.len());
+    for i in 0..accum.len() {
+        // SAFETY: lengths checked equal above.
+        let acc = unsafe { *accum.get_unchecked(i) };
+        let n = unsafe { *normals.get_unchecked(i) };
+        let nx = n[0];
+        let ny = n[1];
+        let nz = n[2];
+        let t1x = acc[0];
+        let t1y = acc[1];
+        let t1z = acc[2];
+        let t2x = acc[3];
+        let t2y = acc[4];
+        let t2z = acc[5];
+
+        let dot_nt1 = nx * t1x + ny * t1y + nz * t1z;
+        let ox = t1x - nx * dot_nt1;
+        let oy = t1y - ny * dot_nt1;
+        let oz = t1z - nz * dot_nt1;
+        let mag = (ox * ox + oy * oy + oz * oz).sqrt();
+        let (tx, ty, tz, w) = if mag > VECTOR3_NORMALIZE_EPSILON {
+            let tx = ox / mag;
+            let ty = oy / mag;
+            let tz = oz / mag;
+            let cx = ny * t1z - nz * t1y;
+            let cy = nz * t1x - nx * t1z;
+            let cz = nx * t1y - ny * t1x;
+            let w = if cx * t2x + cy * t2y + cz * t2z < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            (tx, ty, tz, w)
+        } else {
+            // No direction from the UVs (degenerate or zero) or one along the normal:
+            // the axis of the normal's smallest component made perpendicular to it,
+            // with handedness from cross(normal, tangent) (measured on Unity 6000.0).
+            let ax = nx.abs();
+            let ay = ny.abs();
+            let az = nz.abs();
+            let (axis_x, axis_y, axis_z) = if ax <= ay && ax <= az {
+                (1.0_f32, 0.0_f32, 0.0_f32)
+            } else if ay <= az {
+                (0.0_f32, 1.0_f32, 0.0_f32)
+            } else {
+                (0.0_f32, 0.0_f32, 1.0_f32)
+            };
+            let dot_na = nx * axis_x + ny * axis_y + nz * axis_z;
+            let px = axis_x - nx * dot_na;
+            let py = axis_y - ny * dot_na;
+            let pz = axis_z - nz * dot_na;
+            let pmag = (px * px + py * py + pz * pz).sqrt();
+            let (tx, ty, tz) = if pmag > VECTOR3_NORMALIZE_EPSILON {
+                (px / pmag, py / pmag, pz / pmag)
+            } else {
+                (axis_x, axis_y, axis_z)
+            };
+            let cx = ny * tz - nz * ty;
+            let cy = nz * tx - nx * tz;
+            let cz = nx * ty - ny * tx;
+            let w = if cx + cy + cz > 0.0 { 1.0 } else { -1.0 };
+            (tx, ty, tz, w)
+        };
+        unsafe {
+            *out_tangents.get_unchecked_mut(i) = [tx, ty, tz, w];
+        }
+    }
+}
+
+/// Accumulates Lengyel tangent and bitangent sums for one triangle submesh into a reusable
+/// thread-local scratch buffer and optionally clears (`RECALC_NORMALS_FLAG_CLEAR`) and/or
+/// orthonormalizes into `out_tangents` (`RECALC_NORMALS_FLAG_NORMALIZE`).
+///
+/// Out-of-range triangle indices (after adding `base_vertex`) are safely skipped instead of
+/// indexing out of bounds. Degenerate zero-UV-area triangles contribute `(0, 0, 0)` and vertices
+/// with zero/collinear/NaN tangent fall back to the smallest-normal-component perpendicular axis,
+/// matching Unity's `Mesh.RecalculateTangents`.
+///
+/// # Safety
+/// When `vertex_count > 0`:
+/// - If `index_count >= 3`, `positions` (`vertex_count` `[f32; 3]`), `uvs` (`vertex_count`
+///   `[f32; 4]`), and `indices` (`index_count` `i32`) must be valid readable slices.
+/// - If `RECALC_NORMALS_FLAG_NORMALIZE` is set, `normals` (`vertex_count` `[f32; 3]`) must be
+///   readable and `out_tangents` (`vertex_count` `[f32; 4]`) must be writable and non-aliasing
+///   with all input buffers.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn recalculate_tangents_submesh(
+    vertex_count: u32,
+    positions: *const [f32; 3],
+    normals: *const [f32; 3],
+    uvs: *const [f32; 4],
+    indices: *const i32,
+    index_count: u32,
+    base_vertex: i32,
+    out_tangents: *mut [f32; 4],
+    flags: u32,
+) -> bool {
+    let vcount = vertex_count as usize;
+    if vcount == 0 {
+        return true;
+    }
+    let icount = index_count as usize;
+    let clear = (flags & RECALC_NORMALS_FLAG_CLEAR) != 0;
+    let finalize = (flags & RECALC_NORMALS_FLAG_NORMALIZE) != 0;
+
+    if icount >= 3 && (positions.is_null() || uvs.is_null() || indices.is_null()) {
+        return false;
+    }
+    if finalize {
+        if normals.is_null() || out_tangents.is_null() {
+            return false;
+        }
+        let Some(vec3_bytes) = vcount.checked_mul(std::mem::size_of::<[f32; 3]>()) else {
+            return false;
+        };
+        let Some(vec4_bytes) = vcount.checked_mul(std::mem::size_of::<[f32; 4]>()) else {
+            return false;
+        };
+        let out_addr = out_tangents as usize;
+        if buffers_overlap(normals as usize, vec3_bytes, out_addr, vec4_bytes) {
+            return false;
+        }
+        if icount >= 3
+            && (buffers_overlap(positions as usize, vec3_bytes, out_addr, vec4_bytes)
+                || buffers_overlap(uvs as usize, vec4_bytes, out_addr, vec4_bytes))
+        {
+            return false;
+        }
+    }
+
+    TANGENT_ACCUM.with(|cell| {
+        let mut accum = cell.borrow_mut();
+        if clear {
+            accum.clear();
+            accum.resize(vcount, [0.0; 6]);
+        } else if accum.len() != vcount {
+            return false;
+        }
+
+        if icount >= 3 {
+            let verts = unsafe { std::slice::from_raw_parts(positions, vcount) };
+            let uv_slice = unsafe { std::slice::from_raw_parts(uvs, vcount) };
+            let idxs = unsafe { std::slice::from_raw_parts(indices, icount) };
+            let base = base_vertex as i64;
+            let limit = vcount as u64;
+            let tri_end = (icount / 3) * 3;
+            let mut i = 0usize;
+            while i < tri_end {
+                let a_i = idxs[i] as i64 + base;
+                let b_i = idxs[i + 1] as i64 + base;
+                let c_i = idxs[i + 2] as i64 + base;
+                i += 3;
+                let a = a_i as u64;
+                let b = b_i as u64;
+                let c = c_i as u64;
+                if a >= limit || b >= limit || c >= limit {
+                    continue;
+                }
+                let a = a as usize;
+                let b = b as usize;
+                let c = c as usize;
+                // SAFETY: bounds checked above against `limit == vcount`.
+                let va = unsafe { *verts.get_unchecked(a) };
+                let vb = unsafe { *verts.get_unchecked(b) };
+                let vc = unsafe { *verts.get_unchecked(c) };
+                let uva = unsafe { *uv_slice.get_unchecked(a) };
+                let uvb = unsafe { *uv_slice.get_unchecked(b) };
+                let uvc = unsafe { *uv_slice.get_unchecked(c) };
+
+                let e1x = vb[0] - va[0];
+                let e1y = vb[1] - va[1];
+                let e1z = vb[2] - va[2];
+                let e2x = vc[0] - va[0];
+                let e2y = vc[1] - va[1];
+                let e2z = vc[2] - va[2];
+
+                let s1 = uvb[0] - uva[0];
+                let s2 = uvc[0] - uva[0];
+                let t1 = uvb[1] - uva[1];
+                let t2 = uvc[1] - uva[1];
+
+                let det = s1 * t2 - s2 * t1;
+                let r = if approx_zero(det) { 0.0 } else { 1.0 / det };
+
+                let sx = (e1x * t2 - e2x * t1) * r;
+                let sy = (e1y * t2 - e2y * t1) * r;
+                let sz = (e1z * t2 - e2z * t1) * r;
+                let tx = (e2x * s1 - e1x * s2) * r;
+                let ty = (e2y * s1 - e1y * s2) * r;
+                let tz = (e2z * s1 - e1z * s2) * r;
+
+                unsafe {
+                    let aa = accum.get_unchecked_mut(a);
+                    aa[0] += sx;
+                    aa[1] += sy;
+                    aa[2] += sz;
+                    aa[3] += tx;
+                    aa[4] += ty;
+                    aa[5] += tz;
+                    let ab = accum.get_unchecked_mut(b);
+                    ab[0] += sx;
+                    ab[1] += sy;
+                    ab[2] += sz;
+                    ab[3] += tx;
+                    ab[4] += ty;
+                    ab[5] += tz;
+                    let ac = accum.get_unchecked_mut(c);
+                    ac[0] += sx;
+                    ac[1] += sy;
+                    ac[2] += sz;
+                    ac[3] += tx;
+                    ac[4] += ty;
+                    ac[5] += tz;
+                }
+            }
+        }
+
+        if finalize {
+            let norm_slice = unsafe { std::slice::from_raw_parts(normals, vcount) };
+            let tan_slice = unsafe { std::slice::from_raw_parts_mut(out_tangents, vcount) };
+            let force_single = (flags & RECALC_NORMALS_FLAG_FORCE_SINGLE_THREAD) != 0;
+            let num_chunks = vcount.div_ceil(CHUNK_VERTS);
+            if force_single || vcount < PARALLEL_VERTEX_THRESHOLD || num_chunks <= 1 {
+                finalize_tangents_slice(&accum, norm_slice, tan_slice);
+            } else {
+                #[derive(Clone, Copy)]
+                struct AccumPtr(*const [f32; 6]);
+                #[derive(Clone, Copy)]
+                struct NormConstPtr(*const [f32; 3]);
+                #[derive(Clone, Copy)]
+                struct TanOutPtr(*mut [f32; 4]);
+                unsafe impl Send for AccumPtr {}
+                unsafe impl Sync for AccumPtr {}
+                unsafe impl Send for NormConstPtr {}
+                unsafe impl Sync for NormConstPtr {}
+                unsafe impl Send for TanOutPtr {}
+                unsafe impl Sync for TanOutPtr {}
+
+                let ap = AccumPtr(accum.as_ptr());
+                let np = NormConstPtr(normals);
+                let tp = TanOutPtr(out_tangents);
+                unbound_jobs::parallel_for(num_chunks, |c| {
+                    let (AccumPtr(a_ptr), NormConstPtr(n_ptr), TanOutPtr(t_ptr)) = (ap, np, tp);
+                    let start = c * CHUNK_VERTS;
+                    let len = (vcount - start).min(CHUNK_VERTS);
+                    let a_chunk = unsafe { std::slice::from_raw_parts(a_ptr.add(start), len) };
+                    let n_chunk = unsafe { std::slice::from_raw_parts(n_ptr.add(start), len) };
+                    let t_chunk = unsafe { std::slice::from_raw_parts_mut(t_ptr.add(start), len) };
+                    finalize_tangents_slice(a_chunk, n_chunk, t_chunk);
+                });
+            }
+            if accum.capacity() > MAX_RETAINED_TANGENT_SCRATCH_VERTS {
+                accum.clear();
+                accum.shrink_to(MAX_RETAINED_TANGENT_SCRATCH_VERTS);
+            }
+        }
+
+        true
+    })
+}

@@ -1,7 +1,7 @@
 use crate::hierarchy::TransformHierarchyHeader;
 
 /// Version of [`SkinningApi`]; both Rust and managed sides verify this before installing.
-pub const SKINNING_API_VERSION: u32 = 4;
+pub const SKINNING_API_VERSION: u32 = 5;
 
 /// Flags for [`SkinningApi::recalculate_normals_submesh`].
 pub const RECALC_NORMALS_FLAG_CLEAR: u32 = 1 << 0;
@@ -361,6 +361,22 @@ pub struct SkinningApi {
         index_count: u32,
         base_vertex: i32,
         out_normals: *mut [f32; 3],
+        flags: u32,
+    ) -> i32,
+
+    /// Accumulates Lengyel tangent/bitangent sums for one triangle submesh and optionally clears
+    /// (`RECALC_NORMALS_FLAG_CLEAR`) and/or orthonormalizes into `out_tangents`
+    /// (`RECALC_NORMALS_FLAG_NORMALIZE`) with Unity's perpendicular fallback and handedness.
+    /// Returns 1 on success, 0 on invalid arguments.
+    pub recalculate_tangents_submesh: extern "C" fn(
+        vertex_count: u32,
+        positions: *const [f32; 3],
+        normals: *const [f32; 3],
+        uvs: *const [f32; 4],
+        indices: *const i32,
+        index_count: u32,
+        base_vertex: i32,
+        out_tangents: *mut [f32; 4],
         flags: u32,
     ) -> i32,
 }

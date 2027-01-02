@@ -6,7 +6,8 @@ use super::bones::{
     assemble_bone_matrices_from_transforms,
 };
 use super::dispatch::{
-    cpu_has_avx2, recalculate_normals_submesh, skin_batch, skin_mesh, transform_vertices,
+    cpu_has_avx2, recalculate_normals_submesh, recalculate_tangents_submesh, skin_batch, skin_mesh,
+    transform_vertices,
 };
 use super::retained::{
     NativeSkinOutput, execute_retained_batch, reset_retained_store, skin_store, upsert_source_inner,
@@ -47,6 +48,7 @@ static SKINNING_API: SkinningApi = SkinningApi {
     reset_retained: ffi_reset_retained,
     assemble_bone_matrices_batch: ffi_assemble_bone_matrices_batch,
     recalculate_normals_submesh: ffi_recalculate_normals_submesh,
+    recalculate_tangents_submesh: ffi_recalculate_tangents_submesh,
 };
 
 pub fn api() -> &'static SkinningApi {
@@ -416,6 +418,36 @@ extern "C" fn ffi_recalculate_normals_submesh(
                 index_count,
                 base_vertex,
                 out_normals,
+                flags,
+            )
+        };
+        i32::from(ok)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn ffi_recalculate_tangents_submesh(
+    vertex_count: u32,
+    positions: *const [f32; 3],
+    normals: *const [f32; 3],
+    uvs: *const [f32; 4],
+    indices: *const i32,
+    index_count: u32,
+    base_vertex: i32,
+    out_tangents: *mut [f32; 4],
+    flags: u32,
+) -> i32 {
+    ffi_guard!("skin_recalculate_tangents_submesh", 0, {
+        let ok = unsafe {
+            recalculate_tangents_submesh(
+                vertex_count,
+                positions,
+                normals,
+                uvs,
+                indices,
+                index_count,
+                base_vertex,
+                out_tangents,
                 flags,
             )
         };

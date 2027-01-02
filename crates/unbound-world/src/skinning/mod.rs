@@ -38,7 +38,10 @@ pub use bones::{
     assemble_bone_matrices_batch, assemble_bone_matrices_from_skeleton,
     assemble_bone_matrices_from_transforms, mat4_mul,
 };
-pub use dispatch::{recalculate_normals_submesh, skin_batch, skin_mesh, transform_vertices};
+pub use dispatch::{
+    recalculate_normals_submesh, recalculate_tangents_submesh, skin_batch, skin_mesh,
+    transform_vertices,
+};
 pub use ffi::api;
 pub use retained::{
     DeformedOutputSnapshot, reset_retained_store, snapshot_deformed_output, with_deformed_output,

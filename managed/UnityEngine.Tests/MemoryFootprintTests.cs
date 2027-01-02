@@ -202,7 +202,8 @@ namespace UnityEngine.Tests
         [Fact]
         public void MeshSyncTrimsOversizedUploadIndexScratch()
         {
-            var mesh = new Mesh { indexFormat = IndexFormat.UInt32 };
+            var single = new Mesh { indexFormat = IndexFormat.UInt32 };
+            var multi = new Mesh { indexFormat = IndexFormat.UInt32 };
             try
             {
                 const int verts = 24000;
@@ -210,15 +211,28 @@ namespace UnityEngine.Tests
                 var v = new Vector3[verts];
                 var idx = new int[indicesCount];
                 for (int i = 0; i < indicesCount; i++) idx[i] = i % verts;
-                mesh.vertices = v;
-                mesh.triangles = idx;
-                mesh.Sync();
-                // Oversized thread-static upload scratch must be trimmed after Sync.
+
+                // Single-submesh meshes pin s0.Indices directly and never allocate s_UploadIndices.
+                Mesh.s_UploadIndices = null;
+                single.vertices = v;
+                single.triangles = idx;
+                single.Sync();
+                Assert.Null(Mesh.s_UploadIndices);
+
+                // Multi-submesh meshes (> 65536 total indices) allocate s_UploadIndices and trim it after Sync.
+                var half = new int[indicesCount / 2];
+                for (int i = 0; i < half.Length; i++) half[i] = i % verts;
+                multi.vertices = v;
+                multi.subMeshCount = 2;
+                multi.SetTriangles(half, 0);
+                multi.SetTriangles(half, 1);
+                multi.Sync();
                 Assert.Null(Mesh.s_UploadIndices);
             }
             finally
             {
-                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(single);
+                Object.DestroyImmediate(multi);
             }
         }
 
