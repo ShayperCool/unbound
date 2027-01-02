@@ -23,6 +23,7 @@ namespace UnityEngine.Tests
         readonly SceneData[] previousScenes = SceneRegistry.Loaded.ToArray();
         readonly SceneData previousActive = SceneRegistry.Active;
         readonly bool playing = Session.IsPlaying, interactive = Session.InteractiveEditMode, started = Session.StartedInEditMode;
+        readonly bool playModeEntry = AnimationSystem.IsPlayModeEntry;
 
         public EditorSceneSafetyTests()
         {
@@ -49,6 +50,8 @@ namespace UnityEngine.Tests
             Session.IsPlaying = playing;
             Session.InteractiveEditMode = interactive;
             Session.StartedInEditMode = started;
+            if (playModeEntry) AnimationSystem.BeginPlayMode();
+            else AnimationSystem.EndPlayModeEntry();
             ProjectInfo.ProjectPath = previousRoot;
             ProjectInfo.UnboundDirectoryPath = previousData;
             AssetDatabase.Invalidate();

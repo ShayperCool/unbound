@@ -425,6 +425,7 @@ namespace UnityEngine.Tests
             using var pin = TestRelease.Pin(TestRelease.Measured);
             bool wasPlaying = EditorSession.IsPlaying;
             bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasPlayModeEntry = AnimationSystem.IsPlayModeEntry;
             bool wasEnabled = EditorSettings.enterPlayModeOptionsEnabled;
             var wasOptions = EditorSettings.enterPlayModeOptions;
             var originalLogger = Debug.unityLogger.logHandler;
@@ -477,6 +478,8 @@ namespace UnityEngine.Tests
                 ProjectInfo.ProjectPath = prevProjectPath;
                 EditorSettings.enterPlayModeOptionsEnabled = wasEnabled;
                 EditorSettings.enterPlayModeOptions = wasOptions;
+                if (wasPlayModeEntry) AnimationSystem.BeginPlayMode();
+                else AnimationSystem.EndPlayModeEntry();
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSession.IsPlaying = wasPlaying;
                 try { System.IO.Directory.Delete(tempProject, true); } catch { }
@@ -571,6 +574,7 @@ namespace UnityEngine.Tests
             using var pin = TestRelease.Pin(TestRelease.Measured);
             bool wasPlaying = EditorSession.IsPlaying;
             bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasPlayModeEntry = AnimationSystem.IsPlayModeEntry;
             bool wasEnabled = EditorSettings.enterPlayModeOptionsEnabled;
             var wasOptions = EditorSettings.enterPlayModeOptions;
             var originalReader = SceneLoader.DocumentReader;
@@ -640,9 +644,36 @@ namespace UnityEngine.Tests
                 ProjectInfo.ProjectPath = prevProjectPath;
                 EditorSettings.enterPlayModeOptionsEnabled = wasEnabled;
                 EditorSettings.enterPlayModeOptions = wasOptions;
+                if (wasPlayModeEntry) AnimationSystem.BeginPlayMode();
+                else AnimationSystem.EndPlayModeEntry();
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSession.IsPlaying = wasPlaying;
                 try { System.IO.Directory.Delete(tempProject, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void VirtualPlayerEnterPlayModeTestsRestorePlayModeEntryForSubsequentPlayableUpdates()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            bool wasPlayModeEntry = AnimationSystem.IsPlayModeEntry;
+            try
+            {
+                AnimationSystem.EndPlayModeEntry();
+                VirtualPlayerEnterPlayModeStagesDocumentsBeforeExitingEditMode();
+                Assert.False(AnimationSystem.IsPlayModeEntry);
+
+                VirtualPlayerPostExitingEditModeFailureLogsWarningAndKeepsLiveScene();
+                Assert.False(AnimationSystem.IsPlayModeEntry);
+
+                using var clockTests = new PlayableCullingClockTests();
+                clockTests.InThePlayerLoopAScriptOutputsClipIsDoneBeforeTheFrameEnds(scriptOutput: false);
+                clockTests.InThePlayerLoopAScriptOutputsClipIsDoneBeforeTheFrameEnds(scriptOutput: true);
+            }
+            finally
+            {
+                if (wasPlayModeEntry) AnimationSystem.BeginPlayMode();
+                else AnimationSystem.EndPlayModeEntry();
             }
         }
 
@@ -652,6 +683,7 @@ namespace UnityEngine.Tests
             using var pin = TestRelease.Pin(TestRelease.Measured);
             bool wasPlaying = EditorSession.IsPlaying;
             bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasPlayModeEntry = AnimationSystem.IsPlayModeEntry;
             bool wasEnabled = EditorSettings.enterPlayModeOptionsEnabled;
             var wasOptions = EditorSettings.enterPlayModeOptions;
             var originalReader = SceneLoader.DocumentReader;
@@ -878,6 +910,8 @@ namespace UnityEngine.Tests
                 ProjectInfo.ProjectPath = prevProjectPath;
                 EditorSettings.enterPlayModeOptionsEnabled = wasEnabled;
                 EditorSettings.enterPlayModeOptions = wasOptions;
+                if (wasPlayModeEntry) AnimationSystem.BeginPlayMode();
+                else AnimationSystem.EndPlayModeEntry();
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSession.IsPlaying = wasPlaying;
                 try { System.IO.Directory.Delete(tempProject, true); } catch { }

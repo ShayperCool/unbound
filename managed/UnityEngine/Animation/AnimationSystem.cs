@@ -25,6 +25,7 @@ namespace Unbound.Runtime
         // This is an animation time-source interval, not a delay attached to a new player:
         // already explicitly evaluated controllers also receive the zero-time evaluation.
         static bool s_PlayModeEntry;
+        internal static bool IsPlayModeEntry => s_PlayModeEntry;
         internal static void BeginPlayMode() => s_PlayModeEntry = true;
         internal static void EndPlayModeEntry() => s_PlayModeEntry = false;
 

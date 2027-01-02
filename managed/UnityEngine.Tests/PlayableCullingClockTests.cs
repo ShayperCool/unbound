@@ -324,7 +324,9 @@ namespace UnityEngine.Tests
             }
             graph.Play();
             float delta = Time.s_DeltaTime;
+            bool inFixed = Time.s_InFixedTimeStep;
             Time.s_DeltaTime = 0.1f;
+            Time.s_InFixedTimeStep = false;
             try
             {
                 for (int frame = 0; frame < 2; frame++)
@@ -338,7 +340,11 @@ namespace UnityEngine.Tests
                 PlayableGraphData.LateUpdate();
                 Assert.True(clip.IsDone());
             }
-            finally { Time.s_DeltaTime = delta; }
+            finally
+            {
+                Time.s_DeltaTime = delta;
+                Time.s_InFixedTimeStep = inFixed;
+            }
         }
 
         /// <summary>25 evaluations of 0.02f put a 0.5 s loop at 0.4999999888 s, which the clip
@@ -382,7 +388,10 @@ namespace UnityEngine.Tests
             AnimationPlayableOutput.Create(graph, "animation", animator).SetSourcePlayable(plain);
             graph.Play();
             float delta = Time.s_DeltaTime;
+            bool inFixed = Time.s_InFixedTimeStep;
+            bool prevPlayModeEntry = AnimationSystem.IsPlayModeEntry;
             Time.s_DeltaTime = (float)Step;
+            Time.s_InFixedTimeStep = false;
             AnimationSystem.BeginPlayMode();
             try
             {
@@ -396,8 +405,10 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                AnimationSystem.EndPlayModeEntry();
+                if (prevPlayModeEntry) AnimationSystem.BeginPlayMode();
+                else AnimationSystem.EndPlayModeEntry();
                 Time.s_DeltaTime = delta;
+                Time.s_InFixedTimeStep = inFixed;
             }
         }
 

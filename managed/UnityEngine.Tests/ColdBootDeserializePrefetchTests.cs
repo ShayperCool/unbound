@@ -573,28 +573,127 @@ namespace UnityEngine.Tests
         // Goal 4: Standalone Boot starts prefetch early & flushes GfxStream before AfterSceneLoad
         // ------------------------------------------------------------------
 
-        static (SynchronizationContext? Sync, int MainThreadId, bool Booted, bool DeferFirstEof) CaptureBootDriverState()
+        sealed class BootDriverSnapshot
         {
-            var flags = BindingFlags.Static | BindingFlags.NonPublic;
-            bool booted = (bool)typeof(PlayerLoopDriver).GetField("s_Booted", flags)!.GetValue(null)!;
-            bool deferEof = (bool)typeof(PlayerLoopDriver).GetField("s_DeferFirstEndOfFrame", flags)!.GetValue(null)!;
-            return (SynchronizationContext.Current, PlayerLoopDriver.s_MainThreadId, booted, deferEof);
-        }
+            static readonly BindingFlags StaticNonPublic = BindingFlags.Static | BindingFlags.NonPublic;
+            static readonly FieldInfo BootedField = typeof(PlayerLoopDriver).GetField("s_Booted", StaticNonPublic)!;
+            static readonly FieldInfo DeferEofField = typeof(PlayerLoopDriver).GetField("s_DeferFirstEndOfFrame", StaticNonPublic)!;
+            static readonly FieldInfo CrtLastUpdateFrameField = typeof(CustomRenderTextureManager).GetField("s_LastUpdateFrame", StaticNonPublic)!;
+            static readonly FieldInfo PlayerPrefsValuesField = typeof(PlayerPrefs).GetField("s_Values", StaticNonPublic)!;
+            static readonly FieldInfo PlayerPrefsDirtyField = typeof(PlayerPrefs).GetField("s_Dirty", StaticNonPublic)!;
+            static readonly FieldInfo IdentifiersIdField = typeof(UnityEngine.Identifiers.Identifiers).GetField("s_Id", StaticNonPublic)!;
+            static readonly FieldInfo CrashCaptureField = typeof(UnityEngine.CrashReportHandler.CrashReportHandler).GetField("s_Capture", StaticNonPublic)!;
+            static readonly FieldInfo CrashLogBufferField = typeof(UnityEngine.CrashReportHandler.CrashReportHandler).GetField("s_LogBuffer", StaticNonPublic)!;
+            static readonly FieldInfo[] AnalyticsFields = CaptureMutableStaticFields(typeof(UnityEngine.Analytics.AnalyticsSessionInfo));
+            static readonly FieldInfo[] TimePrimitiveFields = CaptureMutablePrimitiveStaticFields(typeof(Time));
 
-        static void RestoreBootDriverState((SynchronizationContext? Sync, int MainThreadId, bool Booted, bool DeferFirstEof) prev)
-        {
-            var flags = BindingFlags.Static | BindingFlags.NonPublic;
-            SynchronizationContext.SetSynchronizationContext(prev.Sync);
-            PlayerLoopDriver.s_MainThreadId = prev.MainThreadId;
-            typeof(PlayerLoopDriver).GetField("s_Booted", flags)!.SetValue(null, prev.Booted);
-            typeof(PlayerLoopDriver).GetField("s_DeferFirstEndOfFrame", flags)!.SetValue(null, prev.DeferFirstEof);
-            SceneRegistry.ResetToUntitled();
+            readonly SynchronizationContext? m_Sync;
+            readonly int m_MainThreadId;
+            readonly bool m_Booted;
+            readonly bool m_DeferFirstEof;
+            readonly bool m_PlayModeEntry;
+            readonly int m_CrtLastUpdateFrame;
+            readonly bool m_IsFocused;
+            readonly bool m_IsPlaying;
+            readonly bool m_StartedInEditMode;
+            readonly string m_GlobalRenderPipeline;
+            readonly string? m_PlayerPrefsPath;
+            readonly Dictionary<string, object>? m_PlayerPrefsValues;
+            readonly bool m_PlayerPrefsDirty;
+            readonly object? m_IdentifiersId;
+            readonly object? m_CrashCapture;
+            readonly object? m_CrashLogBuffer;
+            readonly object?[] m_AnalyticsValues;
+            readonly object[] m_TimeValues;
+
+            static FieldInfo[] CaptureMutablePrimitiveStaticFields(Type type)
+            {
+                var list = new List<FieldInfo>();
+                foreach (var field in type.GetFields(StaticNonPublic))
+                    if (!field.IsInitOnly && !field.IsLiteral && field.FieldType.IsPrimitive)
+                        list.Add(field);
+                return list.ToArray();
+            }
+
+            static FieldInfo[] CaptureMutableStaticFields(Type type)
+            {
+                var list = new List<FieldInfo>();
+                foreach (var field in type.GetFields(StaticNonPublic))
+                {
+                    if (field.IsInitOnly || field.IsLiteral) continue;
+                    if (field.FieldType.IsPrimitive || field.FieldType.IsEnum || field.FieldType == typeof(string))
+                        list.Add(field);
+                }
+                return list.ToArray();
+            }
+
+            BootDriverSnapshot()
+            {
+                m_Sync = SynchronizationContext.Current;
+                m_MainThreadId = PlayerLoopDriver.s_MainThreadId;
+                m_Booted = (bool)BootedField.GetValue(null)!;
+                m_DeferFirstEof = (bool)DeferEofField.GetValue(null)!;
+                m_PlayModeEntry = AnimationSystem.IsPlayModeEntry;
+                m_CrtLastUpdateFrame = (int)CrtLastUpdateFrameField.GetValue(null)!;
+                m_IsFocused = Application.isFocused;
+                m_IsPlaying = EditorSession.IsPlaying;
+                m_StartedInEditMode = EditorSession.StartedInEditMode;
+                m_GlobalRenderPipeline = Shader.globalRenderPipeline;
+                m_PlayerPrefsPath = ProjectInfo.PlayerPrefsPath;
+                var prefs = (Dictionary<string, object>?)PlayerPrefsValuesField.GetValue(null);
+                m_PlayerPrefsValues = prefs != null ? new Dictionary<string, object>(prefs) : null;
+                m_PlayerPrefsDirty = (bool)PlayerPrefsDirtyField.GetValue(null)!;
+                m_IdentifiersId = IdentifiersIdField.GetValue(null);
+                m_CrashCapture = CrashCaptureField.GetValue(null);
+                m_CrashLogBuffer = CrashLogBufferField.GetValue(null);
+                m_AnalyticsValues = new object?[AnalyticsFields.Length];
+                for (int i = 0; i < AnalyticsFields.Length; i++)
+                    m_AnalyticsValues[i] = AnalyticsFields[i].GetValue(null);
+                m_TimeValues = new object[TimePrimitiveFields.Length];
+                for (int i = 0; i < TimePrimitiveFields.Length; i++)
+                    m_TimeValues[i] = TimePrimitiveFields[i].GetValue(null)!;
+            }
+
+            internal static BootDriverSnapshot CaptureAndIsolatePrefs()
+            {
+                var snapshot = new BootDriverSnapshot();
+                // Keep AnalyticsSessionInfo.BeginPlaySession() from touching the host's PlayerPrefs file.
+                PlayerPrefsValuesField.SetValue(null, new Dictionary<string, object>());
+                PlayerPrefsDirtyField.SetValue(null, false);
+                return snapshot;
+            }
+
+            internal void Restore()
+            {
+                SynchronizationContext.SetSynchronizationContext(m_Sync);
+                PlayerLoopDriver.s_MainThreadId = m_MainThreadId;
+                BootedField.SetValue(null, m_Booted);
+                DeferEofField.SetValue(null, m_DeferFirstEof);
+                if (m_PlayModeEntry) AnimationSystem.BeginPlayMode();
+                else AnimationSystem.EndPlayModeEntry();
+                CrtLastUpdateFrameField.SetValue(null, m_CrtLastUpdateFrame);
+                Application.Internal_SetFocusState(m_IsFocused);
+                EditorSession.IsPlaying = m_IsPlaying;
+                EditorSession.StartedInEditMode = m_StartedInEditMode;
+                Shader.globalRenderPipeline = m_GlobalRenderPipeline;
+                ProjectInfo.PlayerPrefsPath = m_PlayerPrefsPath;
+                PlayerPrefsValuesField.SetValue(null, m_PlayerPrefsValues);
+                PlayerPrefsDirtyField.SetValue(null, m_PlayerPrefsDirty);
+                IdentifiersIdField.SetValue(null, m_IdentifiersId);
+                CrashCaptureField.SetValue(null, m_CrashCapture);
+                CrashLogBufferField.SetValue(null, m_CrashLogBuffer);
+                for (int i = 0; i < AnalyticsFields.Length; i++)
+                    AnalyticsFields[i].SetValue(null, m_AnalyticsValues[i]);
+                for (int i = 0; i < TimePrimitiveFields.Length; i++)
+                    TimePrimitiveFields[i].SetValue(null, m_TimeValues[i]);
+                SceneRegistry.ResetToUntitled();
+            }
         }
 
         [Fact]
         public void BootStandaloneStartsPrefetchBeforeSceneLoadAndFlushesPendingGfxStreamBeforePlayModeStart()
         {
-            var prevDriverState = CaptureBootDriverState();
+            var prevDriverState = BootDriverSnapshot.CaptureAndIsolatePrefs();
             var prevHooks = EditorHooks.Current;
             var prevCall = Native.CallOverride;
             var prevDocLoader = Native.DocumentLoaderOverride;
@@ -680,6 +779,7 @@ namespace UnityEngine.Tests
                 // Control A: Non-standalone Boot skips the standalone-only early GfxStream.Flush() guard.
                 events.Clear();
                 EditorHooks.Register(StandaloneEditorHooks.Instance);
+                EditorSession.IsPlaying = true;
                 ProjectInfo.IsAndroidPlayer = false;
                 ProjectInfo.IsDesktopPlayer = false;
                 ProjectInfo.IsIosPlayer = false;
@@ -731,9 +831,56 @@ namespace UnityEngine.Tests
                 ProjectInfo.IsDesktopPlayer = prevDesktop;
                 ProjectInfo.IsIosPlayer = prevIos;
                 AssetDatabaseRuntime.ClearInfoCache();
-                GfxStream.Flush();
                 EditorHooks.Register(prevHooks);
-                RestoreBootDriverState(prevDriverState);
+                prevDriverState.Restore();
+                GfxStream.Flush();
+            }
+        }
+
+        [Fact]
+        public void BootStandaloneCleanupRestoresPlayModeEntryAndTimeForSubsequentPlayableUpdates()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var flags = BindingFlags.Static | BindingFlags.NonPublic;
+            var crtLastFrameField = typeof(CustomRenderTextureManager).GetField("s_LastUpdateFrame", flags)!;
+            var analyticsStateField = typeof(UnityEngine.Analytics.AnalyticsSessionInfo).GetField("s_State", flags)!;
+            var analyticsCountField = typeof(UnityEngine.Analytics.AnalyticsSessionInfo).GetField("s_Count", flags)!;
+            bool entryBefore = AnimationSystem.IsPlayModeEntry;
+            float deltaBefore = Time.s_DeltaTime;
+            bool playClockBefore = Time.s_PlayClockStarted;
+            int crtLastFrameBefore = (int)crtLastFrameField.GetValue(null)!;
+            var analyticsStateBefore = analyticsStateField.GetValue(null);
+            var analyticsCountBefore = analyticsCountField.GetValue(null);
+            try
+            {
+                AnimationSystem.EndPlayModeEntry();
+                Time.s_DeltaTime = 0.25f;
+                Time.s_PlayClockStarted = false;
+                crtLastFrameField.SetValue(null, 42);
+
+                BootStandaloneStartsPrefetchBeforeSceneLoadAndFlushesPendingGfxStreamBeforePlayModeStart();
+
+                Assert.False(AnimationSystem.IsPlayModeEntry);
+                Assert.Equal(0.1, AnimationSystem.AutomaticFrameDelta(0.1));
+                Assert.Equal(0.25f, Time.s_DeltaTime);
+                Assert.False(Time.s_PlayClockStarted);
+                Assert.Equal(42, (int)crtLastFrameField.GetValue(null)!);
+                Assert.Equal(analyticsStateBefore, analyticsStateField.GetValue(null));
+                Assert.Equal(analyticsCountBefore, analyticsCountField.GetValue(null));
+
+                // Reproduces the exact cross-test sequence that failed when PlayableCullingClockTests
+                // ran after ColdBootDeserializePrefetchTests in the managed test suite.
+                using var clockTests = new PlayableCullingClockTests();
+                clockTests.InThePlayerLoopAScriptOutputsClipIsDoneBeforeTheFrameEnds(scriptOutput: false);
+                clockTests.InThePlayerLoopAScriptOutputsClipIsDoneBeforeTheFrameEnds(scriptOutput: true);
+            }
+            finally
+            {
+                if (entryBefore) AnimationSystem.BeginPlayMode();
+                else AnimationSystem.EndPlayModeEntry();
+                Time.s_DeltaTime = deltaBefore;
+                Time.s_PlayClockStarted = playClockBefore;
+                crtLastFrameField.SetValue(null, crtLastFrameBefore);
             }
         }
     }
