@@ -291,13 +291,18 @@ namespace UnityEngine
             if (!existsOnDisk && !androidDirect)
                 return Request(LoadFromFile_Internal(path, crc, offset, async: true));
 
-            long stageStart = StageProfile.BeginTimestamp();
             string fullPath = androidDirect ? path : Path.GetFullPath(path);
+            return EnqueueAsyncBundleLoad(path, () => PrepareFileLoadOffMainThread(path, fullPath, crc, offset, androidDirect));
+        }
+
+        static AssetBundleCreateRequest EnqueueAsyncBundleLoad(string description, Func<PreparedFileLoad> prepareOffMain)
+        {
+            long stageStart = StageProfile.BeginTimestamp();
             var pending = new PendingFileLoad();
             lock (s_PendingFileLoads) s_PendingFileLoads.Add(pending);
             var task = System.Threading.Tasks.Task.Run(() =>
             {
-                var prepared = PrepareFileLoadOffMainThread(path, fullPath, crc, offset, androidDirect);
+                var prepared = prepareOffMain();
                 pending.SetPrepared(prepared);
             });
 
@@ -321,11 +326,11 @@ namespace UnityEngine
                 {
                     lock (s_PendingFileLoads) s_PendingFileLoads.Remove(pending);
                     pending.Discard();
-                    Debug.LogError($"Failed to read data for the AssetBundle '{path}'. ({e.Message})");
+                    Debug.LogError($"Failed to read data for the AssetBundle '{description}'. ({e.Message})");
                     state.AssetBundle = null;
                     state.CompletionProgress = 0f;
                     if (stageStart != 0L)
-                        StageProfile.EmitAssetBundleLoad(path, async: true, StageProfile.ElapsedMsSince(stageStart));
+                        StageProfile.EmitAssetBundleLoad(description, async: true, StageProfile.ElapsedMsSince(stageStart));
                     return;
                 }
                 lock (s_PendingFileLoads) s_PendingFileLoads.Remove(pending);
@@ -334,14 +339,14 @@ namespace UnityEngine
                     state.AssetBundle = null;
                     state.CompletionProgress = 0f;
                     if (stageStart != 0L)
-                        StageProfile.EmitAssetBundleLoad(path, async: true, StageProfile.ElapsedMsSince(stageStart));
+                        StageProfile.EmitAssetBundleLoad(description, async: true, StageProfile.ElapsedMsSince(stageStart));
                     return;
                 }
-                var bundle = FinalizePreparedFileLoadOnMainThread(prepared, path);
+                var bundle = FinalizePreparedFileLoadOnMainThread(prepared, description);
                 state.AssetBundle = bundle;
                 state.CompletionProgress = bundle == null ? 0f : 1f;
                 if (stageStart != 0L)
-                    StageProfile.EmitAssetBundleLoad(path, async: true, StageProfile.ElapsedMsSince(stageStart));
+                    StageProfile.EmitAssetBundleLoad(description, async: true, StageProfile.ElapsedMsSince(stageStart));
             };
             var request = AsyncOperation.BindState(new AssetBundleCreateRequest(), state, completionProgress: 1f);
             AsyncOperations.CompleteAsAssetLoad(request);
@@ -418,28 +423,21 @@ namespace UnityEngine
             internal List<(string File, List<YDocument> Docs)> HeaderDocs;
             internal bool MissingFile;
             internal bool InvalidHeader;
+            internal bool InvalidMemoryArchive;
+            internal bool InvalidStreamArchive;
             internal bool AndroidDirect;
             internal string OpenError;
             internal string ReadContentsError;
         }
 
-        static PreparedFileLoad PrepareFileLoadOffMainThread(
-            string path, string fullPath, uint crc, ulong offset, bool androidDirect)
+        static PreparedFileLoad OpenAndReadHeadersOffMainThread(
+            string responseJson, bool androidDirect)
         {
-            if (!androidDirect)
-            {
-                if (!File.Exists(fullPath))
-                    return new PreparedFileLoad { MissingFile = true };
-                if (!LoadErrors.IsArchive(fullPath, offset))
-                    return new PreparedFileLoad { InvalidHeader = true };
-            }
-            string escapedPath = JsonEncodedText.Encode(fullPath).ToString();
-            string requestJson = $"{{\"path\":\"{escapedPath}\",\"offset\":{offset},\"crc\":{crc}}}";
             ulong id = 0;
             List<string> files;
             try
             {
-                using var doc = JsonDocument.Parse(Native.Call("bundle-open", requestJson));
+                using var doc = JsonDocument.Parse(responseJson);
                 var info = doc.RootElement;
                 id = info.GetProperty("id").GetUInt64();
                 files = new List<string>();
@@ -459,8 +457,7 @@ namespace UnityEngine
             }
             catch (Exception e)
             {
-                try { Native.Call("bundle-close", $"{{\"id\":{id}}}"); }
-                catch (Exception) { }
+                CloseNativeQuietly(id);
                 return new PreparedFileLoad { ReadContentsError = e.Message };
             }
 
@@ -470,6 +467,70 @@ namespace UnityEngine
                 Files = files,
                 HeaderDocs = headerDocs,
             };
+        }
+
+        static PreparedFileLoad PrepareBytesLoadOffMainThread(
+            ReadOnlySpan<byte> binary, uint crc, bool fromStream)
+        {
+            if (!LoadErrors.IsArchive(binary))
+            {
+                return fromStream
+                    ? new PreparedFileLoad { InvalidStreamArchive = true }
+                    : new PreparedFileLoad { InvalidMemoryArchive = true };
+            }
+            string responseJson;
+            try
+            {
+                responseJson = Native.HasCallBinary
+                    ? Native.CallBinary("bundle-open", $"{{\"crc\":{crc}}}", binary, out _)
+                    : Native.Call("bundle-open", $"{{\"data\":\"{Convert.ToBase64String(binary)}\",\"crc\":{crc}}}");
+            }
+            catch (Exception e)
+            {
+                return new PreparedFileLoad { OpenError = e.Message };
+            }
+            return OpenAndReadHeadersOffMainThread(responseJson, androidDirect: false);
+        }
+
+        static PreparedFileLoad PrepareStreamLoadOffMainThread(Stream stream, uint crc)
+        {
+            int initialCapacity = 0;
+            if (stream.CanSeek)
+            {
+                long remaining = stream.Length - stream.Position;
+                if (remaining > 0 && remaining <= int.MaxValue)
+                    initialCapacity = (int)remaining;
+            }
+            using var memory = initialCapacity > 0 ? new MemoryStream(initialCapacity) : new MemoryStream();
+            stream.CopyTo(memory);
+            ReadOnlySpan<byte> binary = memory.TryGetBuffer(out var seg)
+                ? new ReadOnlySpan<byte>(seg.Array, seg.Offset, seg.Count)
+                : memory.ToArray();
+            return PrepareBytesLoadOffMainThread(binary, crc, fromStream: true);
+        }
+
+        static PreparedFileLoad PrepareFileLoadOffMainThread(
+            string path, string fullPath, uint crc, ulong offset, bool androidDirect)
+        {
+            if (!androidDirect)
+            {
+                if (!File.Exists(fullPath))
+                    return new PreparedFileLoad { MissingFile = true };
+                if (!LoadErrors.IsArchive(fullPath, offset))
+                    return new PreparedFileLoad { InvalidHeader = true };
+            }
+            string escapedPath = JsonEncodedText.Encode(fullPath).ToString();
+            string requestJson = $"{{\"path\":\"{escapedPath}\",\"offset\":{offset},\"crc\":{crc}}}";
+            string responseJson;
+            try
+            {
+                responseJson = Native.Call("bundle-open", requestJson);
+            }
+            catch (Exception e)
+            {
+                return new PreparedFileLoad { AndroidDirect = androidDirect, OpenError = e.Message };
+            }
+            return OpenAndReadHeadersOffMainThread(responseJson, androidDirect);
         }
 
         internal static List<(string File, List<YDocument> Docs)> ReadHeaderDocumentsOffMainThread(
@@ -508,6 +569,16 @@ namespace UnityEngine
             if (prepared.InvalidHeader)
             {
                 LoadErrors.Unreadable($"Unable to read header from archive file: {path}", Path.GetFileName(path));
+                return null;
+            }
+            if (prepared.InvalidMemoryArchive)
+            {
+                Debug.LogError($"Failed to decompress data for the AssetBundle '{LoadErrors.Memory}'.");
+                return null;
+            }
+            if (prepared.InvalidStreamArchive)
+            {
+                LoadErrors.Unreadable("Unable to read header from archive file: ", LoadErrors.Stream);
                 return null;
             }
             if (prepared.OpenError != null)
@@ -554,14 +625,38 @@ namespace UnityEngine
 
         public static AssetBundleCreateRequest LoadFromMemoryAsync(byte[] binary) => LoadFromMemoryAsync(binary, 0);
         public static AssetBundleCreateRequest LoadFromMemoryAsync(byte[] binary, uint crc) => LoadFromMemoryAsync_Internal(binary, crc);
-        internal static AssetBundleCreateRequest LoadFromMemoryAsync_Internal(byte[] binary, uint crc) =>
+        internal static AssetBundleCreateRequest LoadFromMemoryAsync_Internal(byte[] binary, uint crc)
+        {
             // No data makes no request (tests/projects/apierrors `bundle.load_memory_async_null_request`).
-            binary == null ? null : Request(LoadFromMemory_Internal(binary, crc, async: true));
+            if (binary == null) return null;
+            if (!CanLoadFromFileOffMainThread())
+                return Request(LoadFromMemory_Internal(binary, crc, async: true));
+            return EnqueueAsyncBundleLoad(LoadErrors.Memory, () => PrepareBytesLoadOffMainThread(binary, crc, fromStream: false));
+        }
 
         public static AssetBundleCreateRequest LoadFromStreamAsync(Stream stream) => LoadFromStreamAsync(stream, 0, 0);
         public static AssetBundleCreateRequest LoadFromStreamAsync(Stream stream, uint crc) => LoadFromStreamAsync(stream, crc, 0);
         public static AssetBundleCreateRequest LoadFromStreamAsync(Stream stream, uint crc, uint managedReadBufferSize) => LoadFromStreamAsyncInternal(stream, crc, managedReadBufferSize);
-        internal static AssetBundleCreateRequest LoadFromStreamAsyncInternal(Stream stream, uint crc, uint managedReadBufferSize) => Request(LoadFromStreamInternal(stream, crc, managedReadBufferSize, async: true));
+        internal static AssetBundleCreateRequest LoadFromStreamAsyncInternal(Stream stream, uint crc, uint managedReadBufferSize)
+        {
+            ValidateLoadFromStream(stream);
+            if (!CanLoadFromFileOffMainThread())
+                return Request(LoadFromStreamInternal(stream, crc, managedReadBufferSize, async: true));
+            if (stream.GetType() == typeof(MemoryStream) && stream is MemoryStream ms && ms.TryGetBuffer(out var msSeg))
+            {
+                long pos = ms.Position;
+                long remaining = ms.Length - pos;
+                if (pos >= 0 && pos <= ms.Length && remaining <= int.MaxValue && msSeg.Offset + pos + remaining <= msSeg.Array.Length)
+                {
+                    byte[] arr = msSeg.Array;
+                    int offset = msSeg.Offset + (int)pos;
+                    int count = (int)remaining;
+                    ms.Position = ms.Length;
+                    return EnqueueAsyncBundleLoad(LoadErrors.Stream, () => PrepareBytesLoadOffMainThread(new ReadOnlySpan<byte>(arr, offset, count), crc, fromStream: true));
+                }
+            }
+            return EnqueueAsyncBundleLoad(LoadErrors.Stream, () => PrepareStreamLoadOffMainThread(stream, crc));
+        }
 
         static AssetBundleCreateRequest Request(AssetBundle bundle)
         {

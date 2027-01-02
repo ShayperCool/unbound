@@ -239,6 +239,11 @@ namespace UnityEngine.Tests
                 Assert.True(request.isDone);
                 Assert.Null(request.assetBundle);
             }
+            for (int i = 0; i < 200 && !good.isDone; i++)
+            {
+                System.Threading.Thread.Sleep(5);
+                RunPending.Invoke(null, null);
+            }
             Assert.True(good.isDone);
             Unload(good.assetBundle);
             Assert.Equal(5, errors.Count);

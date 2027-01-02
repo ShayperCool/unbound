@@ -580,5 +580,40 @@ namespace UnityEngine.Tests
             Assert.Equal(0, BundleSceneDocumentCache.Count);
             Assert.Null(GameObject.Find("StaleRaceRoot"));
         }
+
+        [Fact]
+        public void SyncLoadScene_BundleScenePrefetchesOffMainOnEnqueueFrameAndHandsOff()
+        {
+            const string scenePath = "Assets/Scenes/SyncBundle.unity";
+            const string sceneFile = "CAB-syncbundle01";
+            var sceneBytes = EncodeUyb1(MakeSimpleSceneDocs("SyncBundleRoot", "SyncChild", 2f, 3f, 4f));
+
+            int mainThreadId = Environment.CurrentManagedThreadId;
+            int loadThreadId = -1;
+            using var decodedGate = new ManualResetEventSlim(false);
+
+            var bundle = OpenSceneBundle("sync_bundle_pkg", scenePath, sceneFile, _ =>
+            {
+                Volatile.Write(ref loadThreadId, Environment.CurrentManagedThreadId);
+                decodedGate.Set();
+                return sceneBytes;
+            });
+
+            SceneManager.LoadScene("SyncBundle", LoadSceneMode.Single);
+
+            // Synchronous LoadScene for a bundle: scene must kick off off-main decode on the
+            // enqueue frame BEFORE StepFrames advances to the next frame!
+            Assert.True(decodedGate.Wait(TimeSpan.FromSeconds(5)), "sync LoadScene for bundle: scene should prefetch documents off-main immediately");
+            Assert.NotEqual(mainThreadId, Volatile.Read(ref loadThreadId));
+            Assert.Equal(1, CountNativeReadsForFile(sceneFile));
+
+            StepFrames(3);
+            var root = GameObject.Find("SyncBundleRoot");
+            Assert.NotNull(root);
+            Assert.Equal(new Vector3(2f, 3f, 4f), root.transform.localPosition);
+            // Must consume the prefetched documents with zero redundant main-thread reads.
+            Assert.Equal(1, CountNativeReadsForFile(sceneFile));
+            bundle.Unload(true);
+        }
     }
 }

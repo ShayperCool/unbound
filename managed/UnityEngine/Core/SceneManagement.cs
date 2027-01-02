@@ -620,6 +620,7 @@ namespace UnityEngine.SceneManagement
             var stageSubphasesBefore = stageLoadStart != 0L ? StageProfile.SnapshotSceneSubphases() : default;
             var op = new AsyncOperation();
             List<YDocument> documents = null;
+            long prepareDocsTicks = 0L;
             ulong prefetchGen = 0;
             string[] preloadGuids = null;
             string[] warmPrefabs = null;
@@ -647,11 +648,44 @@ namespace UnityEngine.SceneManagement
             System.Threading.Tasks.Task earlySyncTask = null;
             AssetBundle bundlePrefetchOwner = null;
             ulong bundlePrefetchId = 0;
-            bool canBundlePrefetch = async
-                && (Unbound.Runtime.Native.IsReady || Unbound.Runtime.Native.DocumentLoaderOverride != null)
+            bool canBundlePrefetchBase = (Unbound.Runtime.Native.IsReady || Unbound.Runtime.Native.DocumentLoaderOverride != null)
                 && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments
                 && BundleSceneDocumentCache.TryGetLoadedBundle(prefetchKey, out bundlePrefetchId, out bundlePrefetchOwner);
+            bool canBundlePrefetch = async && canBundlePrefetchBase;
+            bool earlySyncBundlePrefetch = !async
+                && canBundlePrefetchBase
+                && Compat.SceneAsyncPreparationMeasured
+                && Application.IsPlayingRuntime;
             bool prefetchedFromCache = false;
+            System.Threading.Tasks.Task StartBundlePrefetchTask()
+            {
+                if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch)
+                    return System.Threading.Tasks.Task.CompletedTask;
+                if (!BundleSceneDocumentCache.IsBundleStillLoaded(bundlePrefetchOwner, bundlePrefetchId))
+                    return System.Threading.Tasks.Task.CompletedTask;
+                if (BundleSceneDocumentCache.TryGet(prefetchKey, Unbound.Runtime.Native.LoadDocuments, out var cachedDocs))
+                {
+                    prefetchedFromCache = true;
+                    System.Threading.Volatile.Write(ref prefetchedDocuments, cachedDocs);
+                    return System.Threading.Tasks.Task.CompletedTask;
+                }
+                return System.Threading.Tasks.Task.Run(() =>
+                {
+                    if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch)
+                        return;
+                    try
+                    {
+                        var decoded = Unbound.Runtime.Native.LoadDocuments(prefetchKey);
+                        if (decoded != null && System.Threading.Volatile.Read(ref s_PrefetchEpoch) == prefetchEpoch)
+                            System.Threading.Volatile.Write(ref prefetchedDocuments, decoded);
+                    }
+                    catch (Exception)
+                    {
+                        // Concurrent bundle unload or read failure: main-thread prepare falls
+                        // through to SceneLoader.ReadDocuments for standard error reporting.
+                    }
+                });
+            }
             void RunPrefetchOnce()
             {
                 if (!canPrefetch || System.Threading.Interlocked.Exchange(ref prefetchStarted, 1) != 0) return;
@@ -695,41 +729,15 @@ namespace UnityEngine.SceneManagement
             }
             // Synchronous LoadScene executes on the next frame (ForcedFrame = frame + 1). Start
             // native prefetch + off-main scene document parsing immediately so the remainder of the
-            // current frame overlaps with asset warming and .udoc decompression.
+            // current frame overlaps with asset warming and .udoc / bundle decompression.
             if (earlySyncPrefetch)
                 earlySyncTask = System.Threading.Tasks.Task.Run(RunPrefetchOnce);
+            else if (earlySyncBundlePrefetch)
+                earlySyncTask = StartBundlePrefetchTask();
             Func<System.Threading.Tasks.Task> startBackground = (async && canPrefetch)
                 ? () => System.Threading.Tasks.Task.Run(RunPrefetchOnce)
                 : canBundlePrefetch
-                    ? () =>
-                    {
-                        if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch)
-                            return System.Threading.Tasks.Task.CompletedTask;
-                        if (!BundleSceneDocumentCache.IsBundleStillLoaded(bundlePrefetchOwner, bundlePrefetchId))
-                            return System.Threading.Tasks.Task.CompletedTask;
-                        if (BundleSceneDocumentCache.TryGet(prefetchKey, Unbound.Runtime.Native.LoadDocuments, out var cachedDocs))
-                        {
-                            prefetchedFromCache = true;
-                            System.Threading.Volatile.Write(ref prefetchedDocuments, cachedDocs);
-                            return System.Threading.Tasks.Task.CompletedTask;
-                        }
-                        return System.Threading.Tasks.Task.Run(() =>
-                        {
-                            if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch)
-                                return;
-                            try
-                            {
-                                var decoded = Unbound.Runtime.Native.LoadDocuments(prefetchKey);
-                                if (decoded != null && System.Threading.Volatile.Read(ref s_PrefetchEpoch) == prefetchEpoch)
-                                    System.Threading.Volatile.Write(ref prefetchedDocuments, decoded);
-                            }
-                            catch (Exception)
-                            {
-                                // Concurrent bundle unload or read failure: main-thread prepare falls
-                                // through to SceneLoader.ReadDocuments for standard error reporting.
-                            }
-                        });
-                    }
+                    ? StartBundlePrefetchTask
                     : null;
             Func<double, Func<double>, float?> stepPreload = (async && canPrefetch)
                 ? (budgetMs, clock) =>
@@ -808,7 +816,7 @@ namespace UnityEngine.SceneManagement
                 }
                 : null;
             s_Operations.Enqueue(op, data, () => {
-                try { Perform(data, parameters, sceneManagerLoad: sceneManagerLoad, documents: documents, prepared: true); }
+                try { Perform(data, parameters, sceneManagerLoad: sceneManagerLoad, documents: documents, prepared: true, extraDocsTicks: prepareDocsTicks); }
                 finally
                 {
                     s_Requested.Remove(data);
@@ -818,6 +826,7 @@ namespace UnityEngine.SceneManagement
                 }
                 Unbound.Runtime.Trace.Scenes($"loaded scene '{data.Name}'");
             }, SceneOperationQueue.Kind.Load, async: async, frame: Time.frameCount, prepare: () => {
+                long tPrepare = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (earlySyncTask != null)
                 {
                     try
@@ -842,7 +851,7 @@ namespace UnityEngine.SceneManagement
                     bgDocsTask = null;
                 }
                 System.Threading.Volatile.Write(ref prefetchedDocuments, null);
-                if (canBundlePrefetch)
+                if (canBundlePrefetch || earlySyncBundlePrefetch)
                 {
                     if (decoded != null
                         && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments
@@ -864,6 +873,7 @@ namespace UnityEngine.SceneManagement
                         ? decoded
                         : SceneLoader.ReadDocuments(data);
                 }
+                prepareDocsTicks = System.Diagnostics.Stopwatch.GetTimestamp() - tPrepare;
             }, startBackgroundPrepare: startBackground, stepPreload: stepPreload, cleanup: CleanupPrefetch);
             // The Editor unloads unused assets and collects the managed heap after a Single load
             // when EditorSettings.forceAssetUnloadAndGCOnSceneLoad is on (Scripting API 6000.0), as
@@ -938,46 +948,54 @@ namespace UnityEngine.SceneManagement
         internal static LoadSceneMode InitialSceneLoadedMode =>
             ProjectInfo.IsStandalonePlayer ? StandaloneEntry : PlayModeEntry;
 
-        static void Perform(SceneData data, LoadSceneParameters parameters, LoadSceneMode? reported = null, bool sceneManagerLoad = false, List<YDocument> documents = null, bool prepared = false, bool? playModeInitializers = null, Action beforeSceneLoad = null)
+        static void Perform(SceneData data, LoadSceneParameters parameters, LoadSceneMode? reported = null, bool sceneManagerLoad = false, List<YDocument> documents = null, bool prepared = false, bool? playModeInitializers = null, Action beforeSceneLoad = null, long extraDocsTicks = 0L)
         {
             bool runPlayInitializers = playModeInitializers ?? (reported == PlayModeEntry || reported == StandaloneEntry);
-            // Initial integration keeps the Editor's unsaved singleton roots outside the scene,
-            // as a later Single load does for its outgoing scene's unsaved roots.
-            if (runPlayInitializers)
-                foreach (var root in data.Roots.ToArray())
-                    if (root != null && KeptBySingleLoad(root)) SceneRegistry.MoveToScene(root, SceneRegistry.Detached);
-            if (parameters.loadSceneMode == LoadSceneMode.Single)
+            var telemetryScope = SceneLoadTelemetry.Enter();
+            try
             {
-                UnloadForSingleLoad(data, sceneManagerLoad);
-                Resources.UnloadUnusedAssetsInternal();
-            }
-            if (!SceneRegistry.Loaded.Contains(data)) SceneRegistry.Loaded.Add(data);
-            data.IsLoaded = true;
-            data.LoadingState = Scene.LoadingState.Loading;
-            var previousActive = SceneRegistry.Active;
-            if (parameters.loadSceneMode == LoadSceneMode.Single || previousActive == null)
-                SceneRegistry.Active = data;
-            Action beforeAwake = runPlayInitializers
-                ? () =>
+                // Initial integration keeps the Editor's unsaved singleton roots outside the scene,
+                // as a later Single load does for its outgoing scene's unsaved roots.
+                if (runPlayInitializers)
+                    foreach (var root in data.Roots.ToArray())
+                        if (root != null && KeptBySingleLoad(root)) SceneRegistry.MoveToScene(root, SceneRegistry.Detached);
+                if (parameters.loadSceneMode == LoadSceneMode.Single)
                 {
-                    Unbound.Runtime.EditorHooks.Current.ValidateDrawnMaterialsBeforePlay(data);
-                    Unbound.Runtime.RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
-                    beforeSceneLoad?.Invoke();
+                    UnloadForSingleLoad(data, sceneManagerLoad);
+                    Resources.UnloadUnusedAssetsInternal();
                 }
-                : beforeSceneLoad;
-            if (prepared) SceneLoader.LoadPrepared(data, documents, beforeAwake);
-            else SceneLoader.LoadInto(data, beforeAwake);
-            // Play mode processes the loaded scene after its objects woke up (measured:
-            // tests/projects/editorcallbacks); Edit mode opens scenes unprocessed.
-            if (Unbound.Runtime.EditorSession.IsPlaying) EditorHooks.Current.ProcessLoadedPlayModeScene(new Scene(data.Handle));
-            data.LoadingState = Scene.LoadingState.Loaded;
-            if (parameters.loadSceneMode == LoadSceneMode.Single) Time.LevelLoaded();
-            if (t_EditorOpen) return;
-            // The active scene changes before sceneLoaded (measured: tests/projects/editorcallbacks).
-            if (SceneRegistry.Active == data && (previousActive != data || runPlayInitializers))
-                SceneManager.Internal_ActiveSceneChanged(!runPlayInitializers && previousActive != null
-                    ? new Scene(previousActive.Handle) : default, new Scene(data.Handle));
-            SceneManager.Internal_SceneLoaded(new Scene(data.Handle), reported ?? parameters.loadSceneMode);
+                if (!SceneRegistry.Loaded.Contains(data)) SceneRegistry.Loaded.Add(data);
+                data.IsLoaded = true;
+                data.LoadingState = Scene.LoadingState.Loading;
+                var previousActive = SceneRegistry.Active;
+                if (parameters.loadSceneMode == LoadSceneMode.Single || previousActive == null)
+                    SceneRegistry.Active = data;
+                Action beforeAwake = runPlayInitializers
+                    ? () =>
+                    {
+                        Unbound.Runtime.EditorHooks.Current.ValidateDrawnMaterialsBeforePlay(data);
+                        Unbound.Runtime.RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
+                        beforeSceneLoad?.Invoke();
+                    }
+                    : beforeSceneLoad;
+                if (prepared) SceneLoader.LoadPrepared(data, documents, beforeAwake);
+                else SceneLoader.LoadInto(data, beforeAwake);
+                // Play mode processes the loaded scene after its objects woke up (measured:
+                // tests/projects/editorcallbacks); Edit mode opens scenes unprocessed.
+                if (Unbound.Runtime.EditorSession.IsPlaying) EditorHooks.Current.ProcessLoadedPlayModeScene(new Scene(data.Handle));
+                data.LoadingState = Scene.LoadingState.Loaded;
+                if (parameters.loadSceneMode == LoadSceneMode.Single) Time.LevelLoaded();
+                if (t_EditorOpen) return;
+                // The active scene changes before sceneLoaded (measured: tests/projects/editorcallbacks).
+                if (SceneRegistry.Active == data && (previousActive != data || runPlayInitializers))
+                    SceneManager.Internal_ActiveSceneChanged(!runPlayInitializers && previousActive != null
+                        ? new Scene(previousActive.Handle) : default, new Scene(data.Handle));
+                SceneManager.Internal_SceneLoaded(new Scene(data.Handle), reported ?? parameters.loadSceneMode);
+            }
+            finally
+            {
+                SceneLoadTelemetry.Exit(data.Name, isBoot: runPlayInitializers, telemetryScope, extraDocsTicks);
+            }
         }
 
         /// <summary>

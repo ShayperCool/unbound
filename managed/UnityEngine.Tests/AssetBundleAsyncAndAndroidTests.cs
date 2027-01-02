@@ -412,5 +412,147 @@ namespace UnityEngine.Tests
             Assert.Equal(1, Volatile.Read(ref headerCalls));
             bundle.Unload(true);
         }
+
+        [Fact]
+        public void LoadFromMemoryAsyncAndStreamAsyncRunOffMainThreadAndDiscardOnUnloadAll()
+        {
+            byte[] validBytes = "UnityFS\0dummyMemoryPayload"u8.ToArray();
+            byte[] invalidBytes = "NotAnArchive"u8.ToArray();
+            string streamFile = Path.Combine(m_TempDir, "stream_async.bundle");
+            File.WriteAllBytes(streamFile, validBytes);
+
+            int mainThreadId = Environment.CurrentManagedThreadId;
+            using var memEntered = new ManualResetEventSlim(false);
+            using var memRelease = new ManualResetEventSlim(false);
+            using var streamEntered = new ManualResetEventSlim(false);
+            using var streamRelease = new ManualResetEventSlim(false);
+            int memOpenThreadId = -1;
+            int memHeaderThreadId = -1;
+            int streamOpenThreadId = -1;
+            int streamHeaderThreadId = -1;
+            long nextId = 1100;
+            var closed = new List<ulong>();
+            var lockObj = new object();
+
+            Native.CallOverride = (method, req) =>
+            {
+                if (method == "bundle-open")
+                {
+                    ulong id = (ulong)Interlocked.Increment(ref nextId);
+                    if (id == 1101)
+                    {
+                        Volatile.Write(ref memOpenThreadId, Environment.CurrentManagedThreadId);
+                        memEntered.Set();
+                        memRelease.Wait(TimeSpan.FromSeconds(5));
+                        return "{\"id\":1101,\"files\":[{\"path\":\"CAB-mem-async\",\"serialized\":true}],\"unityVersion\":\"6000.0.71f1\"}";
+                    }
+                    if (id == 1102)
+                    {
+                        Volatile.Write(ref streamOpenThreadId, Environment.CurrentManagedThreadId);
+                        streamEntered.Set();
+                        streamRelease.Wait(TimeSpan.FromSeconds(5));
+                        return "{\"id\":1102,\"files\":[{\"path\":\"CAB-stream-async\",\"serialized\":true}],\"unityVersion\":\"6000.0.71f1\"}";
+                    }
+                    return $"{{\"id\":{id},\"files\":[{{\"path\":\"CAB-discard-{id}\",\"serialized\":true}}],\"unityVersion\":\"6000.0.71f1\"}}";
+                }
+                if (method == "bundle-close")
+                {
+                    ulong id = JsonDocument.Parse(req).RootElement.GetProperty("id").GetUInt64();
+                    lock (lockObj) closed.Add(id);
+                    return "{}";
+                }
+                return "{}";
+            };
+            Native.DocumentLoaderOverride = key =>
+            {
+                if (key == "bundle:header:1101/CAB-mem-async")
+                {
+                    Volatile.Write(ref memHeaderThreadId, Environment.CurrentManagedThreadId);
+                    return MakeHeaderDocs("mem_async");
+                }
+                if (key == "bundle:header:1102/CAB-stream-async")
+                {
+                    Volatile.Write(ref streamHeaderThreadId, Environment.CurrentManagedThreadId);
+                    return MakeHeaderDocs("stream_async");
+                }
+                return MakeHeaderDocs("discarded");
+            };
+            AssetBundle.AllowOffMainFileLoadInTests = true;
+
+            // Synchronous validation controls preserved.
+            Assert.Null(AssetBundle.LoadFromMemoryAsync(null));
+            Assert.Throws<ArgumentNullException>(() => AssetBundle.LoadFromStreamAsync(null));
+
+            // 1. LoadFromMemoryAsync runs bundle-open and header read off the main thread.
+            var memReq = AssetBundle.LoadFromMemoryAsync(validBytes);
+            Assert.NotNull(memReq);
+            Assert.True(memEntered.Wait(TimeSpan.FromSeconds(5)), "LoadFromMemoryAsync should open on a background worker");
+            Assert.NotEqual(mainThreadId, Volatile.Read(ref memOpenThreadId));
+            Assert.False(memReq.isDone);
+            RunPending.Invoke(null, null);
+            Assert.False(memReq.isDone);
+
+            memRelease.Set();
+            for (int i = 0; i < 200 && !memReq.isDone; i++)
+            {
+                Thread.Sleep(5);
+                RunPending.Invoke(null, null);
+            }
+            Assert.True(memReq.isDone);
+            Assert.NotNull(memReq.assetBundle);
+            Assert.Equal("mem_async", memReq.assetBundle.name);
+            Assert.NotEqual(mainThreadId, Volatile.Read(ref memHeaderThreadId));
+            memReq.assetBundle.Unload(true);
+
+            // 2. LoadFromStreamAsync with FileStream reads, opens, and loads headers off the main thread.
+            using (var fs = File.OpenRead(streamFile))
+            {
+                var streamReq = AssetBundle.LoadFromStreamAsync(fs);
+                Assert.True(streamEntered.Wait(TimeSpan.FromSeconds(5)), "LoadFromStreamAsync should open on a background worker");
+                Assert.NotEqual(mainThreadId, Volatile.Read(ref streamOpenThreadId));
+                Assert.False(streamReq.isDone);
+                RunPending.Invoke(null, null);
+                Assert.False(streamReq.isDone);
+
+                streamRelease.Set();
+                for (int i = 0; i < 200 && !streamReq.isDone; i++)
+                {
+                    Thread.Sleep(5);
+                    RunPending.Invoke(null, null);
+                }
+                Assert.True(streamReq.isDone);
+                Assert.NotNull(streamReq.assetBundle);
+                Assert.Equal("stream_async", streamReq.assetBundle.name);
+                Assert.NotEqual(mainThreadId, Volatile.Read(ref streamHeaderThreadId));
+                streamReq.assetBundle.Unload(true);
+            }
+
+            // 3. Invalid archive headers log exact Unity errors on completion.
+            var badMem = AssetBundle.LoadFromMemoryAsync(invalidBytes);
+            Assert.Null(badMem.assetBundle);
+            Assert.Contains(m_Errors, e => e.Contains("Failed to decompress data for the AssetBundle 'Memory'.", StringComparison.Ordinal));
+
+            var badStream = AssetBundle.LoadFromStreamAsync(new MemoryStream(invalidBytes));
+            Assert.Null(badStream.assetBundle);
+            Assert.Contains(m_Errors, e => e.Contains("Unable to read header from archive file: ", StringComparison.Ordinal));
+            Assert.Contains(m_Errors, e => e.Contains("Failed to read data for the AssetBundle 'IO.Stream'.", StringComparison.Ordinal));
+
+            // 4. UnloadAllAssetBundles discards an in-flight memory load and closes its native handle.
+            var discardReq = AssetBundle.LoadFromMemoryAsync(validBytes);
+            AssetBundle.UnloadAllAssetBundles(false);
+            for (int i = 0; i < 200 && !discardReq.isDone; i++)
+            {
+                Thread.Sleep(5);
+                RunPending.Invoke(null, null);
+            }
+            Assert.True(discardReq.isDone);
+            Assert.Null(discardReq.assetBundle);
+            for (int i = 0; i < 100; i++)
+            {
+                lock (lockObj) if (closed.Contains(1103UL)) break;
+                Thread.Sleep(5);
+            }
+            lock (lockObj) Assert.Contains(1103UL, closed);
+        }
     }
 }
