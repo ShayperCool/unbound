@@ -5500,3 +5500,218 @@ fn gl_compute_vertex_buffer_barrier_preserves_slot0_format_and_binding() {
         "second compute->vertex draw after BufferBarrier(VERTEX) must render blue, not stale/corrupted slot 0"
     );
 }
+
+#[test]
+fn precompile_gles_programs_deduplicates_shared_stage_shaders_and_renders_exact_pixels() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("batch dedup layout"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+
+    // Four separate ShaderModule handles sharing the exact same vertex GLSL source (modeling
+    // multiple shaders/variants with identical VS), paired with four distinct fragment shaders.
+    let vs_stage = unbound_shaders::gles_pretranslate::GlesPretranslatedStage {
+        glsl: "#version 450 core\nvoid main() {\n    vec2 pos[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));\n    gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);\n    gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);\n}\n".to_string(),
+        glsl_version: 450,
+        writer_flags: 0,
+        needs_binding_remap: false,
+        name_bindings: Vec::new(),
+        sampler_pairs: Vec::new(),
+        varyings: Vec::new(),
+        clip_distance_count: 0,
+    };
+    let vs_encoded = unbound_shaders::gles_pretranslate::encode_passthrough_glsl(&vs_stage);
+
+    let colors: [([f32; 4], [u8; 4]); 4] = [
+        ([1.0, 0.0, 0.0, 1.0], [255, 0, 0, 255]),
+        ([0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255]),
+        ([0.0, 0.0, 1.0, 1.0], [0, 0, 255, 255]),
+        ([1.0, 1.0, 0.0, 1.0], [255, 255, 0, 255]),
+    ];
+
+    let mut vs_mods = Vec::with_capacity(colors.len());
+    let mut fs_mods = Vec::with_capacity(colors.len());
+    for (idx, (c, _)) in colors.iter().enumerate() {
+        let vs_mod = unsafe {
+            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                label: Some(&format!("shared vs {idx}")),
+                entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                    name: std::borrow::Cow::Borrowed("vs"),
+                    workgroup_size: (0, 0, 0),
+                }]),
+                glsl: Some(std::borrow::Cow::Owned(vs_encoded.clone())),
+                ..Default::default()
+            })
+        };
+        let fs_stage = unbound_shaders::gles_pretranslate::GlesPretranslatedStage {
+            glsl: format!(
+                "#version 450 core\nlayout(location = 0) out vec4 _fs2p_location0;\nvoid main() {{\n    _fs2p_location0 = vec4({:.1}, {:.1}, {:.1}, {:.1});\n}}\n",
+                c[0], c[1], c[2], c[3]
+            ),
+            glsl_version: 450,
+            writer_flags: 0,
+            needs_binding_remap: false,
+            name_bindings: Vec::new(),
+            sampler_pairs: Vec::new(),
+            varyings: Vec::new(),
+            clip_distance_count: 0,
+        };
+        let fs_encoded = unbound_shaders::gles_pretranslate::encode_passthrough_glsl(&fs_stage);
+        let fs_mod = unsafe {
+            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                label: Some(&format!("distinct fs {idx}")),
+                entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                    name: std::borrow::Cow::Borrowed("fs"),
+                    workgroup_size: (0, 0, 0),
+                }]),
+                glsl: Some(std::borrow::Cow::Owned(fs_encoded)),
+                ..Default::default()
+            })
+        };
+        vs_mods.push(vs_mod);
+        fs_mods.push(fs_mod);
+    }
+
+    // Failing-program control sharing the valid VS in the same batch exercises error detach +
+    // single-delete cleanup without disturbing the 4 succeeding programs.
+    let bad_fs_stage = unbound_shaders::gles_pretranslate::GlesPretranslatedStage {
+        glsl: "#version 450 core\nlayout(location = 0) out vec4 _fs2p_location0;\nvoid main() { _fs2p_location0 = undeclared_symbol_for_error_test; }\n".to_string(),
+        glsl_version: 450,
+        writer_flags: 0,
+        needs_binding_remap: false,
+        name_bindings: Vec::new(),
+        sampler_pairs: Vec::new(),
+        varyings: Vec::new(),
+        clip_distance_count: 0,
+    };
+    let bad_fs_mod = unsafe {
+        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+            label: Some("bad fs control"),
+            entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                name: std::borrow::Cow::Borrowed("fs"),
+                workgroup_size: (0, 0, 0),
+            }]),
+            glsl: Some(std::borrow::Cow::Owned(
+                unbound_shaders::gles_pretranslate::encode_passthrough_glsl(&bad_fs_stage),
+            )),
+            ..Default::default()
+        })
+    };
+
+    let dedup_hits_before = unsafe {
+        device
+            .as_hal::<Gles>()
+            .map_or(0, |hal| hal.batch_shader_dedup_hits())
+    };
+    let mut reqs: Vec<wgpu::GlesProgramPrecompile<'_>> = (0..colors.len())
+        .map(|i| wgpu::GlesProgramPrecompile {
+            layout: &layout,
+            vertex: &vs_mods[i],
+            vertex_entry: "vs",
+            fragment: Some(&fs_mods[i]),
+            fragment_entry: Some("fs"),
+            label: Some("batch dedup prog"),
+        })
+        .collect();
+    // Include one failing program sharing `vs_mods[0]` (must fail cleanly without double-deleting
+    // the shared VS handle) and one duplicate request (must be skipped by `seen_keys`).
+    reqs.push(wgpu::GlesProgramPrecompile {
+        layout: &layout,
+        vertex: &vs_mods[0],
+        vertex_entry: "vs",
+        fragment: Some(&bad_fs_mod),
+        fragment_entry: Some("fs"),
+        label: Some("batch dedup bad fs control"),
+    });
+    reqs.push(wgpu::GlesProgramPrecompile {
+        layout: &layout,
+        vertex: &vs_mods[0],
+        vertex_entry: "vs",
+        fragment: Some(&fs_mods[0]),
+        fragment_entry: Some("fs"),
+        label: Some("batch dedup prog dup"),
+    });
+
+    let compiled = device.precompile_gles_programs(&reqs);
+    assert_eq!(
+        compiled, 4,
+        "must link the 4 valid programs while failing the bad-FS control cleanly"
+    );
+    let dedup_hits_after = unsafe {
+        device
+            .as_hal::<Gles>()
+            .map_or(0, |hal| hal.batch_shader_dedup_hits())
+    };
+    assert_eq!(
+        dedup_hits_after - dedup_hits_before,
+        4,
+        "shared vertex shader across 5 cold programs (4 valid + 1 bad-FS control) must compile once and be reused 4 times"
+    );
+
+    // Every precompiled program must still link/bind cleanly and render bit-exact pixels after
+    // batch shaders are detached and deleted.
+    let target = texture(
+        &device,
+        (4, 4, 1),
+        1,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        &[],
+    );
+    let view = target.create_view(&Default::default());
+    for (idx, (_, expected_px)) in colors.iter().enumerate() {
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(&format!("batch dedup pipe {idx}")),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &vs_mods[idx],
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fs_mods[idx],
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(TARGET.into())],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([enc.finish()]);
+        let pixels = read(&device, &queue, &target);
+        assert_eq!(
+            pixels[0], *expected_px,
+            "precompiled program {idx} rendered wrong pixel after shared shader detach/delete"
+        );
+    }
+}

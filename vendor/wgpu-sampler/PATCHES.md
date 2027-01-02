@@ -736,6 +736,11 @@ adds multi-second shader startup and scene-transition stalls on OpenGL ES 3 devi
     configured via `wgpu_hal::gles::Device::set_program_binary_cache_dir`, with asynchronous
     atomic background writes, 64 MiB oldest-mtime eviction, checksum validation, and automatic
     invalidation + source-compile fallback on corrupt or driver-rejected binaries.
+  - Deduplicates compiled `glow::Shader` objects by `(gl_target, glsl_source)` across each
+    `precompile_graphics_programs` batch, detaches shader objects from linked programs after
+    Phase 2, and deletes each unique batch shader once (tracked by
+    `Device::batch_shader_dedup_hits()` and covered in
+    `crates/unbound-render/src/gl_backend_tests.rs`).
 
 ## Consolidated GLES `GlStateCache` and cross-pipeline vertex attribute deduplication
 

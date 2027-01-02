@@ -360,7 +360,7 @@ impl UnityRenderer {
             }
         }
 
-        self.parallel_prewarm_variants(
+        let (gles_precompiled, gles_precompile_ms) = self.parallel_prewarm_variants(
             &sources,
             &expanded,
             &target,
@@ -452,7 +452,7 @@ impl UnityRenderer {
         }
         let (pt_after, wgsl_after) = compiled::CompiledPrograms::gles_passthrough_stage_counts();
         tracing::info!(
-            "shader_warmup: items={} variants={} unique_programs={} cold_psos={} skipped_passes={} passthrough_stages={} wgsl_stages={} elapsed_ms={:.1}",
+            "shader_warmup: items={} variants={} unique_programs={} cold_psos={} skipped_passes={} passthrough_stages={} wgsl_stages={} gles_precompiled={} gles_precompile_ms={:.1} elapsed_ms={:.1}",
             item_count,
             total_variants,
             unique_program_ids.len(),
@@ -460,6 +460,8 @@ impl UnityRenderer {
             skipped_passes,
             pt_after.saturating_sub(pt_before),
             wgsl_after.saturating_sub(wgsl_before),
+            gles_precompiled,
+            gles_precompile_ms,
             t0.elapsed().as_secs_f64() * 1000.0,
         );
         Ok("{}".into())
@@ -473,14 +475,14 @@ impl UnityRenderer {
         layout: &wgpu::BindGroupLayout,
         linear: bool,
         default_winding_turned: bool,
-    ) {
+    ) -> (usize, f64) {
         let precompiled = self.shaders.compiled.precompiled().cloned();
         #[cfg(feature = "runtime-shader-compile")]
         let worker_settings = self.shaders.compiled.worker_settings().cloned();
         #[cfg(not(feature = "runtime-shader-compile"))]
         let worker_settings: Option<()> = None;
         if precompiled.is_none() && worker_settings.is_none() {
-            return;
+            return (0, 0.0);
         }
 
         let mut plans: Vec<WarmupVariantPlan> = Vec::new();
@@ -534,7 +536,7 @@ impl UnityRenderer {
             }
         }
         if plans.len() < 2 {
-            return;
+            return (0, 0.0);
         }
 
         let max_workers = std::thread::available_parallelism()
@@ -678,7 +680,7 @@ impl UnityRenderer {
             }
         }
         if unique_jobs.is_empty() {
-            return;
+            return (0, 0.0);
         }
 
         // Stage 2: build `ProgramGpu` (and on non-GLES, primary PSO) once per unique content hash.
@@ -869,9 +871,12 @@ impl UnityRenderer {
                 .filter_map(|&id| self.shaders.compiled.gles_precompile_descriptor(id))
                 .collect();
             if !requests.is_empty() {
-                self.gpu.device.precompile_gles_programs(&requests);
+                let gles_t0 = std::time::Instant::now();
+                let compiled_count = self.gpu.device.precompile_gles_programs(&requests);
+                return (compiled_count, gles_t0.elapsed().as_secs_f64() * 1000.0);
             }
         }
+        (0, 0.0)
     }
 
     fn parallel_prewarm_pipelines_batch(&mut self, keys: &[(u32, PipelineKey)]) {

@@ -1417,6 +1417,7 @@ impl super::Adapter {
                     supports_parallel_shader_compile,
                     pretranslated_glsl_hits: Default::default(),
                     glsl_disk_cache_hits: Default::default(),
+                    batch_shader_dedup_hits: Default::default(),
                     gl_state_cache: Default::default(),
                 }),
             },

@@ -28,8 +28,9 @@ type NameBindingMap = FastHashMap<String, (super::BindingRegister, u8)>;
 struct SubmittedProgram {
     program: glow::Program,
     has_stages: wgt::ShaderStages,
-    shaders_to_delete:
+    attached_shaders:
         ArrayVec<(glow::Shader, naga::ShaderStage), { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+    owns_shaders: bool,
     name_binding_map: NameBindingMap,
     immediates_items:
         ArrayVec<Vec<naga::back::glsl::ImmediateItem>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
@@ -40,6 +41,10 @@ struct SubmittedProgram {
     #[cfg(native)]
     binary_cache_target: Option<(Arc<super::program_cache::ProgramBinaryCache>, [u8; 16])>,
 }
+
+/// Unbound: per-batch compiled GLES shader cache keyed by `(gl_target, glsl_source)` so programs
+/// sharing an identical vertex or fragment GLSL stage compile it once and reuse the handle.
+type BatchShaderCache = FastHashMap<u32, FastHashMap<String, glow::Shader>>;
 
 struct CompilationContext<'a> {
     layout: &'a super::PipelineLayout,
@@ -282,6 +287,12 @@ impl super::Device {
     /// Unbound: number of shader stages served from the persistent `.ugsl` disk cache without Naga.
     pub fn glsl_disk_cache_hits(&self) -> u64 {
         self.shared.glsl_disk_cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Unbound: number of stage compiles elided in `precompile_graphics_programs` by reusing a
+    /// compiled `glow::Shader` handle for an identical `(gl_target, glsl_source)` within the batch.
+    pub fn batch_shader_dedup_hits(&self) -> u64 {
+        self.shared.batch_shader_dedup_hits.load(Ordering::Relaxed)
     }
 
     /// Unbound: enables the persistent on-disk OpenGL / OpenGL ES program binary (`.ugpb`) and
@@ -716,6 +727,7 @@ impl super::Device {
         layout: &super::PipelineLayout,
         #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
+        mut batch_shaders: Option<&mut BatchShaderCache>,
     ) -> Result<SubmittedProgram, crate::PipelineError> {
         let glsl_version = match shared.shading_language_version {
             naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
@@ -835,7 +847,8 @@ impl super::Device {
         #[cfg(not(native))]
         let loaded_from_binary_cache = false;
 
-        let mut shaders_to_delete: ArrayVec<
+        let owns_shaders = batch_shaders.is_none();
+        let mut attached_shaders: ArrayVec<
             (glow::Shader, naga::ShaderStage),
             { crate::MAX_CONCURRENT_SHADER_STAGES },
         > = ArrayVec::new();
@@ -854,13 +867,31 @@ impl super::Device {
 
             // Unbound: submit all stage compilations before linking so drivers with background
             // shader compiler threads overlap VS + FS compilation and synchronize once at link.
+            // In a precompile batch, reuse compiled shader handles across programs sharing the
+            // exact same `(target, glsl_source)`.
             for (naga_stage, source, stage_label) in &prepared_stages {
-                let shader =
-                    unsafe { Self::submit_shader_compile(gl, source, *naga_stage, *stage_label) };
-                shaders_to_delete.push((shader, *naga_stage));
+                let shader = if let Some(cache) = batch_shaders.as_deref_mut() {
+                    let target = Self::gl_shader_target(*naga_stage);
+                    let by_source = cache.entry(target).or_default();
+                    if let Some(&existing) = by_source.get(source.as_ref()) {
+                        shared
+                            .batch_shader_dedup_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                        existing
+                    } else {
+                        let compiled = unsafe {
+                            Self::submit_shader_compile(gl, source, *naga_stage, *stage_label)
+                        };
+                        by_source.insert(source.as_ref().to_owned(), compiled);
+                        compiled
+                    }
+                } else {
+                    unsafe { Self::submit_shader_compile(gl, source, *naga_stage, *stage_label) }
+                };
+                attached_shaders.push((shader, *naga_stage));
             }
 
-            for &(shader, _) in shaders_to_delete.iter() {
+            for &(shader, _) in attached_shaders.iter() {
                 unsafe { gl.attach_shader(program, shader) };
             }
             #[cfg(native)]
@@ -873,7 +904,8 @@ impl super::Device {
         Ok(SubmittedProgram {
             program,
             has_stages,
-            shaders_to_delete,
+            attached_shaders,
+            owns_shaders,
             name_binding_map,
             immediates_items,
             sampler_map,
@@ -900,7 +932,7 @@ impl super::Device {
             let linked_ok = unsafe { gl.get_program_link_status(program) };
             if !linked_ok {
                 let mut compile_err = None;
-                for &(shader, naga_stage) in submitted.shaders_to_delete.iter() {
+                for &(shader, naga_stage) in submitted.attached_shaders.iter() {
                     if !unsafe { gl.get_shader_compile_status(shader) } {
                         let msg = unsafe { gl.get_shader_info_log(shader) };
                         log::error!("\tShader compilation failed: {msg}");
@@ -916,8 +948,11 @@ impl super::Device {
                 } else {
                     None
                 };
-                for (shader, _) in submitted.shaders_to_delete {
-                    unsafe { gl.delete_shader(shader) };
+                for &(shader, _) in submitted.attached_shaders.iter() {
+                    unsafe { gl.detach_shader(program, shader) };
+                    if submitted.owns_shaders {
+                        unsafe { gl.delete_shader(shader) };
+                    }
                 }
                 unsafe { gl.delete_program(program) };
                 if let Some(err) = compile_err {
@@ -929,8 +964,11 @@ impl super::Device {
                 ));
             }
 
-            for (shader, _) in submitted.shaders_to_delete {
-                unsafe { gl.delete_shader(shader) };
+            for &(shader, _) in submitted.attached_shaders.iter() {
+                unsafe { gl.detach_shader(program, shader) };
+                if submitted.owns_shaders {
+                    unsafe { gl.delete_shader(shader) };
+                }
             }
 
             log::debug!("\tLinked program {program:?}");
@@ -1035,14 +1073,15 @@ impl super::Device {
         shared: &super::AdapterShared,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
         let submitted = unsafe {
-            Self::begin_program_link(gl, shared, &shaders, layout, label, multiview_mask)?
+            Self::begin_program_link(gl, shared, &shaders, layout, label, multiview_mask, None)?
         };
         unsafe { Self::finish_program_link(gl, shared, submitted) }
     }
 
     /// Unbound: batch-precompiles and links cold graphics programs into `program_cache`,
-    /// submitting all `glCompileShader` and `glLinkProgram` calls across the batch before blocking
-    /// on `glGetProgramiv(GL_LINK_STATUS)` so drivers with `KHR_parallel_shader_compile` overlap
+    /// deduplicating compiled `glow::Shader` handles across programs sharing identical GLSL stage
+    /// sources and submitting all `glCompileShader` + `glLinkProgram` calls before blocking on
+    /// `glGetProgramiv(GL_LINK_STATUS)` so drivers with `KHR_parallel_shader_compile` overlap
     /// compilation and linking across background threads.
     pub unsafe fn precompile_graphics_programs(
         &self,
@@ -1056,9 +1095,11 @@ impl super::Device {
 
         let mut pending: Vec<(super::ProgramCacheKey, SubmittedProgram)> = Vec::new();
         let mut seen_keys: naga::FastHashSet<super::ProgramCacheKey> = Default::default();
+        let mut batch_shaders: BatchShaderCache = BatchShaderCache::default();
 
         // Phase 1: check program_cache, deduplicate in O(1), translate/load GLSL, attempt binary
-        // cache hits, and submit all `glCompileShader` + `glLinkProgram` calls without waiting.
+        // cache hits, compile each unique `(stage, source)` once, and submit all `glLinkProgram`
+        // calls without waiting.
         for req in requests {
             let group_to_binding_to_slot = req
                 .layout
@@ -1118,7 +1159,15 @@ impl super::Device {
             }
 
             match unsafe {
-                Self::begin_program_link(gl, &self.shared, &stage_list, req.layout, req.label, None)
+                Self::begin_program_link(
+                    gl,
+                    &self.shared,
+                    &stage_list,
+                    req.layout,
+                    req.label,
+                    None,
+                    Some(&mut batch_shaders),
+                )
             } {
                 Ok(submitted) => pending.push((cache_key, submitted)),
                 Err(err) => {
@@ -1127,7 +1176,8 @@ impl super::Device {
             }
         }
 
-        // Phase 2: finalize all submitted programs (check link status, remap bindings, cache).
+        // Phase 2: finalize all submitted programs (check link status, detach shaders, remap
+        // bindings, cache) and then delete each unique compiled shader handle once.
         let mut compiled_count = 0usize;
         for (cache_key, submitted) in pending {
             let result = unsafe { Self::finish_program_link(gl, &self.shared, submitted) };
@@ -1135,6 +1185,11 @@ impl super::Device {
                 compiled_count += 1;
             }
             self.shared.program_cache.lock().insert(cache_key, result);
+        }
+        for (_, by_source) in batch_shaders {
+            for (_, shader) in by_source {
+                unsafe { gl.delete_shader(shader) };
+            }
         }
         compiled_count
     }
@@ -2361,8 +2416,10 @@ impl crate::Device for super::Device {
                 } => {
                     let view = desc.textures[entry.resource_index as usize].view;
                     if view.array_layers.start != 0 {
-                        log::error!("Unable to create a sampled texture binding for non-zero array layer.\n{}",
-                            "This is an implementation problem of wgpu-hal/gles backend.")
+                        log::error!(
+                            "Unable to create a sampled texture binding for non-zero array layer.\n{}",
+                            "This is an implementation problem of wgpu-hal/gles backend."
+                        )
                     }
                     let (raw, target) = view.inner.as_native();
 

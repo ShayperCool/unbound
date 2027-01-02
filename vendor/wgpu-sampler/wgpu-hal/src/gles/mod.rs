@@ -366,6 +366,9 @@ struct AdapterShared {
     pretranslated_glsl_hits: core::sync::atomic::AtomicU64,
     /// Unbound: number of shader stages served from the persistent `.ugsl` disk cache without Naga.
     glsl_disk_cache_hits: core::sync::atomic::AtomicU64,
+    /// Unbound: number of stage compiles elided in `precompile_graphics_programs` by reusing a
+    /// compiled `glow::Shader` handle for an identical `(gl_target, glsl_source)` within the batch.
+    batch_shader_dedup_hits: core::sync::atomic::AtomicU64,
     /// Unbound: consolidated GL context state shadow cache (program, enable caps, viewport,
     /// scissor, depth/stencil/blend/primitive states, UBO/SSBO/texture/sampler/index/vertex
     /// bindings, FBO attachments, and texture mip/depth-stencil parameters). Locked once per
@@ -1031,6 +1034,7 @@ impl fmt::Debug for AdapterShared {
             supports_parallel_shader_compile,
             pretranslated_glsl_hits: _,
             glsl_disk_cache_hits: _,
+            batch_shader_dedup_hits: _,
             gl_state_cache: _,
             max_msaa_samples,
             multisample_texture_mask,
